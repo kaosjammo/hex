@@ -1,0 +1,71 @@
+#!/usr/bin/env bash
+set -euo pipefail
+cd "$(dirname "$0")/../../.."
+source scripts/env.sh
+ulimit -c 0
+out=target/hex-dll
+scripts/build-dll.sh --features trace
+for test in bridge fault; do
+    flags=()
+    if [[ $test == fault ]]; then flags+=(-DFAULT); fi
+    x86_64-w64-mingw32-clang -nostdlib -Wl,-e,start "${flags[@]}" \
+        crates/hex-rune/tests/bridge.S -lkernel32 -o "$out/$test.exe"
+    WINEDEBUG=+loaddll timeout -k 5 90 scripts/run-hex-wine.sh "$out/$test.exe" \
+        >"$out/$test.out" 2>"$out/$test.log"
+    printf 'hello\r\n' | cmp - "$out/$test.out"
+    grep -Fm1 '[HEX] EC continuation' "$out/$test.log"
+done
+test "$(grep -Fc '[HEX] BeginSimulation' "$out/fault.log")" -eq 12
+echo 'PASS: 12 consecutive translated faults, guest handler and BeginSimulation resumes'
+
+WINEDEBUG=+loaddll timeout -k 5 90 scripts/run-hex-wine.sh .cache/smoke/hello.exe \
+    >"$out/hello.out" 2>"$out/hello.log"
+printf 'Hello from HEX\r\n' | cmp - "$out/hello.out"
+python3 - "$out/hello.log" .cache/smoke/hello.exe <<'PY'
+import re
+import struct
+import sys
+from pathlib import Path
+log = Path(sys.argv[1]).read_text(errors="replace")
+image = Path(sys.argv[2]).read_bytes()
+pe, = struct.unpack_from("<I", image, 0x3c)
+rva, = struct.unpack_from("<I", image, pe+24+16)
+base = int(re.search(r'hello\.exe" at ([a-fA-F0-9]+)', log).group(1), 16)
+assert "fex.dll" not in log.lower() and "starting fex" not in log.lower()
+assert log.index('hex.dll" at') < log.index('[HEX] ProcessInit')
+calls = [line for line in log.splitlines() if line.startswith("[HEX]")]
+assert calls[0] == "[HEX] ProcessInit"
+for i in range(64):
+    assert calls[i+1].startswith(f"[HEX] BTCpu64IsProcessorFeaturePresent({i}) = ")
+assert calls[65] == "[HEX] ThreadInit"
+assert calls[66].startswith(f"[HEX] ExitToX64 rip={base+rva:#x} ")
+assert "[HEX] ProcessTerm process=0x0 post=0 status=0x0" in log
+print(f"PASS: hello.exe base {base:#x} + entry RVA {rva:#x} = {base+rva:#x}")
+print("PASS: ProcessInit, probes 0..63, ThreadInit, ExitToX64, Hello from HEX, exit 0")
+PY
+
+printf 'LIBRARY adjustor.dll\nEXPORTS\n    forward\n' > "$out/adjustor.def"
+arm64ec-w64-mingw32-clang -shared -nostdlib -Wl,-e,hex_start \
+    crates/hex-rune/tests/adjustor.S "$out/metadata.obj" "$out/adjustor.def" \
+    -lmingwex -o "$out/adjustor.dll"
+llvm-dlltool -m i386:x86-64 -d "$out/adjustor.def" -l "$out/adjustor.lib"
+x86_64-w64-mingw32-clang -nostdlib -Wl,-e,start crates/hex-rune/tests/forward.S \
+    "$out/adjustor.lib" -o "$out/forward.exe"
+WINEDEBUG=+loaddll timeout -k 5 90 scripts/run-hex-wine.sh "$out/forward.exe" \
+    >"$out/forward.out" 2>"$out/forward.log"
+test "$(grep -Fc '[HEX] DispatchJump' "$out/forward.log")" -eq 2
+echo 'PASS: synthetic EC adjustor forwarded to guest and EC destinations'
+
+x86_64-w64-mingw32-clang -O1 -nostdlib -Wl,-e,start crates/hex-rune/tests/threads.c \
+    -lkernel32 -lclang_rt.builtins-x86_64 -o "$out/threads.exe"
+WINEDEBUG=+loaddll timeout -k 5 90 scripts/run-hex-wine.sh "$out/threads.exe" \
+    >"$out/threads.out" 2>"$out/threads.log"
+grep -F 'threads=5' "$out/threads.log"
+echo 'PASS: four guest threads, stack probes, 20000 atomic increments and exit codes'
+
+x86_64-w64-mingw32-clang++ -O1 -static -fexceptions crates/hex-rune/tests/exception.cpp \
+    -o "$out/exception.exe"
+WINEDEBUG=+loaddll timeout -k 5 90 scripts/run-hex-wine.sh "$out/exception.exe" \
+    >"$out/exception.out" 2>"$out/exception.log"
+test "$(grep -Fc '[HEX] BeginSimulation' "$out/exception.log")" -eq 32
+echo 'PASS: 16 C++ throws, destructor clean-up, catches and 32 guest context restores'

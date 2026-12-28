@@ -1,0 +1,15 @@
+#!/usr/bin/env bash
+# Start a private ARM64 wineserver without a system-wide binfmt_misc rule.
+set -eu
+source "$(dirname "$0")/env.sh"
+export WINEPREFIX="${HEX_WINEPREFIX:-$HEX_ROOT/.cache/wine-hangover}"
+export WINEDLLPATH="$ARM64_SYSROOT/usr/lib/wine"
+export WINEDLLOVERRIDES="${WINEDLLOVERRIDES:-mshtml,mscoree=}"
+unset WINESERVER WINELOADER WINELOADERNOEXEC
+mkdir -p "$WINEPREFIX"
+# Exit 2 means this prefix already has a running server.
+"$QEMU_AARCH64" -L "$ARM64_SYSROOT" "$ARM64_SYSROOT/usr/bin/wineserver" -p10 || {
+    status=$?
+    [[ $status == 2 ]] || exit "$status"
+}
+exec "$QEMU_AARCH64" -L "$ARM64_SYSROOT" "$WINE_ARM64" "$@"

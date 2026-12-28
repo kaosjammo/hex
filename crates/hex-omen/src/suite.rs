@@ -1,0 +1,908 @@
+use super::*;
+use hex_state::{rflags::*, *};
+use native::TARGET;
+use std::{
+    env,
+    process::{Child, Command, Stdio},
+};
+
+struct Random(u64);
+impl Random {
+    fn next(&mut self) -> u64 {
+        let mut x = self.0;
+        x ^= x << 13;
+        x ^= x >> 7;
+        x ^= x << 17;
+        self.0 = x;
+        x
+    }
+}
+#[derive(Clone)]
+struct Case {
+    state: GuestState,
+    mem: Scratch,
+    // Only architecturally undefined flag bits may be ignored.
+    undefined: u64,
+    exit: ExitKind,
+}
+impl Case {
+    fn new() -> Self {
+        let mut state = GuestState {
+            rip: IP,
+            rflags: DEFAULT | ARITH_MASK,
+            ..Default::default()
+        };
+        let mut random = Random(0xbadc0ffee);
+        for r in &mut state.gpr {
+            *r = random.next()
+        }
+        state.gpr[RSP] = DATA + 3584;
+        state.gpr[RSI] = DATA + 512;
+        state.gpr[RDI] = DATA + 1536;
+        state.gpr[RCX] = 7;
+        for v in &mut state.xmm {
+            *v = [random.next(), random.next()]
+        }
+        let mut mem = [0; PAGE];
+        for b in &mut mem {
+            *b = random.next() as u8
+        }
+        Self {
+            state,
+            mem,
+            undefined: 0,
+            exit: ExitKind::Continue,
+        }
+    }
+    fn flags(&self, undefined: u64) -> Self {
+        Self {
+            undefined,
+            ..self.clone()
+        }
+    }
+    fn exit(&self, exit: ExitKind) -> Self {
+        Self {
+            exit,
+            ..self.clone()
+        }
+    }
+}
+struct Oracle {
+    child: Child,
+    coverage: std::collections::BTreeSet<iced_x86::Mnemonic>,
+    total: usize,
+    failed: usize,
+    contracts: usize,
+}
+impl Oracle {
+    fn request(&mut self, c: &Case, bytes: &[u8]) -> (GuestState, Scratch) {
+        for i in iced_x86::Decoder::new(64, bytes, iced_x86::DecoderOptions::NONE) {
+            if i.mnemonic() != iced_x86::Mnemonic::Hlt {
+                self.coverage.insert(i.mnemonic());
+            }
+        }
+        let tx = self.child.stdin.as_mut().unwrap();
+        tx.write_all(&(bytes.len() as u16).to_le_bytes()).unwrap();
+        tx.write_all(bytes).unwrap();
+        write_state(tx, &c.state, &c.mem).unwrap();
+        read_state(self.child.stdout.as_mut().unwrap())
+            .unwrap_or_else(|e| panic!("worker error {e} for {bytes:02x?}"))
+    }
+    fn check(&mut self, c: &Case, bytes: &[u8]) {
+        self.total += 1;
+        if env::var_os("OMEN_TRACE").is_some() {
+            eprintln!("#{} {bytes:02x?}", self.total)
+        }
+        let (mut want, mem) = native::run(bytes, c.state.clone(), c.mem);
+        want.exit_kind = c.exit as u32;
+        let (mut got, actual) = self.request(c, bytes);
+        got.rflags &= !c.undefined;
+        want.rflags &= !c.undefined;
+        if got != want || mem != actual {
+            self.failed += 1;
+            if self.failed <= 20 {
+                eprintln!("case {} {bytes:02x?}, native -> SPELL", self.total);
+                for k in 0..16 {
+                    if want.gpr[k] != got.gpr[k] {
+                        eprintln!("gpr{k}: {:016x} -> {:016x}", want.gpr[k], got.gpr[k])
+                    }
+                    if want.xmm[k] != got.xmm[k] {
+                        eprintln!("xmm{k}: {:016x?} -> {:016x?}", want.xmm[k], got.xmm[k])
+                    }
+                }
+                for (name, a, b) in [
+                    ("rip", want.rip, got.rip),
+                    ("flags", want.rflags, got.rflags),
+                    ("mxcsr", want.mxcsr as u64, got.mxcsr as u64),
+                    ("x87 cw", want.fpu_cw as u64, got.fpu_cw as u64),
+                    ("exit", want.exit_kind as u64, got.exit_kind as u64),
+                    ("aux", want.exit_aux, got.exit_aux),
+                ] {
+                    if a != b {
+                        eprintln!("{name}: {a:x} -> {b:x}")
+                    }
+                }
+                if let Some(k) = (0..PAGE).find(|&k| mem[k] != actual[k]) {
+                    eprintln!("scratch+{k}: {:02x} -> {:02x}", mem[k], actual[k])
+                }
+            }
+        }
+    }
+    fn contract(&mut self, c: &Case, bytes: &[u8], expected: GuestState) {
+        let (s, mem) = self.request(c, bytes);
+        assert_eq!(s, expected, "{bytes:02x?}");
+        assert_eq!(mem, c.mem);
+        self.contracts += 1
+    }
+}
+pub fn verify() -> io::Result<()> {
+    if env::args().nth(1).as_deref() != Some("--verify-all") {
+        eprintln!("Usage: hex-omen --verify-all");
+        std::process::exit(2)
+    }
+    let profile = if cfg!(debug_assertions) {
+        "debug"
+    } else {
+        "release"
+    };
+    let worker = env::current_exe()?
+        .parent()
+        .unwrap()
+        .parent()
+        .unwrap()
+        .join("aarch64-unknown-linux-gnu")
+        .join(profile)
+        .join("hex-omen");
+    let child = Command::new(env::var_os("QEMU_AARCH64").expect("source scripts/env.sh"))
+        .arg("-L")
+        .arg(env::var_os("ARM64_SYSROOT").unwrap())
+        .arg(worker)
+        .arg("--arm64-worker")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()?;
+    let mut oracle = Oracle {
+        child,
+        coverage: Default::default(),
+        total: 0,
+        failed: 0,
+        contracts: 0,
+    };
+    deterministic(&mut oracle);
+    let count = oracle.total;
+    let failed = oracle.failed;
+    println!("Deterministic: {}/{count} passed", count - failed);
+    fuzz(&mut oracle);
+    let total = oracle.total - count;
+    println!(
+        "Random multi-instruction: {}/{total} passed",
+        total - (oracle.failed - failed)
+    );
+    contracts(&mut oracle);
+    println!(
+        "Additional ARM64 contract checks: {} passed",
+        oracle.contracts
+    );
+    println!("Decoded mnemonics covered: {}", oracle.coverage.len());
+    if env::var_os("OMEN_COVERAGE").is_some() {
+        println!("{:?}", oracle.coverage)
+    }
+    drop(oracle.child.stdin.take());
+    assert!(oracle.child.wait()?.success());
+    println!(
+        "Native vs SPELL: {} cases, {} mismatches",
+        oracle.total, oracle.failed
+    );
+    if oracle.failed != 0 {
+        std::process::exit(1)
+    }
+    Ok(())
+}
+fn encoding(w: u32, byte: u8, wide: u8, modrm: u8) -> Vec<u8> {
+    let mut b = Vec::new();
+    if w == 16 {
+        b.push(0x66)
+    } else if w == 64 {
+        b.push(0x48)
+    }
+    b.extend([if w == 8 { byte } else { wide }, modrm]);
+    b
+}
+fn deterministic(o: &mut Oracle) {
+    let c = Case::new();
+    o.check(&c, &[0x90]);
+    for w in [8, 16, 32, 64] {
+        let mask = u64::MAX >> (64 - w);
+        let sign = 1u64 << (w - 1);
+        for (a, b) in [
+            (0, 0),
+            (0, 1),
+            (15, 1),
+            (sign - 1, 1),
+            (sign, 1),
+            (sign, sign),
+            (mask, mask),
+            (mask, 1),
+            (sign + 1, mask),
+        ] {
+            for carry in [0, CF] {
+                let mut t = c.clone();
+                t.state.rflags = DEFAULT | carry | OF | AF;
+                t.state.gpr[RAX] = a | (!mask & 0xaabbccdd11223344);
+                t.state.gpr[RBX] = b;
+                for op in [0, 8, 16, 24, 32, 40, 48, 56, 0x84] {
+                    let undef = if matches!(op, 8 | 32 | 48 | 0x84) {
+                        AF
+                    } else {
+                        0
+                    };
+                    o.check(&t.flags(undef), &encoding(w, op, op + 1, 0xd8));
+                }
+                for (op, modrm) in [
+                    (0xfe, 0xc0),
+                    (0xfe, 0xc8),
+                    (0xf6, 0xd0),
+                    (0xf6, 0xd8),
+                    (0xf6, 0xe3),
+                    (0xf6, 0xeb),
+                ] {
+                    o.check(
+                        &t.flags(if modrm >= 0xe0 { SF | ZF | AF | PF } else { 0 }),
+                        &encoding(w, op, op + 1, modrm),
+                    )
+                }
+            }
+        }
+        for count in [0, 1, 2, 7, 8, 15, 16, 31, 32, 63, 64] {
+            let mut t = c.clone();
+            t.state.gpr[RCX] = count;
+            let n = count as u32 & if w == 64 { 63 } else { 31 };
+            for sub in [0, 1, 4, 5, 7] {
+                let undef = if n == 0 {
+                    0
+                } else {
+                    (if n > 1 { OF } else { 0 })
+                        | (if sub >= 4 { AF } else { 0 })
+                        | (if n >= w && matches!(sub, 4 | 5) {
+                            CF
+                        } else {
+                            0
+                        })
+                };
+                let case = t.flags(undef);
+                o.check(&case, &encoding(w, 0xd2, 0xd3, 0xc0 + sub * 8));
+                let mut code = encoding(w, 0xc0, 0xc1, 0xc0 + sub * 8);
+                code.push(count as u8);
+                o.check(&case, &code);
+            }
+            if w >= 16 && n <= w {
+                for op in [0xa4, 0xac] {
+                    let mut code = encoding(w, 0, 0x0f, op);
+                    code.extend([0xd8, count as u8]);
+                    o.check(
+                        &t.flags(if n == 0 {
+                            0
+                        } else if n == 1 {
+                            AF
+                        } else {
+                            AF | OF
+                        }),
+                        &code,
+                    );
+                }
+            }
+        }
+        for signed in [false, true] {
+            for (lo, hi, d) in [
+                (123, 0, 7),
+                (mask - 42, mask, 7),
+                (mask - 42, mask, mask - 6),
+                (7, 1, 5),
+                (mask, 3, 23),
+            ] {
+                if !signed && hi >= d {
+                    continue;
+                }
+                let mut t = c.flags(ARITH_MASK);
+                t.state.gpr[RAX] = if w == 8 { (lo & 255) | (hi << 8) } else { lo };
+                t.state.gpr[RDX] = hi;
+                t.state.gpr[RBX] = d;
+                o.check(
+                    &t,
+                    &encoding(w, 0xf6, 0xf7, if signed { 0xfb } else { 0xf3 }),
+                )
+            }
+        }
+    }
+    for src in 4..8 {
+        for dst in 0..8 {
+            o.check(&c, &[0x88, 0xc0 | src << 3 | dst])
+        }
+    }
+    for code in [
+        &[0x48, 0x89, 0x46, 0x08][..],
+        &[0x8a, 0x26],
+        &[0x66, 0x89, 0x06],
+        &[0x48, 0x8b, 0x44, 0xce, 0xf0],
+        &[0x48, 0x8d, 0x05, 0x88, 0, 0, 0],
+        &[0x48, 0x8b, 4, 0x25, 0, 2, 0, 0x30],
+        &[0x48, 0x0f, 0xbe, 0xc3],
+        &[0x0f, 0xb6, 0xc4],
+        &[0x48, 0x63, 0xc3],
+        &[0x48, 0xb8, 1, 2, 3, 4, 5, 6, 7, 8],
+        &[0x48, 0x87, 0xd8],
+        &[0x48, 0x87, 0x06],
+        &[0x48, 0x0f, 0xc8],
+        &[0x0f, 0xcb],
+        &[0x66, 0x98],
+        &[0x98],
+        &[0x48, 0x98],
+        &[0x66, 0x99],
+        &[0x99],
+        &[0x48, 0x99],
+        &[0xf8, 0xf9, 0xf5, 0x9f],
+        &[0x9e],
+        &[0x9c, 0x58],
+        &[0x9c, 0xf8, 0x9d],
+        &[0x54],
+        &[0x54, 0x5c],
+        &[0x50, 0x5b],
+        &[0x6a, 0xff],
+        &[0xff, 0x34, 0x24],
+        &[0x8f, 4, 0x24],
+        &[0x66, 0x50, 0x66, 0x5b],
+        &[0x48, 0x89, 0xe5, 0xc9],
+        &[0x0f, 0x1f, 0],
+        &[0xf3, 0x0f, 0x1e, 0xfa],
+        &[0xf3, 0x90],
+        &[0x0f, 0xae, 0xf0],
+    ] {
+        o.check(&c, code)
+    }
+    for code in [
+        &[0x48, 0x0f, 0xaf, 0xc3][..],
+        &[0x48, 0x6b, 0xc3, 0xf9],
+        &[0x66, 0x69, 0xc3, 0xff, 0x7f],
+    ] {
+        o.check(&c.flags(SF | ZF | AF | PF), code)
+    }
+    for cc in 0..16 {
+        for flags in [0, CF, PF, SF, ZF, OF, ARITH_MASK, SF | OF] {
+            let mut t = c.clone();
+            t.state.rflags = DEFAULT | flags;
+            o.check(&t, &[0x0f, 0x40 + cc, 0xc3]);
+            o.check(&t, &[0x0f, 0x90 + cc, 0xc4]);
+            o.check(&t, &[0x0f, 0x80 + cc, 250, 0, 0, 0]);
+        }
+    }
+    for code in [
+        &[0xe8, 251, 0, 0, 0][..],
+        &[0xff, 0xd0],
+        &[0xff, 0x16],
+        &[0xc3],
+        &[0xc2, 24, 0],
+        &[0xff, 0xe0],
+        &[0xe9, 251, 0, 0, 0],
+    ] {
+        let mut t = c.exit(match code[0] {
+            0xc3 | 0xc2 => ExitKind::Ret,
+            0xe9 => ExitKind::Continue,
+            0xff if code[1] == 0xe0 => ExitKind::IndirectJump,
+            _ => ExitKind::Call,
+        });
+        t.state.gpr[RAX] = TARGET;
+        for k in [512, 3584] {
+            t.mem[k..k + 8].copy_from_slice(&TARGET.to_le_bytes())
+        }
+        o.check(&t, code);
+    }
+    for op in [0xa4, 0xa5, 0xaa, 0xab, 0xa6, 0xae] {
+        for df in [0, DF] {
+            for rep in [0, 0xf3, 0xf2] {
+                for count in [0, 7] {
+                    let mut t = c.clone();
+                    t.state.rflags |= df;
+                    t.state.gpr[RCX] = count;
+                    t.mem[1536] = t.mem[512];
+                    t.state.gpr[RAX] = t.mem[512] as u64;
+                    let mut code = vec![];
+                    if rep != 0 {
+                        code.push(rep)
+                    }
+                    code.push(op);
+                    o.check(&t, &code);
+                    if matches!(op, 0xa5 | 0xab) {
+                        for prefix in [0x66, 0x48] {
+                            let mut b = code.clone();
+                            b.insert(b.len() - 1, prefix);
+                            o.check(&t, &b)
+                        }
+                    }
+                }
+            }
+        }
+    }
+    for w in [8, 16, 32, 64] {
+        for op in [0, 8, 32, 40, 48, 0xfe] {
+            let mut code = vec![0xf0];
+            code.extend(encoding(w, op, op + 1, if op == 0xfe { 6 } else { 0x1e }));
+            o.check(
+                &c.flags(if matches!(op, 8 | 32 | 48) { AF } else { 0 }),
+                &code,
+            );
+        }
+        for op in [0xb0, 0xc0] {
+            let mut code = vec![0xf0];
+            code.extend(encoding(w, 0x0f, 0x0f, op + u8::from(w != 8)));
+            code.push(0x1e);
+            o.check(&c, &code);
+            let mut t = c.clone();
+            t.mem[512..520].copy_from_slice(&t.state.gpr[0].to_le_bytes());
+            o.check(&t, &code)
+        }
+    }
+    bits(o, &c);
+    simd(o, &c);
+    edges(o, &c)
+}
+fn bits(o: &mut Oracle, c: &Case) {
+    for x in [0, 1, 16, 0x80000001, u64::MAX] {
+        let mut t = c.clone();
+        t.state.gpr[RBX] = x;
+        for op in [0xa3, 0xab, 0xb3, 0xbb] {
+            o.check(&t.flags(OF | SF | AF | PF), &[0x48, 0x0f, op, 0xd8])
+        }
+        for op in [0xbc, 0xbd] {
+            if x != 0 {
+                o.check(&t.flags(ARITH_MASK & !ZF), &[0x48, 0x0f, op, 0xc3])
+            }
+            o.check(
+                &t.flags(ARITH_MASK & !(ZF | CF)),
+                &[0xf3, 0x48, 0x0f, op, 0xc3],
+            )
+        }
+        o.check(&t, &[0xf3, 0x48, 0x0f, 0xb8, 0xc3]);
+    }
+}
+fn simd(o: &mut Oracle, c: &Case) {
+    for mode in 0..4 {
+        let mut t = c.clone();
+        t.state.mxcsr |= mode << 13;
+        t.state.fpu_cw |= (mode as u16) << 10;
+        o.check(&t, &[0x0f, 0xae, 0x1e, 0xd9, 0x7e, 4]); // stmxcsr, fnstcw
+        t.mem[512..516].copy_from_slice(&(0x1f81 | ((3 - mode) << 13)).to_le_bytes());
+        t.mem[516..518].copy_from_slice(&(0x037f | ((3 - mode as u16) << 10)).to_le_bytes());
+        o.check(&t, &[0x0f, 0xae, 0x16, 0xd9, 0x6e, 4]); // ldmxcsr, fldcw
+    }
+    for imm in [0, 4, 7, 0xff] {
+        o.check(c, &[0x66, 0x0f, 0xc5, 0xc1, imm]);
+        o.check(c, &[0x66, 0x0f, 0xc4, 0x06, imm]);
+        if std::is_x86_feature_detected!("sse4.1") {
+            for op in [0x14, 0x15, 0x16, 0x20, 0x22] {
+                for form in [0xc1, 0x06] {
+                    o.check(c, &[0x66, 0x0f, 0x3a, op, form, imm]);
+                    if matches!(op, 0x16 | 0x22) {
+                        o.check(c, &[0x66, 0x48, 0x0f, 0x3a, op, form, imm]);
+                    }
+                }
+            }
+        }
+    }
+    o.check(c, &[0x0f, 0x0d, 0x0e]);
+    for hint in 0..4 {
+        o.check(c, &[0x0f, 0x18, 0x06 | hint << 3]);
+    }
+    for op in [
+        0x68, 0x69, 0x6a, 0x6d, 0xd5, 0xee, 0xea, 0xde, 0xda, 0x67, 0x63, 0x6b,
+    ] {
+        for form in [0xc1, 0xc0, 0x06] {
+            o.check(c, &[0x66, 0x0f, op, form]);
+        }
+    }
+    if std::is_x86_feature_detected!("ssse3") {
+        o.check(c, &[0x66, 0x0f, 0x38, 0, 0xc1]);
+    }
+    for imm in [0, 0x1b, 0xe4, 0xff] {
+        for prefix in [0xf2, 0xf3] {
+            o.check(c, &[prefix, 0x0f, 0x70, 0xc1, imm]);
+        }
+        o.check(c, &[0x66, 0x0f, 0xc6, 0xc1, imm]);
+    }
+    for (prefix, opcode) in [
+        (0xf3, 0xe6),
+        (0xf2, 0xe6),
+        (0x66, 0xe6),
+        (0, 0x5b),
+        (0x66, 0x5b),
+        (0xf3, 0x5b),
+        (0, 0x5a),
+        (0x66, 0x5a),
+    ] {
+        // All rounding directions, with and without denormals-are-zero.
+        for control in 0..8 {
+            for input in [
+                [1.5f64.to_bits(), (-2.75f64).to_bits()],
+                [f64::NAN.to_bits(), 2147483648f64.to_bits()],
+                [0xc0300000_3fc00000, 0x7fc00001_4f000000],
+                [0xffffffff_7fffffff, 0x80000000_80000001],
+                [1, 0x80000000_00000001],
+            ] {
+                let mut t = c.clone();
+                t.state.mxcsr |= (control & 3) << 13 | (control >> 2) << 6;
+                t.state.xmm[1] = input;
+                t.mem[512..520].copy_from_slice(&input[0].to_le_bytes());
+                t.mem[520..528].copy_from_slice(&input[1].to_le_bytes());
+                for form in [0xc1, 0xc9, 0x06] {
+                    let code = [prefix, 0x0f, opcode, form];
+                    o.check(&t, &code[usize::from(prefix == 0)..]);
+                }
+            }
+        }
+    }
+    for prefix in [0, 0x66, 0xf2, 0xf3] {
+        for pred in 0..8 {
+            for form in [0xc1, 0xc0, 0x06] {
+                let mut t = c.clone();
+                t.state.xmm[0] = [1f64.to_bits(), 0x7ff80000_7fc00001];
+                t.state.xmm[1] = [2f64.to_bits(), (-1f64).to_bits()];
+                let code = [prefix, 0x0f, 0xc2, form, pred];
+                o.check(&t, &code[usize::from(prefix == 0)..]);
+            }
+        }
+    }
+    for prefix in [0, 0x66, 0xf2, 0xf3] {
+        let scalar = matches!(prefix, 0xf2 | 0xf3);
+        let double = matches!(prefix, 0x66 | 0xf2);
+        let mut t = c.clone();
+        t.state.xmm[0] = [0x4000000040800000, 0x4010000041000000];
+        t.state.xmm[1] = [0x3ff0000040000000, 0x400000003f800000];
+        for op in [
+            0x10, 0x11, 0x58, 0x59, 0x5c, 0x5e, 0x51, 0x5d, 0x5f, 0x2a, 0x2c, 0x2d, 0x5a, 0x2e,
+            0x2f, 0x54, 0x55, 0x56, 0x57, 0x14, 0x15,
+        ] {
+            if !matches!(op, 0x10 | 0x11 | 0x58 | 0x59 | 0x5c | 0x5e)
+                && scalar != matches!(op, 0x51 | 0x5d | 0x5f | 0x2a | 0x2c | 0x2d | 0x5a)
+            {
+                continue;
+            }
+            let mut code = vec![];
+            if prefix != 0 {
+                code.push(prefix)
+            }
+            code.extend([0x0f, op, 0xc1]);
+            o.check(&t, &code);
+            if matches!(op, 0x2e | 0x2f) {
+                for value in [
+                    0,
+                    if double {
+                        f64::NAN.to_bits()
+                    } else {
+                        f32::NAN.to_bits() as u64
+                    },
+                    t.state.xmm[1][0],
+                ] {
+                    let mut u = t.clone();
+                    u.state.xmm[0][0] = value;
+                    o.check(&u, &code)
+                }
+            }
+        }
+    }
+    for op in [
+        0x6f, 0x7f, 0xef, 0xdb, 0xdf, 0xeb, 0x60, 0x61, 0x62, 0x6c, 0x74, 0x75, 0x76, 0x64, 0x65,
+        0x66, 0xd7, 0xfc, 0xfd, 0xfe, 0xd4, 0xf8, 0xf9, 0xfa, 0xfb, 0xd1, 0xd2, 0xd3, 0xe1, 0xe2,
+        0xf1, 0xf2, 0xf3,
+    ] {
+        o.check(c, &[0x66, 0x0f, op, 0xc1]);
+    }
+    for op in [0x71, 0x72, 0x73] {
+        for sub in [2, 4, 6, 3, 7] {
+            if (sub == 4 && op == 0x73) || (matches!(sub, 3 | 7) && op != 0x73) {
+                continue;
+            }
+            for count in [0, 3, 16, 32, 64, 255] {
+                o.check(c, &[0x66, 0x0f, op, 0xc0 + 8 * sub, count])
+            }
+        }
+    }
+    for code in [
+        &[0x66, 0x0f, 0x70, 0xc1, 0x1b][..],
+        &[0x0f, 0xc6, 0xc1, 0x93],
+        &[0x0f, 0x12, 0xc1],
+        &[0x0f, 0x16, 0xc1],
+        &[0x66, 0x0f, 0x12, 0x06],
+        &[0x66, 0x0f, 0x16, 0x06],
+        &[0x0f, 0x13, 0x06],
+        &[0x0f, 0x17, 0x06],
+        &[0x66, 0x0f, 0x6e, 0xc1],
+        &[0x66, 0x48, 0x0f, 0x6e, 0xc1],
+        &[0x66, 0x0f, 0x7e, 0xc1],
+        &[0xf3, 0x0f, 0x7e, 0xc1],
+        &[0xf2, 0x0f, 0x10, 0x06],
+        &[0xf3, 0x0f, 0x10, 0x06],
+        &[0xf3, 0x0f, 0x6f, 0x06],
+        &[0x0f, 0x28, 0x06],
+    ] {
+        o.check(c, code)
+    }
+}
+fn fuzz(o: &mut Oracle) {
+    let mut rng = Random(0x79d152db3f6a9107);
+    for _ in 0..2048 {
+        let mut t = Case::new();
+        for r in &mut t.state.gpr {
+            *r = rng.next()
+        }
+        t.state.gpr[RSP] = DATA + 3584;
+        t.state.gpr[RSI] = DATA + 512;
+        t.state.rflags = DEFAULT | rng.next() & ARITH_MASK;
+        let mut code = Vec::new();
+        for _ in 0..4 + rng.next() % 13 {
+            let w = 8 << (rng.next() % 4);
+            let dst = (rng.next() % 4) as u8;
+            let src = (rng.next() % 4) as u8;
+            let modrm = if rng.next() % 5 == 0 {
+                6 | src << 3
+            } else {
+                0xc0 | dst | src << 3
+            };
+            // Every flag consumed later (including CF for ADC/SBB) must be
+            // defined. One-bit shifts always define OF, and no op reads AF.
+            match rng.next() % 12 {
+                0 => {
+                    let sub = [4, 5, 7][rng.next() as usize % 3];
+                    code.extend(encoding(w, 0xd0, 0xd1, 0xc0 | sub << 3 | dst));
+                    t.undefined = AF;
+                    continue;
+                }
+                1 => {
+                    code.extend([
+                        0x0f,
+                        0x90 + (rng.next() % 16) as u8,
+                        0xc0 + (rng.next() % 8) as u8,
+                    ]);
+                    continue;
+                }
+                2 => {
+                    code.extend(encoding(
+                        w.max(16),
+                        0x0f,
+                        0x0f,
+                        0x40 + (rng.next() % 16) as u8,
+                    ));
+                    code.push(0xc0 | dst << 3 | src);
+                    continue;
+                }
+                3 => {
+                    let op =
+                        [0xfc, 0xf9, 0xfe, 0xd4, 0xef, 0xdb, 0x64, 0x60][rng.next() as usize % 8];
+                    code.extend([0x66, 0x0f, op, 0xc0 | dst << 3 | src]);
+                    continue;
+                }
+                4 => {
+                    code.extend(encoding(
+                        w,
+                        0xfe,
+                        0xff,
+                        0xc0 | dst | ((rng.next() as u8 & 1) << 3),
+                    ));
+                    t.undefined = 0;
+                    continue;
+                }
+                5 => {
+                    let sub = rng.next() as u8 % 8;
+                    code.extend(encoding(w, 0x80, 0x83, 0xc0 | sub << 3 | dst));
+                    code.push(rng.next() as u8);
+                    t.undefined = if matches!(sub, 1 | 4 | 6) { AF } else { 0 };
+                    continue;
+                }
+                _ => (),
+            }
+            let op = [0, 8, 16, 24, 32, 40, 48, 56, 0x88, 0x84][rng.next() as usize % 10];
+            code.extend(encoding(w, op, op + 1, modrm));
+            if op != 0x88 {
+                t.undefined = if matches!(op, 8 | 32 | 48 | 0x84) {
+                    AF
+                } else {
+                    0
+                }
+            }
+        }
+        o.check(&t, &code)
+    }
+}
+fn contracts(o: &mut Oracle) {
+    let c = Case::new();
+    let mut misaligned = c.clone();
+    misaligned.state.gpr[RSI] += 15;
+    let mut s = misaligned.state.clone();
+    s.exit_kind = ExitKind::Trap as u32;
+    o.contract(&misaligned, &[0x0f, 0x28, 0x06], s.clone());
+    s.exit_kind = ExitKind::Unimplemented as u32;
+    s.exit_aux = 3;
+    o.contract(&misaligned, &[0x48, 0x87, 0x06], s);
+    let mut reserved = c.clone();
+    reserved.mem[512..516].copy_from_slice(&0x10000u32.to_le_bytes());
+    let mut trapped = reserved.state.clone();
+    trapped.exit_kind = ExitKind::Trap as u32;
+    o.contract(&reserved, &[0x0f, 0xae, 0x16], trapped);
+    let mut mm = c.clone();
+    mm.state.x87_st[1] = 0x1122334455667788;
+    let mut s = mm.state.clone();
+    s.rip += 4;
+    s.xmm[0] = [mm.state.x87_st[1], 0];
+    o.contract(&mm, &[0xf3, 0x0f, 0xd6, 0xc1], s);
+    for (code, kind, aux) in [
+        (&[0x0f, 0xa2][..], ExitKind::Cpuid, 0),
+        (&[0x0f, 0x31], ExitKind::Rdtsc, 0),
+        (&[0x0f, 1, 0xf9], ExitKind::Rdtsc, 1),
+        (&[0x0f, 5], ExitKind::Syscall, IP),
+        (&[0x0f, 1, 0xd0], ExitKind::Xgetbv, 0),
+        (&[0xcc], ExitKind::Trap, 0),
+        (&[0x0f, 0x0b], ExitKind::Trap, 0),
+        (&[0xf4], ExitKind::Unimplemented, 1),
+    ] {
+        let mut s = c.state.clone();
+        s.exit_kind = kind as u32;
+        s.exit_aux = aux;
+        if !matches!(kind, ExitKind::Trap | ExitKind::Unimplemented) {
+            s.rip += code.len() as u64
+        }
+        o.contract(&c, code, s)
+    }
+    for w in [8, 16, 32, 64] {
+        for sub in [0xf3, 0xfb] {
+            let mut t = c.clone();
+            t.state.gpr[RBX] = 0;
+            let mut s = t.state.clone();
+            s.exit_kind = ExitKind::Trap as u32;
+            o.contract(&t, &encoding(w, 0xf6, 0xf7, sub), s)
+        }
+    }
+    for w in [8, 16, 32, 64] {
+        for signed in [false, true] {
+            let mut t = c.clone();
+            let sign = 1u64 << (w - 1);
+            t.state.gpr[RBX] = if signed { u64::MAX } else { 1 };
+            t.state.gpr[RDX] = if signed { u64::MAX } else { 1 };
+            t.state.gpr[RAX] = if w == 8 {
+                if signed { 0xff80 } else { 0x100 }
+            } else {
+                sign
+            };
+            let mut s = t.state.clone();
+            s.exit_kind = ExitKind::Trap as u32;
+            o.contract(
+                &t,
+                &encoding(w, 0xf6, 0xf7, if signed { 0xfb } else { 0xf3 }),
+                s,
+            )
+        }
+    }
+    for prefix in [0x64, 0x65] {
+        let mut t = c.clone();
+        if prefix == 0x64 {
+            t.state.fs_base = DATA
+        } else {
+            t.state.gs_base = DATA
+        }
+        let code = [prefix, 0x48, 0x8b, 4, 0x25, 0x30, 0, 0, 0];
+        let mut s = t.state.clone();
+        s.gpr[0] = u64::from_le_bytes(t.mem[48..56].try_into().unwrap());
+        s.rip += code.len() as u64;
+        o.contract(&t, &code, s)
+    }
+}
+
+fn edges(o: &mut Oracle, c: &Case) {
+    for w in [16, 32, 64] {
+        for offset in 1..=16 - w / 8 {
+            let mut t = c.clone();
+            t.state.gpr[RSI] += offset as u64;
+            o.check(&t, &encoding(w, 0, 0x87, 0x1e));
+            let mut code = vec![0xf0];
+            code.extend(encoding(w, 0, 0x01, 0x1e));
+            o.check(&t, &code);
+            let mut code = vec![0xf0];
+            code.extend(encoding(w, 0, 0x0f, 0xb1));
+            code.push(0x1e);
+            o.check(&t, &code);
+            let at = 512 + offset as usize;
+            t.mem[at..at + 8].copy_from_slice(&t.state.gpr[0].to_le_bytes());
+            o.check(&t, &code);
+        }
+    }
+    let mut alias = c.clone();
+    alias.state.gpr[RCX] = 0x12345678_ffffffff;
+    o.check(&alias, &[0x0f, 0xb1, 0xd9]);
+    o.check(&alias, &[0x0f, 0xb1, 0xd8]);
+    o.check(&alias, &[0x0f, 0xb1, 0xc1]);
+    for flags in [0, ZF] {
+        for count in [0, 1, 2, 1 << 32] {
+            let mut t = c.clone();
+            t.state.gpr[RCX] = count;
+            t.state.rflags = DEFAULT | flags;
+            for op in 0xe0..=0xe3 {
+                o.check(&t, &[op, 94]);
+                o.check(&t, &[0x67, op, 93]);
+            }
+            for cc in 0..16 {
+                o.check(&t, &[0x70 + cc, 94])
+            }
+        }
+    }
+    for code in [
+        &[0xeb, 94][..],
+        &[0xd9, 0xd0],
+        &[0xf3, 0x0f, 0x1e, 0xfb],
+        &[0x0f, 0xae, 0xe8],
+        &[0x0f, 0xae, 0xf8],
+        &[0xfd],
+        &[0xfd, 0xfc],
+        &[0x67, 0x48, 0x8b, 0x06],
+        &[0x48, 0x8d, 4, 0x25, 0xff, 0xff, 0xff, 0xff],
+        &[0x67, 0x48, 0x8d, 4, 0x25, 0xff, 0xff, 0xff, 0xff],
+        &[0x48, 0xa1, 0, 2, 0, 0x30, 0, 0, 0, 0],
+        &[0x0f, 0xb1, 0xd9],
+        &[0x0f, 0xc1, 0xc0],
+        &[0x86, 0xe0],
+        &[0x48, 0x83, 0xd0, 0xff],
+        &[0x48, 0x83, 0xd8, 0x80],
+        &[0x4c, 0x8b, 0x56, 7],
+        &[0x4d, 0x89, 0xd7],
+        &[0x45, 0x8a, 0xd7],
+        &[0x45, 0x88, 0xf9],
+        &[0x40, 0x88, 0xe6],
+        &[0xf0, 0x48, 0xff, 0x0e],
+        &[0x67, 0xf3, 0xa4],
+        &[0xd1, 0xf0],
+        &[0x48, 0x0f, 0xa5, 0xd8],
+        &[0x0f, 0xad, 0xda],
+    ] {
+        let undefined = if code == [0xd1, 0xf0] {
+            AF
+        } else if code.contains(&0x0f) && matches!(code[code.len() - 2], 0xa5 | 0xad) {
+            AF | OF
+        } else {
+            0
+        };
+        o.check(&c.flags(undefined), code);
+    }
+    for v in [0, 1, 63, 64, 65, u64::MAX] {
+        let mut t = c.clone();
+        t.state.gpr[RCX] = v;
+        o.check(&t.flags(OF | SF | AF | PF), &[0x48, 0x0f, 0xab, 0x0e]);
+    }
+    o.check(c, &[0x66, 0x0f, 0x28, 0xc1]);
+    let mut nan = c.clone();
+    nan.state.xmm[0] = [0, 0xfff80000_00000007];
+    nan.state.xmm[1] = [0, 0x7ff00000_00000005];
+    o.check(&nan, &[0x66, 0x0f, 0x5e, 0xc1]);
+    nan.state.xmm[0] = [0x7fc00001_00000000, 0xff800000_40000000];
+    nan.state.xmm[1] = [0x7f800001_00000000, 0xff800000_40800000];
+    o.check(&nan, &[0x0f, 0x5e, 0xc1]);
+    for val in [
+        0.0f64,
+        -0.0,
+        0.5,
+        1.5,
+        -2.5,
+        2147483648.0,
+        1e100,
+        f64::INFINITY,
+        f64::NAN,
+    ] {
+        for mode in 0..4 {
+            let mut t = c.clone();
+            t.state.mxcsr |= mode << 13;
+            t.state.xmm[1][0] = val.to_bits();
+            t.state.xmm[0][0] = 0;
+            for op in [0x2c, 0x2d, 0x5d, 0x5f, 0x51, 0x5e, 0x5a] {
+                o.check(&t, &[0xf2, 0x0f, op, 0xc1]);
+                if matches!(op, 0x2c | 0x2d) {
+                    o.check(&t, &[0xf2, 0x48, 0x0f, op, 0xc1])
+                }
+            }
+        }
+    }
+}

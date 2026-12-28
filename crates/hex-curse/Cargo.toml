@@ -1,0 +1,13 @@
+[package]
+name = "hex-curse"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "CURSE: Compact Unwind, Recovery & SEH Engine"
+
+[features]
+default = []
+std = []
+
+[dependencies]
+hex-state.workspace = true

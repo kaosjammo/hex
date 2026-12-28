@@ -1,0 +1,13 @@
+[package]
+name = "hex-charm"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "CHARM: Cross-block Hot-trace Adaptive Recompiler & Memory-elider (Tier 1)"
+
+[features]
+default = []
+std = ["hex-state/std"]
+
+[dependencies]
+hex-state.workspace = true

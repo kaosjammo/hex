@@ -1,0 +1,21 @@
+[package]
+name = "hex-rune"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "RUNE: Register-mapped Unified Native Execution (Wine ARM64EC DLL ABI & dispatcher)"
+
+[lib]
+crate-type = ["rlib", "staticlib"]
+
+[features]
+default = []
+trace = []
+progress = []
+std = ["hex-state/std", "hex-ward/std", "hex-curse/std", "hex-spell/std"]
+
+[dependencies]
+hex-state.workspace = true
+hex-ward.workspace = true
+hex-curse.workspace = true
+hex-spell.workspace = true

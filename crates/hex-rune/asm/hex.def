@@ -1,0 +1,22 @@
+LIBRARY hex.dll
+EXPORTS
+    ProcessInit
+    ThreadInit
+    ProcessTerm
+    ThreadTerm
+    BTCpu64IsProcessorFeaturePresent
+    UpdateProcessorInformation
+    BeginSimulation
+    ResetToConsistentState
+    BTCpu64FlushInstructionCache
+    FlushInstructionCacheHeavy
+    BTCpu64NotifyMemoryDirty
+    BTCpu64NotifyReadFile
+    NotifyMapViewOfSection
+    NotifyUnmapViewOfSection
+    NotifyMemoryAlloc
+    NotifyMemoryFree
+    NotifyMemoryProtect
+    ExitToX64 DATA
+    RetToEntryThunk DATA
+    DispatchJump DATA

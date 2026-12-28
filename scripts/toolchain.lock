@@ -1,0 +1,11 @@
+dd881cd289f588cae10e098b675fe77e2dc66cba7246a2ef2381f33a0f363c13 rustup-init https://static.rust-lang.org/rustup/archive/1.29.4/x86_64-unknown-linux-gnu/rustup-init
+7f4e94c4c3a22644d55d161c15c3c0cb4aae2373a83af87e460bb8c0af7058be llvm.tar.xz https://github.com/mstorsjo/llvm-mingw/releases/download/20261215/llvm-mingw-20261215-ucrt-ubuntu-22.04-x86_64.tar.xz
+0dd5089160a469ed511f8ba9fa73399126247be03638429df5d4009ffae14940 hangover.tar https://github.com/AndreRH/hangover/releases/download/hangover-12.0-rc3/hangover_12.0-rc3_debian13_trixie_arm64.tar
+db4a41bb5f5c4fa331a4fa0fd3a35222d3c61465351955c67001d701b435038a openttd.zip https://cdn.openttd.org/openttd-releases/16.0/openttd-16.0-windows-win64.zip
+ca6ede739327a20ae5a3498230c8a3a9a072c586e131bc6bcc1201eb1725e336 qemu-user.deb https://deb.debian.org/debian/pool/main/q/qemu/qemu-user_10.0.13+ds-0+deb13u1_amd64.deb
+0966fc3da1a26cc57647c68b5736f791b6e7eb498173a7993f63b6c89b4ed4f5 libc6.deb https://deb.debian.org/debian/pool/main/g/glibc/libc6_2.41-12+deb13u5_arm64.deb
+ff13ef61799ef4a9526a9e9568a8b91311f25f4211ea2ab1dd63028c000b0451 libc6-dev.deb https://deb.debian.org/debian/pool/main/g/glibc/libc6-dev_2.41-12+deb13u5_arm64.deb
+1108bc87879833d6d9a145f22a4a15cddb34e065b4b5f4b97bee586adbac2851 libgcc-s1.deb https://deb.debian.org/debian/pool/main/g/gcc-14/libgcc-s1_14.2.0-19_arm64.deb
+64b8ebc7182a69aa9525df6eab5e7eb849b947e350d821549f8a8a3e9b19e5ba libgcc-14-dev.deb https://deb.debian.org/debian/pool/main/g/gcc-14/libgcc-14-dev_14.2.0-19_arm64.deb
+dc68dd53c7356598d005866da0d19d7bd33af2a62971aced624cdf04492902b4 linux-libc-dev.deb https://deb.debian.org/debian/pool/main/l/linux/linux-libc-dev_6.12.107-1_all.deb
+6669b0c52a2e7c6af9adfdabce3ff6e286065cdfbc7b85280862b5f799daebee libstdcpp.deb https://deb.debian.org/debian/pool/main/g/gcc-14/libstdc++6_14.2.0-19_arm64.deb

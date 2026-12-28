@@ -1,0 +1,16 @@
+[package]
+name = "hex-omen"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "OMEN: Oracle for Machine-state Equivalence & Native-comparison (x86-64 differential fuzzer)"
+
+[dependencies]
+hex-state = { workspace = true, features = ["std"] }
+
+[target.'cfg(target_arch = "x86_64")'.dependencies]
+iced-x86.workspace = true
+
+[target.'cfg(target_arch = "aarch64")'.dependencies]
+hex-ward = { workspace = true, features = ["std"] }
+hex-spell = { workspace = true, features = ["std"] }

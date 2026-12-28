@@ -1,0 +1,30 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/hex-state",
+    "crates/hex-ward",
+    "crates/hex-curse",
+    "crates/hex-spell",
+    "crates/hex-charm",
+    "crates/hex-magic",
+    "crates/hex-rune",
+    "crates/hex-omen",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+
+[workspace.dependencies]
+iced-x86 = { version = "1.21", default-features = false, features = ["no_std", "decoder", "fast_fmt"] }
+object = { version = "0.36", default-features = false, features = ["read_core", "pe"] }
+hex-state = { path = "crates/hex-state" }
+hex-ward = { path = "crates/hex-ward" }
+hex-curse = { path = "crates/hex-curse" }
+hex-spell = { path = "crates/hex-spell" }
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+panic = "abort"

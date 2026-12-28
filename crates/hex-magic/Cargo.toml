@@ -1,0 +1,11 @@
+[package]
+name = "hex-magic"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "MAGIC: Machine-code AOT Generator & Install-time Compiler (.pdata AOT + PE analyzer)"
+
+[dependencies]
+hex-state = { workspace = true, features = ["std"] }
+iced-x86 = { workspace = true, features = ["instr_info"] }
+object.workspace = true

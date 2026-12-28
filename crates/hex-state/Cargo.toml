@@ -1,0 +1,10 @@
+[package]
+name = "hex-state"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "HEX shared guest architectural state and execution contract (no_std)"
+
+[features]
+default = []
+std = []
