@@ -28,6 +28,7 @@ extern "system" fn ThreadInit() -> i32 {
 #[unsafe(no_mangle)]
 extern "system" fn ProcessTerm(process: usize, post: i32, status: i32) {
     if post == 0 && process == 0 {
+        crate::grimoire_v2::flush_to_disk();
         crate::dispatch::report();
     }
     trace!("ProcessTerm process={process:#x} post={post} status={status:#x}");
@@ -189,22 +190,26 @@ fn invalidate(addr: usize, size: usize) {
 #[unsafe(no_mangle)]
 extern "system" fn BTCpu64FlushInstructionCache(addr: usize, size: usize) {
     crate::pack::dirty(addr, size);
+    crate::grimoire_v2::dirty(addr, size);
     invalidate(addr, size)
 }
 #[unsafe(no_mangle)]
 extern "system" fn FlushInstructionCacheHeavy(addr: usize, size: usize) {
     crate::pack::dirty(addr, size);
+    crate::grimoire_v2::dirty(addr, size);
     invalidate(addr, size)
 }
 #[unsafe(no_mangle)]
 extern "system" fn BTCpu64NotifyMemoryDirty(addr: usize, size: usize) {
     crate::pack::dirty(addr, size);
+    crate::grimoire_v2::dirty(addr, size);
     invalidate(addr, size)
 }
 #[unsafe(no_mangle)]
 extern "system" fn BTCpu64NotifyReadFile(_: usize, buf: usize, len: usize, post: i32, status: i32) {
     if len != 0 && (post == 0 || status >= 0) {
         crate::pack::dirty(buf, len);
+        crate::grimoire_v2::dirty(buf, len);
         invalidate(buf, len);
     }
 }
@@ -236,10 +241,12 @@ extern "system" fn NotifyUnmapViewOfSection(base: usize, post: i32, status: i32)
             UNMAP_SIZE[idx].store(size, Relaxed);
             crate::tso_guard::invalidate_ro_cache_range(base as u64, size);
             crate::pack::dirty(base, size);
+            crate::grimoire_v2::dirty(base, size);
             invalidate_range(base as u64, size);
         } else {
             crate::tso_guard::invalidate_ro_cache_range(0, 0);
             crate::pack::dirty(base, 1);
+            crate::grimoire_v2::dirty(base, 1);
             invalidate_all();
         }
     } else if status >= 0 {
@@ -255,6 +262,7 @@ extern "system" fn NotifyUnmapViewOfSection(base: usize, post: i32, status: i32)
         }
         crate::tso_guard::invalidate_ro_cache_range(0, 0);
         crate::pack::dirty(base, 1);
+        crate::grimoire_v2::dirty(base, 1);
         invalidate_all();
     }
 }
@@ -318,6 +326,7 @@ extern "system" fn NotifyMemoryFree(addr: usize, size: usize, _: u32, post: i32,
 extern "system" fn NotifyMemoryProtect(addr: usize, size: usize, _: u32, post: i32, status: i32) {
     if post == 0 || status >= 0 {
         crate::tso_guard::invalidate_ro_cache_range(addr as u64, size);
+        crate::grimoire_v2::dirty(addr, size);
         invalidate(addr, size);
     }
 }

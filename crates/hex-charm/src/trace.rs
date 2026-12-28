@@ -121,6 +121,7 @@ impl Default for LabelMap {
 
 impl LabelMap {
     #[inline]
+    #[allow(dead_code)]
     pub fn with_capacity(cap: usize) -> Self {
         Self {
             entries: Vec::with_capacity(cap),
@@ -203,6 +204,23 @@ pub(crate) struct Trace {
 }
 
 impl Trace {
+    pub(crate) fn clear(&mut self) {
+        self.insns.clear();
+        self.unsupported = None;
+        self.written = 0;
+        self.blocks = 0;
+        self.labels.clear();
+        self.target_idx.clear();
+        self.fall_idx.clear();
+        self.leaf_entry_push.clear();
+        self.inlined_ret.clear();
+        self.exit_live.clear();
+        self.ro_call_targets.clear();
+        self.peek_ranges.clear();
+        self.has_flag_writer = false;
+        self.has_ro_call = false;
+        self.is_linear = false;
+    }
     #[inline]
     pub fn exit_live_of(&self, ip: u64) -> u32 {
         for &(k, v) in &self.exit_live {
@@ -750,10 +768,14 @@ impl Trace {
 
     fn build_edges_from_labels(&mut self) {
         let n = self.insns.len();
-        self.target_idx = alloc::vec![None; n];
-        self.fall_idx = alloc::vec![None; n];
-        self.leaf_entry_push = alloc::vec![None; n];
-        self.inlined_ret = alloc::vec![None; n];
+        self.target_idx.clear();
+        self.target_idx.resize(n, None);
+        self.fall_idx.clear();
+        self.fall_idx.resize(n, None);
+        self.leaf_entry_push.clear();
+        self.leaf_entry_push.resize(n, None);
+        self.inlined_ret.clear();
+        self.inlined_ret.resize(n, None);
         for (k, i) in self.insns.iter().enumerate() {
             if conditional(i) || i.is_jmp_short_or_near() {
                 self.target_idx[k] = self.labels.get(&i.near_branch_target()).copied();
@@ -773,25 +795,46 @@ impl Trace {
 
     /// Multi-block CFG region decoder for RUNE v2 with small read-only leaf CALL inlining
     /// and tiny pre-EC wrapper inlining.
+    #[allow(dead_code)]
     pub fn decode_region(
+        start_ip: u64,
+        cfg: CharmConfig,
+        read: impl FnMut(u64, &mut [u8]) -> usize,
+        is_readonly: impl FnMut(u64) -> bool,
+        is_ec: impl FnMut(u64) -> bool,
+        is_compiled: impl FnMut(u64) -> bool,
+    ) -> Self {
+        let mut trace = Self::default();
+        let mut probe = Asm::default();
+        trace.decode_region_into(
+            &mut probe,
+            start_ip,
+            cfg,
+            read,
+            is_readonly,
+            is_ec,
+            is_compiled,
+        );
+        trace
+    }
+
+    /// Reusable-buffer variant of `decode_region` (zero steady-state heap allocations!).
+    pub fn decode_region_into(
+        &mut self,
+        probe: &mut Asm,
         start_ip: u64,
         cfg: CharmConfig,
         mut read: impl FnMut(u64, &mut [u8]) -> usize,
         mut is_readonly: impl FnMut(u64) -> bool,
         mut is_ec: impl FnMut(u64) -> bool,
         mut is_compiled: impl FnMut(u64) -> bool,
-    ) -> Self {
+    ) {
         if !cfg.trace_fusion || cfg.max_trace_blocks <= 1 {
-            return Self::decode(start_ip, cfg, read);
+            *self = Self::decode(start_ip, cfg, read);
+            return;
         }
-        let mut trace = Self {
-            insns: Vec::with_capacity(24),
-            labels: LabelMap::with_capacity(24),
-            leaf_entry_push: Vec::with_capacity(24),
-            inlined_ret: Vec::with_capacity(24),
-            ..Self::default()
-        };
-        let mut probe = Asm::default();
+        self.clear();
+        let trace = self;
         let mut queue = [0u64; 16];
         let mut q_head = 0usize;
         let mut q_tail = 1usize;
@@ -916,7 +959,7 @@ impl Trace {
                                 trace.inlined_ret.push(None);
                                 trace.unsupported = Some(ip);
                                 trace.build_edges_from_labels();
-                                return trace;
+                                return;
                             }
                             need_pop = true;
                             continue 'win;
@@ -937,7 +980,7 @@ impl Trace {
                         if callee != start_ip
                             && !trace.labels.contains_key(&callee)
                             && let Some((leaf, needs_push, wrote_mem, fast_taken)) =
-                                try_decode_leaf(callee, false, &mut probe, &mut read)
+                                try_decode_leaf(callee, false, probe, &mut read)
                         {
                             inlined_count += 1;
                             trace.blocks += usize::from(new_block);
@@ -993,7 +1036,7 @@ impl Trace {
                             && !trace.labels.contains_key(&callee)
                             && let Some(wrapper) = try_decode_pre_ec_wrapper(
                                 callee,
-                                &mut probe,
+                                probe,
                                 &mut read,
                                 &mut is_readonly,
                                 &mut is_ec,
@@ -1126,8 +1169,10 @@ impl Trace {
 
         // Resolve intra-region CFG edges (`target_idx` and `fall_idx`).
         let n = trace.insns.len();
-        trace.target_idx = alloc::vec![None; n];
-        trace.fall_idx = alloc::vec![None; n];
+        trace.target_idx.clear();
+        trace.target_idx.resize(n, None);
+        trace.fall_idx.clear();
+        trace.fall_idx.resize(n, None);
         let mut linear = true;
         for (k, i) in trace.insns.iter().enumerate() {
             if let Some(iret) = trace.inlined_ret[k] {
@@ -1177,7 +1222,6 @@ impl Trace {
             }
         }
         trace.is_linear = linear;
-        trace
     }
 
     /// Peek up to 10 straight-line instructions at each direct external exit target

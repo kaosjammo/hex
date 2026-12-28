@@ -12,6 +12,8 @@ const BLOOM_WORDS: usize = 512; // 4 KiB (32,768 bits) L1d-resident pre-filter
 static UNALIGNED_BLOOM: [AtomicU64; BLOOM_WORDS] = [const { AtomicU64::new(0) }; BLOOM_WORDS];
 static UNALIGNED_SITES: [AtomicU64; UNALIGNED_SLOTS] = [const { AtomicU64::new(0) }; UNALIGNED_SLOTS];
 static UNALIGNED_COUNT: AtomicU64 = AtomicU64::new(0);
+static NEW_UNALIGNED_SITES: [AtomicU64; 1024] = [const { AtomicU64::new(0) }; 1024];
+static NEW_UNALIGNED_COUNT: AtomicU64 = AtomicU64::new(0);
 static UNALIGNED_OVERFLOW: AtomicBool = AtomicBool::new(false);
 static VEH_INSTALLED: AtomicBool = AtomicBool::new(false);
 
@@ -115,9 +117,9 @@ fn bloom_bits(rip: u64) -> (usize, u64, usize, u64) {
     (b1 >> 6, 1u64 << (b1 & 63), b2 >> 6, 1u64 << (b2 & 63))
 }
 
-pub fn mark_unaligned(rip: u64) {
+fn insert_unaligned_site(rip: u64) -> bool {
     if rip == 0 {
-        return;
+        return false;
     }
     let (w1, m1, w2, m2) = bloom_bits(rip);
     UNALIGNED_BLOOM[w1].fetch_or(m1, Relaxed);
@@ -127,7 +129,7 @@ pub fn mark_unaligned(rip: u64) {
         let idx = (start + step) & (UNALIGNED_SLOTS - 1);
         let cur = UNALIGNED_SITES[idx].load(Relaxed);
         if cur == rip {
-            return;
+            return false;
         }
         if cur == 0
             && UNALIGNED_SITES[idx]
@@ -138,10 +140,65 @@ pub fn mark_unaligned(rip: u64) {
             if cnt >= (UNALIGNED_SLOTS as u64) * 3 / 4 {
                 UNALIGNED_OVERFLOW.store(true, Relaxed);
             }
-            return;
+            return true;
         }
     }
     UNALIGNED_OVERFLOW.store(true, Relaxed);
+    true
+}
+
+pub fn mark_unaligned(rip: u64) {
+    if insert_unaligned_site(rip) {
+        let idx = NEW_UNALIGNED_COUNT.fetch_add(1, Relaxed) as usize;
+        if idx < NEW_UNALIGNED_SITES.len() {
+            NEW_UNALIGNED_SITES[idx].store(rip, Relaxed);
+        }
+    }
+}
+
+/// Pre-seed unaligned sites from Grimoire v2 before execution begins so warm runs
+/// incur zero misalignment VEH traps (`misalign_healed = 0`).
+pub fn seed_unaligned(rips: &[u64]) {
+    for &rip in rips {
+        let _ = insert_unaligned_site(rip);
+    }
+}
+
+pub fn snapshot_unaligned() -> alloc::vec::Vec<u64> {
+    let mut out = alloc::vec::Vec::new();
+    if UNALIGNED_COUNT.load(Relaxed) == 0 {
+        return out;
+    }
+    for slot in &UNALIGNED_SITES {
+        let v = slot.load(Relaxed);
+        if v != 0 {
+            out.push(v);
+        }
+    }
+    out.sort_unstable();
+    out.dedup();
+    out
+}
+
+#[inline]
+pub fn new_unaligned_count() -> u64 {
+    NEW_UNALIGNED_COUNT.load(Relaxed)
+}
+
+pub fn is_new_unaligned(rip: u64) -> bool {
+    let cnt = NEW_UNALIGNED_COUNT.load(Relaxed) as usize;
+    if cnt == 0 {
+        return false;
+    }
+    if cnt > NEW_UNALIGNED_SITES.len() {
+        return is_unaligned(rip);
+    }
+    for i in 0..cnt {
+        if NEW_UNALIGNED_SITES[i].load(Relaxed) == rip {
+            return true;
+        }
+    }
+    false
 }
 
 pub fn is_unaligned(rip: u64) -> bool {
@@ -171,6 +228,7 @@ pub fn is_unaligned(rip: u64) -> bool {
     true
 }
 
+#[allow(dead_code)]
 pub fn unaligned_count() -> u64 {
     UNALIGNED_COUNT.load(Relaxed)
 }

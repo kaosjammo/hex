@@ -80,7 +80,7 @@ pub fn report() {
         stats.reclaimed_slabs,
         hex_curse::stats().reclaimed_blocks
     ));
-    let healed = crate::tso_guard::unaligned_count();
+    let healed = crate::tso_guard::new_unaligned_count();
     if healed > 0 {
         crate::runtime::log(format_args!("misalign_healed={healed}"));
     }
@@ -392,7 +392,184 @@ fn translate(rip: u64, cfg: config::Config) -> Translation {
     }
 }
 
+fn compile_v2_fast(
+    rip: u64,
+    ticket: u64,
+    epoch: u64,
+    cfg: config::Config,
+) -> Option<CompiledEntry> {
+    let scratch = unsafe { &mut (*profile::local()).scratch };
+    let (guest_len, raw_cold_offset, from_grimoire) =
+        if let Some((glen, coff)) = crate::grimoire_v2::lookup_into(rip, scratch) {
+            (glen, coff, true)
+        } else {
+            let mut bytes = [0u8; DECODE_WINDOW];
+            let mut start = 0u64;
+            let mut n = 0usize;
+            let mut last_non_ec_page = rip >> 12;
+            let mut last_ro = crate::tso_guard::ro_span_of(rip).unwrap_or((0, 0));
+            if last_ro.0 == 0 && crate::tso_guard::is_readonly(rip) {
+                last_ro = crate::tso_guard::ro_span_of(rip).unwrap_or((0, 0));
+            }
+            let read_guest = |ip: u64, out: &mut [u8]| {
+                let page = ip >> 12;
+                if page != last_non_ec_page {
+                    if ip != rip && ec(ip) {
+                        return 0;
+                    }
+                    last_non_ec_page = page;
+                }
+                if ip >= last_ro.0 && ip < last_ro.1 {
+                    let avail = (last_ro.1 - ip) as usize;
+                    if avail >= out.len() {
+                        unsafe {
+                            core::ptr::copy_nonoverlapping(
+                                ip as *const u8,
+                                out.as_mut_ptr(),
+                                out.len(),
+                            );
+                        }
+                        return out.len();
+                    }
+                } else if let Some(span) = crate::tso_guard::ro_span_of(ip) {
+                    last_ro = span;
+                    let avail = (span.1 - ip) as usize;
+                    if avail >= out.len() {
+                        unsafe {
+                            core::ptr::copy_nonoverlapping(
+                                ip as *const u8,
+                                out.as_mut_ptr(),
+                                out.len(),
+                            );
+                        }
+                        return out.len();
+                    }
+                }
+                let mut pos = ip.wrapping_sub(start) as usize;
+                if n == 0 || ip < start || n.saturating_sub(pos) < out.len() {
+                    start = ip;
+                    n = read(ip, &mut bytes);
+                    pos = 0;
+                }
+                let count = out.len().min(n - pos);
+                out[..count].copy_from_slice(&bytes[pos..pos + count]);
+                count
+            };
+            let meta = hex_charm::v2::compile_trace_into_scratch(
+                scratch,
+                rip,
+                cfg.charm,
+                cfg.ibc,
+                read_guest,
+                crate::tso_guard::is_unaligned,
+                crate::tso_guard::is_readonly,
+                ec,
+                hex_ward::contains,
+            );
+            if meta.guest_len == 0 && meta.unimplemented_rip.is_none() {
+                fail_at("unreadable guest code", rip, 15);
+            }
+            let raw_cold = if meta.cold_offset == 0 || meta.cold_offset > scratch.code.len() * 4 {
+                scratch.code.len() * 4
+            } else {
+                meta.cold_offset
+            };
+            crate::grimoire_v2::record_trace(
+                rip,
+                meta.guest_len,
+                raw_cold,
+                meta.has_ext_iat,
+                meta.unimplemented_rip,
+                scratch,
+            );
+            (meta.guest_len, raw_cold, false)
+        };
+    let cold_offset = if raw_cold_offset == 0 || raw_cold_offset > scratch.code.len() * 4 {
+        scratch.code.len() * 4
+    } else {
+        raw_cold_offset
+    };
+    let ibc_shift = 4 * u32::from(cfg.ibc);
+    if cfg.ibc {
+        for point in &mut scratch.insn_map {
+            point.0 += 4;
+        }
+        for r in &mut scratch.flag_recipes {
+            r.0 += 4;
+        }
+        for alt in &mut scratch.alt_entries {
+            alt.1 += 4;
+            alt.2 += 4;
+        }
+    }
+    scratch.links.clear();
+    for l in &scratch.link_sites {
+        scratch.links.push((l.host_offset + ibc_shift, l.target_rip));
+    }
+    let (host_start, host_len, cold_start, cold_len) = match hex_ward::try_emit_split_unflushed(
+        &scratch.code,
+        cold_offset,
+        &mut scratch.links,
+        &mut scratch.alt_entries,
+        cfg.ibc,
+    ) {
+        Ok(quad) => quad,
+        Err(hex_ward::EmitError::Retry) => return None,
+        Err(reason) => fatal(format_args!("JIT allocation failed {reason:?}")),
+    };
+    let insn_count = scratch.insn_map.len();
+    assert!(
+        hex_curse::register_trace_tuples(
+            host_start,
+            host_len,
+            epoch,
+            &scratch.insn_map,
+            hex_state::V2_GPRS,
+            &scratch.flag_recipes,
+        ),
+        "invalid instruction map"
+    );
+    let entry = CompiledEntry {
+        instructions: insn_count,
+        guest_rip: rip,
+        guest_len,
+        host_start,
+        host_len,
+    };
+    let links = if cfg.chain {
+        scratch.links.as_slice()
+    } else {
+        &[]
+    };
+    let pending = [(host_start, host_len), (cold_start, cold_len)];
+    let published = unsafe {
+        hex_ward::publish_v2_multi_flushed(
+            entry,
+            ticket,
+            &scratch.guest_ranges,
+            links,
+            &scratch.alt_entries,
+            cfg.ibc,
+            &pending,
+        )
+    };
+    if !published {
+        return None;
+    }
+    if from_grimoire {
+        AOT.fetch_add(1, Relaxed);
+    } else {
+        COMPILED.fetch_add(1, Relaxed);
+    }
+    BYTES.fetch_add(host_len as u64, Relaxed);
+    GUEST.fetch_add(guest_len as u64, Relaxed);
+    Some(entry)
+}
+
 fn compile(rip: u64, ticket: u64, epoch: u64, cfg: config::Config) -> Option<CompiledEntry> {
+    if cfg.v2 && !cfg.hot {
+        return compile_v2_fast(rip, ticket, epoch, cfg);
+    }
     let mut t = translate(rip, cfg);
     if t.cold_offset == 0 || t.cold_offset > t.code.len() * 4 {
         t.cold_offset = t.code.len() * 4;
@@ -480,7 +657,7 @@ fn compile(rip: u64, ticket: u64, epoch: u64, cfg: config::Config) -> Option<Com
             hex_ward::publish_v2_multi_flushed(
                 entry,
                 ticket,
-                t.ranges,
+                &t.ranges,
                 links,
                 &t.alt_entries,
                 cfg.ibc,

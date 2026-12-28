@@ -1560,7 +1560,7 @@ pub unsafe fn publish_trace(
     links: &[(u32, u64)],
     gated: bool,
 ) -> bool {
-    unsafe { publish_inner(entry, ticket, ranges, links, &[], gated, false, &[]) }
+    unsafe { publish_inner(entry, ticket, &ranges, links, &[], gated, false, &[]) }
 }
 
 /// # Safety
@@ -1574,7 +1574,7 @@ pub unsafe fn publish_v2(
     links: &[(u32, u64)],
     gated: bool,
 ) -> bool {
-    unsafe { publish_inner(entry, ticket, ranges, links, &[], gated, true, &[]) }
+    unsafe { publish_inner(entry, ticket, &ranges, links, &[], gated, true, &[]) }
 }
 
 /// # Safety
@@ -1588,7 +1588,7 @@ pub unsafe fn publish_v2_multi(
     alt_entries: &[(u64, u32, u32)],
     gated: bool,
 ) -> bool {
-    unsafe { publish_inner(entry, ticket, ranges, links, alt_entries, gated, true, &[]) }
+    unsafe { publish_inner(entry, ticket, &ranges, links, alt_entries, gated, true, &[]) }
 }
 
 /// # Safety
@@ -1598,7 +1598,7 @@ pub unsafe fn publish_v2_multi(
 pub unsafe fn publish_v2_multi_flushed(
     entry: CompiledEntry,
     ticket: u64,
-    ranges: Vec<(u64, usize)>,
+    ranges: &[(u64, usize)],
     links: &[(u32, u64)],
     alt_entries: &[(u64, u32, u32)],
     gated: bool,
@@ -1621,7 +1621,7 @@ pub unsafe fn publish_v2_multi_flushed(
 unsafe fn publish_inner(
     entry: CompiledEntry,
     ticket: u64,
-    ranges: Vec<(u64, usize)>,
+    ranges: &[(u64, usize)],
     links: &[(u32, u64)],
     alt_entries: &[(u64, u32, u32)],
     gated: bool,
@@ -1698,7 +1698,7 @@ unsafe fn publish_inner(
     if ranges.is_empty() {
         push_pages(entry.guest_rip, entry.guest_len);
     } else {
-        for &(ip, len) in &ranges {
+        for &(ip, len) in ranges {
             push_pages(ip, len);
         }
         push_pages(entry.guest_rip, entry.guest_len);
@@ -1710,7 +1710,7 @@ unsafe fn publish_inner(
     };
 
     // Prepare inline/overflow ranges OUTSIDE the CACHE lock!
-    let mut primary_ranges = InlineRanges::from_slice(&ranges);
+    let mut primary_ranges = InlineRanges::from_slice(ranges);
     let mut alt_specs_stack = [(0u64, 0usize, 0usize); 16];
     let mut alt_specs_len = 0usize;
     let mut alt_overflow: Vec<InlineRanges> = Vec::new();
@@ -1732,7 +1732,7 @@ unsafe fn publish_inner(
             );
             alt_specs_len += 1;
             if ranges.len() > 2 {
-                alt_overflow.push(InlineRanges::from_slice(&ranges));
+                alt_overflow.push(InlineRanges::from_slice(ranges));
             }
         }
     }

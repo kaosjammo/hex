@@ -791,14 +791,14 @@ fn update_ea_cache(
 
 fn link(
     a: &mut Asm,
-    b: &mut CompiledCharm,
+    link_sites: &mut Vec<LinkSite>,
     cold_links: &mut StackVec<(usize, u64, bool), 16>,
     target_rip: u64,
     is_call: bool,
     inline: bool,
 ) {
     if inline {
-        b.link_sites.push(LinkSite {
+        link_sites.push(LinkSite {
             host_offset: (a.pos() * 4) as u32,
             target_rip,
             is_call,
@@ -819,13 +819,60 @@ fn link(
         );
     } else {
         let at = a.b_uncond();
-        b.link_sites.push(LinkSite {
+        link_sites.push(LinkSite {
             host_offset: (at * 4) as u32,
             target_rip,
             is_call,
         });
         cold_links.push((at, target_rip, is_call));
     }
+}
+
+/// Reusable per-thread scratch buffers for zero-allocation steady-state v2 compilation.
+pub struct V2Scratch {
+    trace: Trace,
+    probe: Asm,
+    pub code: Vec<u32>,
+    v: Asm,
+    pub guest_ranges: Vec<(u64, usize)>,
+    pub insn_map: Vec<(u32, u64, u8)>,
+    pub flag_recipes: Vec<(u32, hex_state::FlagRecipe)>,
+    pub link_sites: Vec<LinkSite>,
+    pub links: Vec<(u32, u64)>,
+    pub alt_entries: Vec<(u64, u32, u32)>,
+    cold_traps: Vec<(usize, u64)>,
+    out_zext: Vec<[u8; 16]>,
+    out_nzcv: Vec<Option<emit::Nzcv>>,
+}
+
+impl Default for V2Scratch {
+    fn default() -> Self {
+        Self {
+            trace: Trace::default(),
+            probe: Asm::default(),
+            code: Vec::new(),
+            v: Asm::default(),
+            guest_ranges: Vec::new(),
+            insn_map: Vec::new(),
+            flag_recipes: Vec::new(),
+            link_sites: Vec::new(),
+            links: Vec::new(),
+            alt_entries: Vec::new(),
+            cold_traps: Vec::new(),
+            out_zext: Vec::new(),
+            out_nzcv: Vec::new(),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct ScratchMeta {
+    pub guest_len: usize,
+    pub cold_offset: usize,
+    pub exit_kind: ExitKind,
+    pub unimplemented_rip: Option<u64>,
+    pub block_count: usize,
+    pub has_ext_iat: bool,
 }
 
 pub fn compile_block(ip: u64, bytes: &[u8], cfg: CharmConfig, ibc: bool) -> CompiledCharm {
@@ -873,13 +920,56 @@ pub fn compile_trace_dedup(
     guest_rip: u64,
     cfg: CharmConfig,
     ibc: bool,
+    read: impl FnMut(u64, &mut [u8]) -> usize,
+    is_unaligned: impl FnMut(u64) -> bool,
+    is_readonly: impl FnMut(u64) -> bool,
+    is_ec: impl FnMut(u64) -> bool,
+    is_compiled: impl FnMut(u64) -> bool,
+) -> CompiledCharm {
+    let mut scratch = V2Scratch::default();
+    let meta = compile_trace_into_scratch(
+        &mut scratch,
+        guest_rip,
+        cfg,
+        ibc,
+        read,
+        is_unaligned,
+        is_readonly,
+        is_ec,
+        is_compiled,
+    );
+    CompiledCharm {
+        guest_rip,
+        guest_len: meta.guest_len,
+        guest_ranges: scratch.guest_ranges,
+        code: scratch.code,
+        cold_offset: meta.cold_offset,
+        relocs: Vec::new(),
+        exit_kind: meta.exit_kind,
+        unimplemented_rip: meta.unimplemented_rip,
+        insn_map: scratch.insn_map,
+        flag_recipes: scratch.flag_recipes,
+        link_sites: scratch.link_sites,
+        alt_entries: scratch.alt_entries,
+        pins: V2_GPRS,
+        block_count: meta.block_count,
+    }
+}
+
+/// Zero-allocation steady-state v2 trace compiler writing into reusable `V2Scratch` buffers.
+pub fn compile_trace_into_scratch(
+    scratch: &mut V2Scratch,
+    guest_rip: u64,
+    cfg: CharmConfig,
+    ibc: bool,
     mut read: impl FnMut(u64, &mut [u8]) -> usize,
     mut is_unaligned: impl FnMut(u64) -> bool,
     mut is_readonly: impl FnMut(u64) -> bool,
     mut is_ec: impl FnMut(u64) -> bool,
     mut is_compiled: impl FnMut(u64) -> bool,
-) -> CompiledCharm {
-    let mut t = Trace::decode_region(
+) -> ScratchMeta {
+    scratch.trace.decode_region_into(
+        &mut scratch.probe,
         guest_rip,
         cfg,
         &mut read,
@@ -887,34 +977,38 @@ pub fn compile_trace_dedup(
         &mut is_ec,
         &mut is_compiled,
     );
-    if cfg.dead_flags && cfg.trace_fusion && (t.has_flag_writer || t.has_ro_call) {
-        t.peek_exits(&mut read, &mut is_readonly, &mut is_ec);
+    if cfg.dead_flags
+        && cfg.trace_fusion
+        && (scratch.trace.has_flag_writer || scratch.trace.has_ro_call)
+    {
+        scratch.trace.peek_exits(&mut read, &mut is_readonly, &mut is_ec);
     }
-    let mut b = CompiledCharm {
-        guest_rip,
-        guest_len: 0,
-        guest_ranges: Vec::with_capacity(8),
-        code: Vec::new(),
-        cold_offset: 0,
-        relocs: Vec::new(),
-        exit_kind: ExitKind::Continue,
-        unimplemented_rip: t.unsupported,
-        insn_map: Vec::with_capacity(t.insns.len()),
-        flag_recipes: Vec::new(),
-        link_sites: Vec::new(),
-        alt_entries: Vec::new(),
-        pins: V2_GPRS,
-        block_count: t.blocks,
-    };
+    let t = &scratch.trace;
+    scratch.guest_ranges.clear();
+    scratch.insn_map.clear();
+    scratch.flag_recipes.clear();
+    scratch.link_sites.clear();
+    scratch.links.clear();
+    scratch.alt_entries.clear();
+    scratch.cold_traps.clear();
     let mut a = Asm {
-        code: Vec::with_capacity(t.insns.len() * 4 + 16),
+        code: core::mem::take(&mut scratch.code),
         ..Default::default()
     };
-    let mut v = Asm {
-        virtual_exits: true,
-        order_memory: !cfg.v2_diag_no_barriers,
-        ..Default::default()
-    };
+    a.code.clear();
+    let v = &mut scratch.v;
+    v.code.clear();
+    v.virtual_exits = true;
+    v.order_memory = !cfg.v2_diag_no_barriers;
+    let mut guest_len = 0usize;
+    let mut exit_kind = ExitKind::Continue;
+    let mut has_ext_iat = false;
+    let guest_ranges = &mut scratch.guest_ranges;
+    let insn_map = &mut scratch.insn_map;
+    let flag_recipes = &mut scratch.flag_recipes;
+    let link_sites = &mut scratch.link_sites;
+    let alt_entries = &mut scratch.alt_entries;
+    let cold_traps = &mut scratch.cold_traps;
     let n_insns = t.insns.len();
     let linear = t.is_linear;
     let joins = if linear {
@@ -929,7 +1023,7 @@ pub fn compile_trace_dedup(
     };
     let live = cfg
         .dead_flags
-        .then(|| liveness::analyse_v2(&t, &unique_pred, true));
+        .then(|| liveness::analyse_v2(t, &unique_pred, true));
     // Stack mechanics (CALL/RET/PUSH/POP/LEAVE) and non-escaping `[RSP+disp]` frame slots
     // are strictly thread-private when escape_tso is set. Track `rsp_escaped` per instruction
     // along CFG edges so a cold-arm `lea [rsp+off]` never adds TSO barriers to the hot path!
@@ -1155,7 +1249,6 @@ pub fn compile_trace_dedup(
     let mut exits = StackVec::<(usize, u64, hex_state::FlagRecipe), 16>::new();
     let mut internal_sinks = StackVec::<(usize, usize, hex_state::FlagRecipe), 8>::new();
     let mut cold_links = StackVec::<(usize, u64, bool), 16>::new();
-    let mut cold_traps = Vec::new();
     let mut cold_ibc = StackVec::<(usize, ExitKind, u64), 8>::new();
     let mut cold_checked_ret = StackVec::<usize, 4>::new();
     let mut pending_alt_entries = StackVec::<(u64, usize), 8>::new();
@@ -1166,8 +1259,14 @@ pub fn compile_trace_dedup(
     // 1-instruction `T0` (`x6`) forwarding after `CMP [base+disp], 0; JE/JNE` -> `MOV/MOVZX dst, [base+disp]`
     // (eliminates the redundant second `LDAPR` in loops like OpenTTD `VehicleTick` `140b06c0f..140b06c1d`!).
     let mut t0_mem: Option<(u8, i32, u8)> = None;
-    let mut out_zext = if linear { Vec::new() } else { vec![[0u8; 16]; n_insns] };
-    let mut out_nzcv = if linear { Vec::new() } else { vec![None; n_insns] };
+    let out_zext = &mut scratch.out_zext;
+    let out_nzcv = &mut scratch.out_nzcv;
+    out_zext.clear();
+    out_nzcv.clear();
+    if !linear {
+        out_zext.resize(n_insns, [0u8; 16]);
+        out_nzcv.resize(n_insns, None);
+    }
     let mut k = 0;
     while k < t.insns.len() {
         let i = &t.insns[k];
@@ -1225,29 +1324,29 @@ pub fn compile_trace_dedup(
         if let Some((call_ip, call_len, ret_ip)) = t.leaf_entry_push[k] {
             mem_cache.clear();
             let push_start = a.pos();
-            b.guest_len += call_len as usize;
-            match b.guest_ranges.last_mut() {
+            guest_len += call_len as usize;
+            match guest_ranges.last_mut() {
                 Some((ip, n)) if ip.wrapping_add(*n as u64) == call_ip => *n += call_len as usize,
-                _ => b.guest_ranges.push((call_ip, call_len as usize)),
+                _ => guest_ranges.push((call_ip, call_len as usize)),
             }
             emit::emit_const_anchor(&mut a, 6, ret_ip, cfg.img_anchor);
             if order_stack {
                 a.emit(DMB_ST);
             }
             a.str_pre(6, 15, -8, 64);
-            b.insn_map.push(((push_start * 4) as u32, call_ip, call_len));
+            insn_map.push(((push_start * 4) as u32, call_ip, call_len));
             let pr = live
                 .as_ref()
                 .map_or(hex_state::FlagRecipe::NONE, |l| l.push_recipes[k]);
             if pr.op != FlagOp::None {
-                b.flag_recipes.push(((push_start * 4) as u32, pr));
+                flag_recipes.push(((push_start * 4) as u32, pr));
             }
         }
         let start = a.pos();
-        b.guest_len += i.len();
-        match b.guest_ranges.last_mut() {
+        guest_len += i.len();
+        match guest_ranges.last_mut() {
             Some((ip, n)) if ip.wrapping_add(*n as u64) == i.ip() => *n += i.len(),
-            _ => b.guest_ranges.push((i.ip(), i.len())),
+            _ => guest_ranges.push((i.ip(), i.len())),
         }
         let mut fall = Some(i.next_ip());
         let disp_unaligned = !cfg.has_lse2 && {
@@ -1288,9 +1387,9 @@ pub fn compile_trace_dedup(
         let mut emitted_map = false;
 
         if t.unsupported == Some(i.ip()) {
-            b.exit_kind = ExitKind::Unimplemented;
+            exit_kind = ExitKind::Unimplemented;
             a.imm(6, i.ip());
-            exit(&mut a, b.exit_kind, i.len() as u64, false, &mut cold_ibc);
+            exit(&mut a, exit_kind, i.len() as u64, false, &mut cold_ibc);
             fall = None;
             cur_nzcv = None;
         } else if let Some(iret) = t.inlined_ret[k] {
@@ -1334,7 +1433,7 @@ pub fn compile_trace_dedup(
                 }
                 link(
                     &mut a,
-                    &mut b,
+                    link_sites,
                     &mut cold_links,
                     i.near_branch_target(),
                     false,
@@ -1418,13 +1517,13 @@ pub fn compile_trace_dedup(
             a.str_pre(6, 15, -8, 64);
             link(
                 &mut a,
-                &mut b,
+                link_sites,
                 &mut cold_links,
                 i.near_branch_target(),
                 true,
                 false,
             );
-            b.exit_kind = ExitKind::Call;
+            exit_kind = ExitKind::Call;
             fall = None;
             cur_nzcv = None;
         } else if i.mnemonic() == Call
@@ -1446,7 +1545,8 @@ pub fn compile_trace_dedup(
             if read(iat_addr, &mut ptr_bytes) == 8 {
                 let mut target_rip = u64::from_le_bytes(ptr_bytes);
                 if target_rip != 0 {
-                    b.guest_ranges.push((iat_addr, 8));
+                    has_ext_iat = true;
+                    guest_ranges.push((iat_addr, 8));
                     let mut jmp_buf = [0u8; 15];
                     for _ in 0..3 {
                         if is_ec(target_rip) {
@@ -1472,14 +1572,14 @@ pub fn compile_trace_dedup(
                             if is_readonly(iat2) && read(iat2, &mut ptr_bytes) == 8 {
                                 let next_rip = u64::from_le_bytes(ptr_bytes);
                                 if next_rip != 0 {
-                                    b.guest_ranges.push((target_rip, ji.len()));
-                                    b.guest_ranges.push((iat2, 8));
+                                    guest_ranges.push((target_rip, ji.len()));
+                                    guest_ranges.push((iat2, 8));
                                     target_rip = next_rip;
                                     continue;
                                 }
                             }
                         } else if ji.is_jmp_short_or_near() {
-                            b.guest_ranges.push((target_rip, ji.len()));
+                            guest_ranges.push((target_rip, ji.len()));
                             target_rip = ji.near_branch_target();
                             continue;
                         }
@@ -1490,8 +1590,8 @@ pub fn compile_trace_dedup(
                         a.emit(DMB_ST);
                     }
                     a.str_pre(6, 15, -8, 64);
-                    link(&mut a, &mut b, &mut cold_links, target_rip, true, false);
-                    b.exit_kind = ExitKind::Call;
+                    link(&mut a, link_sites, &mut cold_links, target_rip, true, false);
+                    exit_kind = ExitKind::Call;
                     fall = None;
                     cur_nzcv = None;
                 } else {
@@ -1501,7 +1601,7 @@ pub fn compile_trace_dedup(
                         a.emit(DMB_ST);
                     }
                     a.str_pre(7, 15, -8, 64);
-                    b.exit_kind = ExitKind::Call;
+                    exit_kind = ExitKind::Call;
                     exit(&mut a, ExitKind::Call, 0, ibc, &mut cold_ibc);
                     fall = None;
                     cur_nzcv = None;
@@ -1513,7 +1613,7 @@ pub fn compile_trace_dedup(
                     a.emit(DMB_ST);
                 }
                 a.str_pre(7, 15, -8, 64);
-                b.exit_kind = ExitKind::Call;
+                exit_kind = ExitKind::Call;
                 exit(&mut a, ExitKind::Call, 0, ibc, &mut cold_ibc);
                 fall = None;
                 cur_nzcv = None;
@@ -1535,7 +1635,7 @@ pub fn compile_trace_dedup(
                 a.emit(DMB_ST);
             }
             a.str_pre(7, 15, -8, 64);
-            b.exit_kind = ExitKind::Call;
+            exit_kind = ExitKind::Call;
             exit(&mut a, ExitKind::Call, 0, ibc, &mut cold_ibc);
             fall = None;
             cur_nzcv = None;
@@ -1556,21 +1656,22 @@ pub fn compile_trace_dedup(
             if read(iat_addr, &mut ptr_bytes) == 8 {
                 let target_rip = u64::from_le_bytes(ptr_bytes);
                 if target_rip != 0 {
-                    b.guest_ranges.push((iat_addr, 8));
-                    link(&mut a, &mut b, &mut cold_links, target_rip, false, false);
-                    b.exit_kind = ExitKind::Continue;
+                    has_ext_iat = true;
+                    guest_ranges.push((iat_addr, 8));
+                    link(&mut a, link_sites, &mut cold_links, target_rip, false, false);
+                    exit_kind = ExitKind::Continue;
                     fall = None;
                     cur_nzcv = None;
                 } else {
                     emit::load_indirect_target(&mut a, i, emit_ctx);
-                    b.exit_kind = ExitKind::IndirectJump;
+                    exit_kind = ExitKind::IndirectJump;
                     exit(&mut a, ExitKind::IndirectJump, 0, ibc, &mut cold_ibc);
                     fall = None;
                     cur_nzcv = None;
                 }
             } else {
                 emit::load_indirect_target(&mut a, i, emit_ctx);
-                b.exit_kind = ExitKind::IndirectJump;
+                exit_kind = ExitKind::IndirectJump;
                 exit(&mut a, ExitKind::IndirectJump, 0, ibc, &mut cold_ibc);
                 fall = None;
                 cur_nzcv = None;
@@ -1588,7 +1689,7 @@ pub fn compile_trace_dedup(
                 emit::emit_recipe_to_lazy(&mut a, er);
             }
             let _ = emit::load_indirect_target(&mut a, i, emit_ctx);
-            b.exit_kind = ExitKind::IndirectJump;
+            exit_kind = ExitKind::IndirectJump;
             exit(&mut a, ExitKind::IndirectJump, 0, ibc, &mut cold_ibc);
             fall = None;
             cur_nzcv = None;
@@ -1619,7 +1720,7 @@ pub fn compile_trace_dedup(
             if order_stack {
                 a.emit(DMB_LD);
             }
-            b.exit_kind = ExitKind::Ret;
+            exit_kind = ExitKind::Ret;
             exit(&mut a, ExitKind::Ret, 0, ibc, &mut cold_ibc);
             fall = None;
             cur_nzcv = None;
@@ -1667,9 +1768,9 @@ pub fn compile_trace_dedup(
                 exits.push((at, jcc.near_branch_target(), er));
             }
             if a.pos() != start {
-                b.insn_map.push(((start * 4) as u32, i.ip(), i.len() as u8));
+                insn_map.push(((start * 4) as u32, i.ip(), i.len() as u8));
                 if recipe.op != FlagOp::None {
-                    b.flag_recipes.push(((start * 4) as u32, recipe));
+                    flag_recipes.push(((start * 4) as u32, recipe));
                 }
             }
             emitted_map = true;
@@ -1689,10 +1790,10 @@ pub fn compile_trace_dedup(
             }
             k += 1;
             offsets[k] = a.pos();
-            b.guest_len += jcc.len();
-            match b.guest_ranges.last_mut() {
+            guest_len += jcc.len();
+            match guest_ranges.last_mut() {
                 Some((ip, n)) if ip.wrapping_add(*n as u64) == jcc.ip() => *n += jcc.len(),
-                _ => b.guest_ranges.push((jcc.ip(), jcc.len())),
+                _ => guest_ranges.push((jcc.ip(), jcc.len())),
             }
             fall = if inv_fast { None } else { Some(jcc.next_ip()) };
             cur_nzcv = if inv_fast { None } else { fused_nzcv };
@@ -1739,9 +1840,9 @@ pub fn compile_trace_dedup(
             }
         {
             if a.pos() != start {
-                b.insn_map.push(((start * 4) as u32, i.ip(), i.len() as u8));
+                insn_map.push(((start * 4) as u32, i.ip(), i.len() as u8));
                 if recipe.op != FlagOp::None {
-                    b.flag_recipes.push(((start * 4) as u32, recipe));
+                    flag_recipes.push(((start * 4) as u32, recipe));
                 }
             }
             emitted_map = true;
@@ -1762,10 +1863,10 @@ pub fn compile_trace_dedup(
             );
             k += 1;
             offsets[k] = a.pos();
-            b.guest_len += next.len();
-            match b.guest_ranges.last_mut() {
+            guest_len += next.len();
+            match guest_ranges.last_mut() {
                 Some((ip, n)) if ip.wrapping_add(*n as u64) == next.ip() => *n += next.len(),
-                _ => b.guest_ranges.push((next.ip(), next.len())),
+                _ => guest_ranges.push((next.ip(), next.len())),
             }
             fall = Some(next.next_ip());
         } else if k + 1 < t.insns.len()
@@ -1790,9 +1891,9 @@ pub fn compile_trace_dedup(
             )
         {
             if a.pos() != start {
-                b.insn_map.push(((start * 4) as u32, i.ip(), i.len() as u8));
+                insn_map.push(((start * 4) as u32, i.ip(), i.len() as u8));
                 if recipe.op != FlagOp::None {
-                    b.flag_recipes.push(((start * 4) as u32, recipe));
+                    flag_recipes.push(((start * 4) as u32, recipe));
                 }
             }
             emitted_map = true;
@@ -1820,10 +1921,10 @@ pub fn compile_trace_dedup(
             }
             k += 1;
             offsets[k] = a.pos();
-            b.guest_len += next.len();
-            match b.guest_ranges.last_mut() {
+            guest_len += next.len();
+            match guest_ranges.last_mut() {
                 Some((ip, n)) if ip.wrapping_add(*n as u64) == next.ip() => *n += next.len(),
-                _ => b.guest_ranges.push((next.ip(), next.len())),
+                _ => guest_ranges.push((next.ip(), next.len())),
             }
             fall = Some(next.next_ip());
         } else if k + 1 < t.insns.len()
@@ -1848,9 +1949,9 @@ pub fn compile_trace_dedup(
             )
         {
             if a.pos() != start {
-                b.insn_map.push(((start * 4) as u32, i.ip(), i.len() as u8));
+                insn_map.push(((start * 4) as u32, i.ip(), i.len() as u8));
                 if recipe.op != FlagOp::None {
-                    b.flag_recipes.push(((start * 4) as u32, recipe));
+                    flag_recipes.push(((start * 4) as u32, recipe));
                 }
             }
             emitted_map = true;
@@ -1865,10 +1966,10 @@ pub fn compile_trace_dedup(
             }
             k += 1;
             offsets[k] = a.pos();
-            b.guest_len += next.len();
-            match b.guest_ranges.last_mut() {
+            guest_len += next.len();
+            match guest_ranges.last_mut() {
                 Some((ip, n)) if ip.wrapping_add(*n as u64) == next.ip() => *n += next.len(),
-                _ => b.guest_ranges.push((next.ip(), next.len())),
+                _ => guest_ranges.push((next.ip(), next.len())),
             }
             fall = Some(next.next_ip());
         } else if !addr_dep_anchor[k]
@@ -1934,7 +2035,7 @@ pub fn compile_trace_dedup(
                 live.as_ref().and_then(|l| l.cf_known[k]),
                 emit_ctx,
                 &zext,
-                &mut cold_traps,
+                cold_traps,
             );
             if out.handled {
                 update_zext(&mut zext, i);
@@ -1983,16 +2084,16 @@ pub fn compile_trace_dedup(
                     emit::emit_clear_lazy(&mut a);
                 }
                 if let Some((kind, aux)) = end {
-                    b.exit_kind = kind;
+                    exit_kind = kind;
                     exit(&mut a, kind, aux, ibc, &mut cold_ibc);
                     fall = None;
                 }
             }
         }
         if !emitted_map && a.pos() != start {
-            b.insn_map.push(((start * 4) as u32, i.ip(), i.len() as u8));
+            insn_map.push(((start * 4) as u32, i.ip(), i.len() as u8));
             if recipe.op != FlagOp::None {
-                b.flag_recipes.push(((start * 4) as u32, recipe));
+                flag_recipes.push(((start * 4) as u32, recipe));
             }
         }
         if !linear && !i.is_jmp_short_or_near() {
@@ -2006,7 +2107,7 @@ pub fn compile_trace_dedup(
                 } else {
                     link(
                         &mut a,
-                        &mut b,
+                        link_sites,
                         &mut cold_links,
                         next_ip,
                         false,
@@ -2033,9 +2134,9 @@ pub fn compile_trace_dedup(
         if er.op != FlagOp::None {
             a.patch(at);
             emit::emit_recipe_to_lazy(&mut a, er);
-            link(&mut a, &mut b, &mut cold_links, ip, false, false);
+            link(&mut a, link_sites, &mut cold_links, ip, false, false);
         } else {
-            b.link_sites.push(LinkSite {
+            link_sites.push(LinkSite {
                 host_offset: (at * 4) as u32,
                 target_rip: ip,
                 is_call: false,
@@ -2043,10 +2144,10 @@ pub fn compile_trace_dedup(
             direct_exits.push((at, ip));
         }
     }
-    b.cold_offset = a.pos() * 4;
+    let cold_offset = a.pos() * 4;
     for &(at, ip) in direct_exits.as_slice() {
         a.patch(at);
-        link(&mut a, &mut b, &mut cold_links, ip, false, true);
+        link(&mut a, link_sites, &mut cold_links, ip, false, true);
     }
     // Emit out-of-line revocable IBC gates for secondary canonical entries (`nop; b hot_word`).
     // Fall-through execution in the hot body can never touch these gates when revoked to `RET`!
@@ -2057,7 +2158,7 @@ pub fn compile_trace_dedup(
         }
         let rel = (hot_word as isize - a.pos() as isize) as i32;
         a.emit(0x1400_0000 | ((rel as u32) & 0x03ff_ffff)); // b hot_word
-        b.alt_entries.push((alt_rip, gate_off, (hot_word * 4) as u32));
+        alt_entries.push((alt_rip, gate_off, (hot_word * 4) as u32));
     }
     for &(at, ip, is_call) in cold_links.as_slice() {
         a.target(at, a.pos());
@@ -2090,18 +2191,27 @@ pub fn compile_trace_dedup(
         a.imm(9, aux);
         a.emit(0xd65f03c0);
     }
-    for (at, ip) in cold_traps {
+    for &(at, ip) in cold_traps.iter() {
         a.patch(at);
         a.imm(6, ip);
         a.imm(7, ExitKind::Trap as u64);
         a.imm(9, 0);
         a.emit(0xd65f03c0);
     }
-    for (ip, len) in t.peek_ranges {
-        b.guest_ranges.push((ip, len));
+    for &(ip, len) in &t.peek_ranges {
+        guest_ranges.push((ip, len));
     }
-    b.code = a.code;
-    b
+    let unimplemented_rip = t.unsupported;
+    let block_count = t.blocks;
+    scratch.code = a.code;
+    ScratchMeta {
+        guest_len,
+        cold_offset,
+        exit_kind,
+        unimplemented_rip,
+        block_count,
+        has_ext_iat,
+    }
 }
 
 /// Untimed entry census. No live guest register or incoming flag is used.

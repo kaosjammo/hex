@@ -7,6 +7,7 @@ pub struct Config {
     pub v2: bool,
     pub chain: bool,
     pub ibc: bool,
+    pub cache: bool,
     pub profile: bool,
     pub host_arm64_features: crate::cpu::HostArm64Features,
     pub charm: hex_charm::CharmConfig,
@@ -39,6 +40,7 @@ pub fn init() {
         v2: false,
         chain: true,
         ibc: true,
+        cache: true,
         profile: false,
         host_arm64_features: crate::cpu::probe_host(),
         charm: Default::default(),
@@ -47,6 +49,8 @@ pub fn init() {
     let mut v2 = cfg;
     let mut engine = String::new();
     let mut path = Vec::new();
+    let mut cache_dir = Vec::new();
+    let mut explicit_cache = false;
     let mut explicit_budget = false;
     unsafe {
         let params = *((peb() + 0x20) as *const usize);
@@ -67,6 +71,10 @@ pub fn init() {
             match key.as_str() {
                 "HEX_ENGINE" => engine = String::from_utf16_lossy(val),
                 "HEX_GRIMOIRE" => path.extend_from_slice(val),
+                "HEX_CACHE_DIR" => {
+                    cache_dir.clear();
+                    cache_dir.extend_from_slice(val);
+                }
                 "HEX_CODE_CACHE_MB" => {
                     if let Ok(mb) = String::from_utf16_lossy(val).parse::<usize>() {
                         explicit_budget = true;
@@ -74,6 +82,11 @@ pub fn init() {
                     }
                 }
                 _ if !flag && val != [48] => continue,
+                "HEX_CACHE" => {
+                    v2.cache = flag;
+                    cfg.cache = flag;
+                    explicit_cache = flag;
+                }
                 "HEX_V2_HOT" => v2.hot = flag,
                 "HEX_V2_DIAG_UNSAFE_NO_BARRIERS" => v2.charm.v2_diag_no_barriers = flag,
                 "HEX_V2_CHAIN" => v2.chain = flag,
@@ -146,5 +159,8 @@ pub fn init() {
     );
     if !path.is_empty() {
         crate::pack::init(&path);
+    }
+    if cfg.v2 && cfg.cache && !cfg.hot {
+        crate::grimoire_v2::init(cfg, &cache_dir, explicit_cache);
     }
 }

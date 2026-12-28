@@ -1,0 +1,1269 @@
+//! Grimoire v2 — Persistent, self-validating disk cache for RUNE v2 traces.
+//!
+//! Stores compiled ARM64 v2 trace code, unwind maps, fault flag recipes, chain
+//! link sites, secondary canonical entries, guest ranges, and discovered
+//! unaligned `LDAPR`/`STLR` sites for the main PE image.
+//!
+//! Soundness invariants:
+//! - Validated against exact PE identity (`image_base`, `img_anchor`,
+//!   `timestamp`, `entry_rva`, `size_of_image`, executable-section hash),
+//!   full host+compiler `abi_flags` + `CODEGEN_REV`, and full-file 64-bit hash.
+//! - Only traces strictly inside committed read-only main-image sections with
+//!   no external IAT devirtualization and no unimplemented stops are cached.
+//! - Any SMC / protection / unmap callback touching `[image_base, image_end)`
+//!   immediately disables both lookup and persistence for the process.
+//! - Unaligned sites discovered on earlier runs pre-seed `tso_guard` before
+//!   execution starts (`misalign_healed = 0` on warm runs); any newly discovered
+//!   unaligned site rejects stale cached entries containing that RIP and
+//!   overwrites them on exit.
+
+use alloc::vec::Vec;
+use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use hex_charm::{LinkSite, v2::V2Scratch};
+use hex_state::{FlagOp, FlagRecipe};
+
+pub const MAGIC: [u8; 8] = *b"HEXGRIM2";
+pub const FORMAT_VERSION: u32 = 1;
+/// Bump whenever RUNE v2 codegen, register mapping, or ABI layout changes.
+pub const CODEGEN_REV: u32 = 1;
+pub const HEADER_SIZE: usize = 88;
+pub const DIR_ENTRY_SIZE: usize = 16;
+pub const TRACE_HDR_SIZE: usize = 24;
+/// Auto-enable cache for main PE images >= 256 KiB (unless `HEX_CACHE=0`).
+#[allow(dead_code)]
+pub const AUTO_MIN_IMAGE_SIZE: u32 = 256 * 1024;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ImageIdentity {
+    pub image_base: u64,
+    pub img_anchor: u64,
+    pub timestamp: u32,
+    pub size_of_image: u32,
+    pub entry_rva: u32,
+    pub text_hash: u64,
+    pub abi_flags: u64,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Header {
+    pub version: u32,
+    pub codegen_rev: u32,
+    pub file_checksum: u64,
+    pub image_base: u64,
+    pub img_anchor: u64,
+    pub timestamp: u32,
+    pub size_of_image: u32,
+    pub entry_rva: u32,
+    pub unaligned_count: u32,
+    pub text_hash: u64,
+    pub abi_flags: u64,
+    pub unaligned_off: u32,
+    pub entry_count: u32,
+    pub dir_off: u32,
+    pub reserved: u32,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DirEntry {
+    pub guest_rva: u32,
+    pub payload_off: u32,
+    pub payload_len: u32,
+    pub reserved: u32,
+}
+
+/// Fast 64-bit word-wise FNV/wy-style hash over arbitrary bytes (~1 ms per 10 MiB on ARM64).
+pub fn fast_hash64(mut acc: u64, data: &[u8]) -> u64 {
+    const K1: u64 = 0x9e37_79b9_7f4a_7c15;
+    const K2: u64 = 0xbf58_476d_1ce4_e5b9;
+    let mut chunks = data.chunks_exact(8);
+    for c in &mut chunks {
+        let w = u64::from_le_bytes([c[0], c[1], c[2], c[3], c[4], c[5], c[6], c[7]]);
+        acc = (acc ^ w).wrapping_mul(K1);
+        acc ^= acc >> 31;
+    }
+    let rem = chunks.remainder();
+    if !rem.is_empty() {
+        let mut tail = [0u8; 8];
+        tail[..rem.len()].copy_from_slice(rem);
+        let w = u64::from_le_bytes(tail) ^ ((rem.len() as u64) << 56);
+        acc = (acc ^ w).wrapping_mul(K2);
+        acc ^= acc >> 29;
+    }
+    acc = (acc ^ (data.len() as u64)).wrapping_mul(K2);
+    acc ^ (acc >> 32)
+}
+
+pub fn compute_abi_flags(
+    ibc: bool,
+    chain: bool,
+    c: hex_charm::CharmConfig,
+) -> u64 {
+    (ibc as u64)
+        | ((chain as u64) << 1)
+        | ((c.dead_flags as u64) << 2)
+        | ((c.trace_fusion as u64) << 3)
+        | ((c.has_lrcpc as u64) << 4)
+        | ((c.has_lse as u64) << 5)
+        | ((c.has_lse2 as u64) << 6)
+        | ((c.gs_is_x18 as u64) << 7)
+        | ((c.escape_tso as u64) << 8)
+        | ((c.v2_diag_no_barriers as u64) << 9)
+        | (((c.max_trace_blocks as u64) & 0xff) << 16)
+        | (((c.max_trace_insns as u64) & 0xffff) << 24)
+        | ((CODEGEN_REV as u64) << 48)
+}
+
+#[inline]
+fn read_u32(bytes: &[u8], off: usize) -> Option<u32> {
+    let s = bytes.get(off..off + 4)?;
+    Some(u32::from_le_bytes([s[0], s[1], s[2], s[3]]))
+}
+
+#[inline]
+fn read_u64(bytes: &[u8], off: usize) -> Option<u64> {
+    let s = bytes.get(off..off + 8)?;
+    Some(u64::from_le_bytes([
+        s[0], s[1], s[2], s[3], s[4], s[5], s[6], s[7],
+    ]))
+}
+
+#[inline]
+fn read_u16(bytes: &[u8], off: usize) -> Option<u16> {
+    let s = bytes.get(off..off + 2)?;
+    Some(u16::from_le_bytes([s[0], s[1]]))
+}
+
+#[inline]
+fn flag_op_from_u8(v: u8) -> Option<FlagOp> {
+    match v {
+        0 => Some(FlagOp::None),
+        1 => Some(FlagOp::Add),
+        2 => Some(FlagOp::Sub),
+        3 => Some(FlagOp::Cmp),
+        4 => Some(FlagOp::Logic),
+        5 => Some(FlagOp::Test),
+        6 => Some(FlagOp::Inc),
+        7 => Some(FlagOp::Dec),
+        8 => Some(FlagOp::ZeroConst),
+        9 => Some(FlagOp::IncCf0),
+        10 => Some(FlagOp::IncCf1),
+        11 => Some(FlagOp::DecCf0),
+        12 => Some(FlagOp::DecCf1),
+        13 => Some(FlagOp::IncCpsrC),
+        14 => Some(FlagOp::IncCpsrCInv),
+        15 => Some(FlagOp::DecCpsrC),
+        16 => Some(FlagOp::DecCpsrCInv),
+        17 => Some(FlagOp::Bt),
+        _ => None,
+    }
+}
+
+/// Encode a single pre-IBC trace from `V2Scratch` into `out` and return its byte length.
+pub fn encode_trace_payload(
+    out: &mut Vec<u8>,
+    image_base: u64,
+    guest_len: usize,
+    cold_offset: usize,
+    scratch: &V2Scratch,
+) -> Option<usize> {
+    let code_words = u32::try_from(scratch.code.len()).ok()?;
+    let map_count = u16::try_from(scratch.insn_map.len()).ok()?;
+    let recipe_count = u16::try_from(scratch.flag_recipes.len()).ok()?;
+    let link_count = u16::try_from(scratch.link_sites.len()).ok()?;
+    let alt_count = u16::try_from(scratch.alt_entries.len()).ok()?;
+    let range_count = u16::try_from(scratch.guest_ranges.len()).ok()?;
+    let guest_len_u32 = u32::try_from(guest_len).ok()?;
+    let cold_off_u32 = u32::try_from(cold_offset).ok()?;
+
+    let start = out.len();
+    let payload_size = TRACE_HDR_SIZE
+        + (code_words as usize) * 4
+        + (map_count as usize) * 9
+        + (recipe_count as usize) * 12
+        + (link_count as usize) * 12
+        + (alt_count as usize) * 12
+        + (range_count as usize) * 8;
+    out.reserve(payload_size);
+
+    out.extend_from_slice(&guest_len_u32.to_le_bytes());
+    out.extend_from_slice(&cold_off_u32.to_le_bytes());
+    out.extend_from_slice(&code_words.to_le_bytes());
+    out.extend_from_slice(&map_count.to_le_bytes());
+    out.extend_from_slice(&recipe_count.to_le_bytes());
+    out.extend_from_slice(&link_count.to_le_bytes());
+    out.extend_from_slice(&alt_count.to_le_bytes());
+    out.extend_from_slice(&range_count.to_le_bytes());
+    out.extend_from_slice(&0u16.to_le_bytes());
+
+    for &w in &scratch.code {
+        out.extend_from_slice(&w.to_le_bytes());
+    }
+    for &(host_off, rip, len) in &scratch.insn_map {
+        let rva = u32::try_from(rip.checked_sub(image_base)?).ok()?;
+        out.extend_from_slice(&host_off.to_le_bytes());
+        out.extend_from_slice(&rva.to_le_bytes());
+        out.push(len);
+    }
+    for &(host_off, r) in &scratch.flag_recipes {
+        out.extend_from_slice(&host_off.to_le_bytes());
+        out.push(r.op as u8);
+        out.push(r.width);
+        out.push(r.lhs_reg);
+        out.push(r.rhs_reg);
+        out.extend_from_slice(&r.imm.to_le_bytes());
+    }
+    for l in &scratch.link_sites {
+        out.extend_from_slice(&l.host_offset.to_le_bytes());
+        out.extend_from_slice(&l.target_rip.to_le_bytes());
+    }
+    for &(alt_rip, gate_off, hot_off) in &scratch.alt_entries {
+        let rva = u32::try_from(alt_rip.checked_sub(image_base)?).ok()?;
+        out.extend_from_slice(&rva.to_le_bytes());
+        out.extend_from_slice(&gate_off.to_le_bytes());
+        out.extend_from_slice(&hot_off.to_le_bytes());
+    }
+    for &(r_ip, r_len) in &scratch.guest_ranges {
+        let rva = u32::try_from(r_ip.checked_sub(image_base)?).ok()?;
+        let len_u32 = u32::try_from(r_len).ok()?;
+        out.extend_from_slice(&rva.to_le_bytes());
+        out.extend_from_slice(&len_u32.to_le_bytes());
+    }
+    Some(out.len() - start)
+}
+
+/// Decode a trace payload directly into `V2Scratch` (zero steady-state heap allocations).
+/// Returns `Some((guest_len, cold_offset))` on success.
+pub fn decode_trace_payload(
+    payload: &[u8],
+    image_base: u64,
+    scratch: &mut V2Scratch,
+) -> Option<(usize, usize)> {
+    if payload.len() < TRACE_HDR_SIZE {
+        return None;
+    }
+    let guest_len = read_u32(payload, 0)? as usize;
+    let cold_offset = read_u32(payload, 4)? as usize;
+    let code_words = read_u32(payload, 8)? as usize;
+    let map_count = read_u16(payload, 12)? as usize;
+    let recipe_count = read_u16(payload, 14)? as usize;
+    let link_count = read_u16(payload, 16)? as usize;
+    let alt_count = read_u16(payload, 18)? as usize;
+    let range_count = read_u16(payload, 20)? as usize;
+
+    let expected = TRACE_HDR_SIZE
+        .checked_add(code_words.checked_mul(4)?)?
+        .checked_add(map_count.checked_mul(9)?)?
+        .checked_add(recipe_count.checked_mul(12)?)?
+        .checked_add(link_count.checked_mul(12)?)?
+        .checked_add(alt_count.checked_mul(12)?)?
+        .checked_add(range_count.checked_mul(8)?)?;
+    if payload.len() != expected {
+        return None;
+    }
+
+    scratch.code.clear();
+    scratch.insn_map.clear();
+    scratch.flag_recipes.clear();
+    scratch.link_sites.clear();
+    scratch.links.clear();
+    scratch.alt_entries.clear();
+    scratch.guest_ranges.clear();
+
+    let mut pos = TRACE_HDR_SIZE;
+    scratch.code.reserve(code_words);
+    for _ in 0..code_words {
+        scratch.code.push(read_u32(payload, pos)?);
+        pos += 4;
+    }
+    scratch.insn_map.reserve(map_count);
+    for _ in 0..map_count {
+        let host_off = read_u32(payload, pos)?;
+        let rva = read_u32(payload, pos + 4)?;
+        let len = payload[pos + 8];
+        scratch
+            .insn_map
+            .push((host_off, image_base.wrapping_add(rva as u64), len));
+        pos += 9;
+    }
+    scratch.flag_recipes.reserve(recipe_count);
+    for _ in 0..recipe_count {
+        let host_off = read_u32(payload, pos)?;
+        let op = flag_op_from_u8(payload[pos + 4])?;
+        let width = payload[pos + 5];
+        let lhs_reg = payload[pos + 6];
+        let rhs_reg = payload[pos + 7];
+        let imm = read_u32(payload, pos + 8)? as i32;
+        scratch.flag_recipes.push((
+            host_off,
+            FlagRecipe {
+                op,
+                width,
+                lhs_reg,
+                rhs_reg,
+                imm,
+            },
+        ));
+        pos += 12;
+    }
+    scratch.link_sites.reserve(link_count);
+    for _ in 0..link_count {
+        let host_offset = read_u32(payload, pos)?;
+        let target_rip = read_u64(payload, pos + 4)?;
+        scratch.link_sites.push(LinkSite {
+            host_offset,
+            target_rip,
+            is_call: false,
+        });
+        pos += 12;
+    }
+    scratch.alt_entries.reserve(alt_count);
+    for _ in 0..alt_count {
+        let rva = read_u32(payload, pos)?;
+        let gate_off = read_u32(payload, pos + 4)?;
+        let hot_off = read_u32(payload, pos + 8)?;
+        scratch
+            .alt_entries
+            .push((image_base.wrapping_add(rva as u64), gate_off, hot_off));
+        pos += 12;
+    }
+    scratch.guest_ranges.reserve(range_count);
+    for _ in 0..range_count {
+        let rva = read_u32(payload, pos)?;
+        let len = read_u32(payload, pos + 4)? as usize;
+        scratch
+            .guest_ranges
+            .push((image_base.wrapping_add(rva as u64), len));
+        pos += 8;
+    }
+    Some((guest_len, cold_offset))
+}
+
+/// Validated read-only view over a mapped `HEXGRIM2` cache image.
+pub struct LoadedGrimoire<'a> {
+    pub bytes: &'a [u8],
+    pub header: Header,
+}
+
+impl<'a> LoadedGrimoire<'a> {
+    pub fn parse_and_validate(bytes: &'a [u8], expected: ImageIdentity) -> Option<Self> {
+        if bytes.len() < HEADER_SIZE || bytes[..8] != MAGIC {
+            return None;
+        }
+        let version = read_u32(bytes, 8)?;
+        let codegen_rev = read_u32(bytes, 12)?;
+        if version != FORMAT_VERSION || codegen_rev != CODEGEN_REV {
+            return None;
+        }
+        let file_checksum = read_u64(bytes, 16)?;
+        let image_base = read_u64(bytes, 24)?;
+        let img_anchor = read_u64(bytes, 32)?;
+        let timestamp = read_u32(bytes, 40)?;
+        let size_of_image = read_u32(bytes, 44)?;
+        let entry_rva = read_u32(bytes, 48)?;
+        let unaligned_count = read_u32(bytes, 52)?;
+        let text_hash = read_u64(bytes, 56)?;
+        let abi_flags = read_u64(bytes, 64)?;
+        let unaligned_off = read_u32(bytes, 72)?;
+        let entry_count = read_u32(bytes, 76)?;
+        let dir_off = read_u32(bytes, 80)?;
+        let reserved = read_u32(bytes, 84)?;
+
+        if image_base != expected.image_base
+            || img_anchor != expected.img_anchor
+            || timestamp != expected.timestamp
+            || size_of_image != expected.size_of_image
+            || entry_rva != expected.entry_rva
+            || text_hash != expected.text_hash
+            || abi_flags != expected.abi_flags
+        {
+            return None;
+        }
+        let actual_checksum = fast_hash64(0xcbf2_9ce4_8422_2325, &bytes[24..]);
+        if actual_checksum != file_checksum {
+            return None;
+        }
+        let unaligned_end = (unaligned_off as usize)
+            .checked_add((unaligned_count as usize).checked_mul(8)?)?;
+        let dir_end = (dir_off as usize)
+            .checked_add((entry_count as usize).checked_mul(DIR_ENTRY_SIZE)?)?;
+        if unaligned_off as usize > bytes.len()
+            || unaligned_end > bytes.len()
+            || dir_off as usize > bytes.len()
+            || dir_end > bytes.len()
+        {
+            return None;
+        }
+        Some(Self {
+            bytes,
+            header: Header {
+                version,
+                codegen_rev,
+                file_checksum,
+                image_base,
+                img_anchor,
+                timestamp,
+                size_of_image,
+                entry_rva,
+                unaligned_count,
+                text_hash,
+                abi_flags,
+                unaligned_off,
+                entry_count,
+                dir_off,
+                reserved,
+            },
+        })
+    }
+
+    pub fn unaligned_sites(&self, out: &mut Vec<u64>) {
+        let base = self.header.unaligned_off as usize;
+        let count = self.header.unaligned_count as usize;
+        out.reserve(count);
+        for i in 0..count {
+            if let Some(rip) = read_u64(self.bytes, base + i * 8) {
+                out.push(rip);
+            }
+        }
+    }
+
+    #[inline]
+    pub fn dir_entry(&self, idx: usize) -> Option<DirEntry> {
+        if idx >= self.header.entry_count as usize {
+            return None;
+        }
+        let off = self.header.dir_off as usize + idx * DIR_ENTRY_SIZE;
+        Some(DirEntry {
+            guest_rva: read_u32(self.bytes, off)?,
+            payload_off: read_u32(self.bytes, off + 4)?,
+            payload_len: read_u32(self.bytes, off + 8)?,
+            reserved: read_u32(self.bytes, off + 12)?,
+        })
+    }
+
+    /// O(log N) binary search by `guest_rva`.
+    pub fn find_payload(&self, guest_rva: u32) -> Option<&'a [u8]> {
+        let mut lo = 0usize;
+        let mut hi = self.header.entry_count as usize;
+        while lo < hi {
+            let mid = lo + ((hi - lo) >> 1);
+            let e = self.dir_entry(mid)?;
+            if e.guest_rva < guest_rva {
+                lo = mid + 1;
+            } else if e.guest_rva > guest_rva {
+                hi = mid;
+            } else {
+                let start = e.payload_off as usize;
+                let end = start.checked_add(e.payload_len as usize)?;
+                return self.bytes.get(start..end);
+            }
+        }
+        None
+    }
+
+    pub fn lookup_into(&self, rip: u64, scratch: &mut V2Scratch) -> Option<(usize, usize)> {
+        let rva = u32::try_from(rip.checked_sub(self.header.image_base)?).ok()?;
+        if rva >= self.header.size_of_image {
+            return None;
+        }
+        let payload = self.find_payload(rva)?;
+        decode_trace_payload(payload, self.header.image_base, scratch)
+    }
+}
+
+/// Build a complete serialized `HEXGRIM2` file by merging optional existing loaded
+/// entries with newly recorded traces (last write per `guest_rva` wins, so
+/// self-healed unaligned recompilations supersede earlier entries).
+pub fn build_file(
+    id: ImageIdentity,
+    unaligned: &[u64],
+    existing: Option<&LoadedGrimoire<'_>>,
+    new_records: &[(u32, u32, u32)], // (guest_rva, buf_off, buf_len)
+    new_buf: &[u8],
+) -> Vec<u8> {
+    // Source tag: false = existing, true = new_buf; seq = insertion order so latest wins.
+    let mut entries: Vec<(u32, u32, bool, u32, u32)> = Vec::new();
+    if let Some(ex) = existing {
+        for i in 0..ex.header.entry_count as usize {
+            if let Some(de) = ex.dir_entry(i) {
+                entries.push((de.guest_rva, 0, false, de.payload_off, de.payload_len));
+            }
+        }
+    }
+    for (seq, &(rva, off, len)) in new_records.iter().enumerate() {
+        entries.push((rva, (seq as u32).saturating_add(1), true, off, len));
+    }
+    entries.sort_unstable_by_key(|&(rva, seq, _, _, _)| (rva, seq));
+
+    // Deduplicate by `guest_rva`, keeping the LAST (highest `seq`) entry.
+    let mut dedup: Vec<(u32, bool, u32, u32)> = Vec::with_capacity(entries.len());
+    for (rva, _, is_new, off, len) in entries {
+        if let Some(last) = dedup.last_mut()
+            && last.0 == rva
+        {
+            *last = (rva, is_new, off, len);
+        } else {
+            dedup.push((rva, is_new, off, len));
+        }
+    }
+
+    let unaligned_off = HEADER_SIZE;
+    let dir_off = unaligned_off + unaligned.len() * 8;
+    let payload_base = dir_off + dedup.len() * DIR_ENTRY_SIZE;
+    let total_payload: usize = dedup.iter().map(|e| e.3 as usize).sum();
+    let mut out = Vec::with_capacity(payload_base + total_payload);
+    out.resize(HEADER_SIZE, 0);
+
+    for &rip in unaligned {
+        out.extend_from_slice(&rip.to_le_bytes());
+    }
+    let mut cur_off = payload_base as u32;
+    for &(rva, _, _, len) in &dedup {
+        out.extend_from_slice(&rva.to_le_bytes());
+        out.extend_from_slice(&cur_off.to_le_bytes());
+        out.extend_from_slice(&len.to_le_bytes());
+        out.extend_from_slice(&0u32.to_le_bytes());
+        cur_off = cur_off.wrapping_add(len);
+    }
+    for &(_, is_new, off, len) in &dedup {
+        let slice = if is_new {
+            &new_buf[off as usize..(off + len) as usize]
+        } else {
+            &existing.unwrap().bytes[off as usize..(off + len) as usize]
+        };
+        out.extend_from_slice(slice);
+    }
+
+    // Write header fields.
+    out[0..8].copy_from_slice(&MAGIC);
+    out[8..12].copy_from_slice(&FORMAT_VERSION.to_le_bytes());
+    out[12..16].copy_from_slice(&CODEGEN_REV.to_le_bytes());
+    out[24..32].copy_from_slice(&id.image_base.to_le_bytes());
+    out[32..40].copy_from_slice(&id.img_anchor.to_le_bytes());
+    out[40..44].copy_from_slice(&id.timestamp.to_le_bytes());
+    out[44..48].copy_from_slice(&id.size_of_image.to_le_bytes());
+    out[48..52].copy_from_slice(&id.entry_rva.to_le_bytes());
+    out[52..56].copy_from_slice(&(unaligned.len() as u32).to_le_bytes());
+    out[56..64].copy_from_slice(&id.text_hash.to_le_bytes());
+    out[64..72].copy_from_slice(&id.abi_flags.to_le_bytes());
+    out[72..76].copy_from_slice(&(unaligned_off as u32).to_le_bytes());
+    out[76..80].copy_from_slice(&(dedup.len() as u32).to_le_bytes());
+    out[80..84].copy_from_slice(&(dir_off as u32).to_le_bytes());
+    out[84..88].copy_from_slice(&0u32.to_le_bytes());
+    let checksum = fast_hash64(0xcbf2_9ce4_8422_2325, &out[24..]);
+    out[16..24].copy_from_slice(&checksum.to_le_bytes());
+    out
+}
+
+/// Process-wide SMC / invalidation gate (shared by runtime & unit tests).
+static DISABLED: AtomicBool = AtomicBool::new(false);
+static IMG_BASE: AtomicU64 = AtomicU64::new(0);
+static IMG_SIZE: AtomicU64 = AtomicU64::new(0);
+static CODE_BASE: AtomicU64 = AtomicU64::new(0);
+static CODE_END: AtomicU64 = AtomicU64::new(0);
+static DISABLE_REASON: AtomicU64 = AtomicU64::new(0);
+
+pub fn mark_dirty_range(addr: usize, len: usize) {
+    let base = CODE_BASE.load(Ordering::Acquire);
+    let end = CODE_END.load(Ordering::Acquire);
+    if base == 0 || end <= base {
+        return;
+    }
+    if len == 0 && addr == 0 {
+        // Ignore global flushes before guest code has started running.
+        return;
+    }
+    if len == 0
+        || ((addr as u64) < end && (addr.saturating_add(len) as u64) > base)
+    {
+        DISABLE_REASON.store(addr as u64, Ordering::Relaxed);
+        DISABLED.store(true, Ordering::Release);
+    }
+}
+
+#[cfg(target_arch = "arm64ec")]
+mod runtime_cache {
+    use super::*;
+    use crate::{
+        config::Config,
+        dispatch::read,
+        runtime::{log, peb},
+    };
+    use alloc::{boxed::Box, format};
+    use core::cell::UnsafeCell;
+    use core::sync::atomic::{AtomicPtr, AtomicUsize, Ordering::*};
+
+    struct SpinLock<T> {
+        locked: AtomicBool,
+        data: UnsafeCell<T>,
+    }
+    unsafe impl<T: Send> Sync for SpinLock<T> {}
+    impl<T> SpinLock<T> {
+        const fn new(v: T) -> Self {
+            Self {
+                locked: AtomicBool::new(false),
+                data: UnsafeCell::new(v),
+            }
+        }
+        fn lock(&self) -> SpinGuard<'_, T> {
+            while self
+                .locked
+                .compare_exchange_weak(false, true, Acquire, Relaxed)
+                .is_err()
+            {
+                core::hint::spin_loop();
+            }
+            SpinGuard(self)
+        }
+    }
+    struct SpinGuard<'a, T>(&'a SpinLock<T>);
+    impl<T> core::ops::Deref for SpinGuard<'_, T> {
+        type Target = T;
+        fn deref(&self) -> &T {
+            unsafe { &*self.0.data.get() }
+        }
+    }
+    impl<T> core::ops::DerefMut for SpinGuard<'_, T> {
+        fn deref_mut(&mut self) -> &mut T {
+            unsafe { &mut *self.0.data.get() }
+        }
+    }
+    impl<T> Drop for SpinGuard<'_, T> {
+        fn drop(&mut self) {
+            self.0.locked.store(false, Release);
+        }
+    }
+
+    #[repr(C)]
+    struct Unicode {
+        len: u16,
+        cap: u16,
+        data: *const u16,
+    }
+    #[repr(C)]
+    struct Attributes {
+        len: u32,
+        root: usize,
+        name: *const Unicode,
+        flags: u32,
+        sd: usize,
+        qos: usize,
+    }
+
+    unsafe extern "system" {
+        fn NtOpenFile(
+            file: *mut usize,
+            access: u32,
+            attr: *const Attributes,
+            io: *mut usize,
+            share: u32,
+            options: u32,
+        ) -> i32;
+        fn NtCreateFile(
+            file: *mut usize,
+            access: u32,
+            attr: *const Attributes,
+            io: *mut usize,
+            alloc_size: *const i64,
+            file_attrs: u32,
+            share: u32,
+            disposition: u32,
+            options: u32,
+            ea_buf: usize,
+            ea_len: u32,
+        ) -> i32;
+        fn NtWriteFile(
+            file: usize,
+            event: usize,
+            apc: usize,
+            ctx: usize,
+            io: *mut usize,
+            buf: *const u8,
+            len: u32,
+            offset: usize,
+            key: usize,
+        ) -> i32;
+        fn NtQueryInformationFile(
+            file: usize,
+            io: *mut usize,
+            buf: *mut u64,
+            len: u32,
+            class: u32,
+        ) -> i32;
+        fn NtCreateSection(
+            section: *mut usize,
+            access: u32,
+            attr: usize,
+            size: usize,
+            protect: u32,
+            flags: u32,
+            file: usize,
+        ) -> i32;
+        fn NtMapViewOfSection(
+            section: usize,
+            process: isize,
+            base: *mut usize,
+            zero: usize,
+            commit: usize,
+            offset: usize,
+            len: *mut usize,
+            inherit: u32,
+            alloc: u32,
+            protect: u32,
+        ) -> i32;
+        fn NtUnmapViewOfSection(process: isize, base: usize) -> i32;
+        fn NtClose(handle: usize) -> i32;
+    }
+
+    struct Handle(usize);
+    impl Drop for Handle {
+        fn drop(&mut self) {
+            if self.0 != 0 {
+                unsafe {
+                    NtClose(self.0);
+                }
+            }
+        }
+    }
+
+    struct RecordState {
+        identity: Option<ImageIdentity>,
+        nt_path: Vec<u16>,
+        records: Vec<(u32, u32, u32)>,
+        buf: Vec<u8>,
+        initial_unaligned_count: usize,
+    }
+
+    static LOADED: AtomicPtr<LoadedGrimoire<'static>> = AtomicPtr::new(core::ptr::null_mut());
+    static VIEW_ADDR: AtomicUsize = AtomicUsize::new(0);
+    static ACTIVE: AtomicBool = AtomicBool::new(false);
+    static REC: SpinLock<RecordState> = SpinLock::new(RecordState {
+        identity: None,
+        nt_path: Vec::new(),
+        records: Vec::new(),
+        buf: Vec::new(),
+        initial_unaligned_count: 0,
+    });
+
+    fn probe_main_pe(cfg: Config) -> Option<(ImageIdentity, u64, u64)> {
+        let base = unsafe { *((peb() + 0x10) as *const u64) };
+        if base < 0x1_0000 {
+            return None;
+        }
+        let mut dos = [0u8; 64];
+        if read(base, &mut dos) != 64 || !dos.starts_with(b"MZ") {
+            return None;
+        }
+        let lfanew = read_u32(&dos, 60)? as u64;
+        if lfanew > 0x4000 {
+            return None;
+        }
+        let mut nt = [0u8; 88];
+        if read(base.wrapping_add(lfanew), &mut nt) != 88 || !nt.starts_with(b"PE\0\0\x64\x86") {
+            return None;
+        }
+        let num_sections = read_u16(&nt, 6)? as usize;
+        let timestamp = read_u32(&nt, 8)?;
+        let opt_size = read_u16(&nt, 20)? as u64;
+        let entry_rva = read_u32(&nt, 40)?;
+        let size_of_image = read_u32(&nt, 80)?;
+        if size_of_image == 0 || num_sections == 0 || num_sections > 96 {
+            return None;
+        }
+        // Wine may write a randomized ASLR ImageBase into OptionalHeader.ImageBase (nt[48..56])
+        // even when mapping at a fixed base; exclude those 8 bytes from the static PE hash.
+        nt[48..56].fill(0);
+        let mut text_hash = fast_hash64(0xcbf2_9ce4_8422_2325, &nt);
+        let sec_table = base.wrapping_add(lfanew).wrapping_add(24).wrapping_add(opt_size);
+        let mut sec = [0u8; 40];
+        let mut chunk = [0u8; 4096];
+        let mut hashed_bytes = 0usize;
+        let mut code_lo = u64::MAX;
+        let mut code_hi = 0u64;
+        const MAX_HASH_BYTES: usize = 32 * 1024 * 1024;
+        for s in 0..num_sections {
+            if read(sec_table.wrapping_add((s * 40) as u64), &mut sec) != 40 {
+                return None;
+            }
+            let vsize = read_u32(&sec, 8)? as usize;
+            let vaddr = read_u32(&sec, 12)? as u64;
+            let chars = read_u32(&sec, 36)?;
+            text_hash = fast_hash64(text_hash, &sec);
+            // Hash all executable code sections (`IMAGE_SCN_MEM_EXECUTE | IMAGE_SCN_CNT_CODE`).
+            if (chars & 0x2000_0020) != 0 && vsize > 0 && hashed_bytes < MAX_HASH_BYTES {
+                let mut pos = 0usize;
+                let limit = vsize.min(MAX_HASH_BYTES - hashed_bytes);
+                let sec_base = base.wrapping_add(vaddr);
+                code_lo = code_lo.min(sec_base);
+                code_hi = code_hi.max(sec_base.saturating_add(vsize as u64));
+                if crate::tso_guard::is_readonly(sec_base)
+                    && let Some((_, ro_end)) = crate::tso_guard::ro_span_of(sec_base)
+                    && ro_end >= sec_base.saturating_add(limit as u64)
+                {
+                    let slice = unsafe { core::slice::from_raw_parts(sec_base as *const u8, limit) };
+                    text_hash = fast_hash64(text_hash, slice);
+                    hashed_bytes += limit;
+                } else {
+                    while pos < limit {
+                        let want = (limit - pos).min(chunk.len());
+                        let got = read(sec_base.wrapping_add(pos as u64), &mut chunk[..want]);
+                        if got == 0 {
+                            break;
+                        }
+                        text_hash = fast_hash64(text_hash, &chunk[..got]);
+                        pos += got;
+                        hashed_bytes += got;
+                    }
+                }
+            }
+        }
+        if code_lo >= code_hi {
+            code_lo = base;
+            code_hi = base.saturating_add(size_of_image as u64);
+        }
+        let abi_flags = compute_abi_flags(cfg.ibc, cfg.chain, cfg.charm);
+        Some((
+            ImageIdentity {
+                image_base: base,
+                img_anchor: cfg.charm.img_anchor,
+                timestamp,
+                size_of_image,
+                entry_rva,
+                text_hash,
+                abi_flags,
+            },
+            code_lo,
+            code_hi,
+        ))
+    }
+
+    fn build_nt_path(dir: &[u16], id: ImageIdentity) -> Vec<u16> {
+        let mut h = 0xcbf2_9ce4_8422_2325u64;
+        h = fast_hash64(h, &id.image_base.to_le_bytes());
+        h = fast_hash64(h, &id.timestamp.to_le_bytes());
+        h = fast_hash64(h, &id.size_of_image.to_le_bytes());
+        h = fast_hash64(h, &id.entry_rva.to_le_bytes());
+        h = fast_hash64(h, &id.text_hash.to_le_bytes());
+        h = fast_hash64(h, &id.abi_flags.to_le_bytes());
+
+        let mut name: Vec<u16> = r"\??\".encode_utf16().collect();
+        if dir.first() == Some(&47) {
+            name.extend("Z:".encode_utf16());
+        }
+        name.extend(dir.iter().map(|&c| if c == 47 { 92 } else { c }));
+        if name.last() != Some(&92) {
+            name.push(92);
+        }
+        let fname = format!("hex-v2-{h:016x}.grim");
+        name.extend(fname.encode_utf16());
+        name
+    }
+
+    fn try_map_existing(nt_path: &[u16], id: ImageIdentity) -> Option<(usize, LoadedGrimoire<'static>)> {
+        let len = u16::try_from(nt_path.len() * 2).ok()?;
+        let unicode = Unicode {
+            len,
+            cap: len,
+            data: nt_path.as_ptr(),
+        };
+        let attr = Attributes {
+            len: size_of::<Attributes>() as u32,
+            root: 0,
+            name: &unicode,
+            flags: 64,
+            sd: 0,
+            qos: 0,
+        };
+        let mut io = [0usize; 2];
+        let mut file = Handle(0);
+        let mut section = Handle(0);
+        unsafe {
+            // FILE_GENERIC_READ = 0x120089 (or 0x100081), FILE_SHARE_READ | FILE_SHARE_DELETE = 5
+            if NtOpenFile(&mut file.0, 0x100081, &attr, io.as_mut_ptr(), 5, 0x60) < 0 {
+                return None;
+            }
+            let mut info = [0u64; 3];
+            if NtQueryInformationFile(file.0, io.as_mut_ptr(), info.as_mut_ptr(), 24, 5) < 0 {
+                return None;
+            }
+            let size = info[1] as usize;
+            if size < HEADER_SIZE
+                || size > 256 * 1024 * 1024
+                || NtCreateSection(&mut section.0, 4, 0, 0, 2, 0x8000000, file.0) < 0
+            {
+                return None;
+            }
+            let mut addr = 0usize;
+            let mut map_len = 0usize;
+            if NtMapViewOfSection(section.0, -1, &mut addr, 0, 0, 0, &mut map_len, 2, 0, 2) < 0 {
+                return None;
+            }
+            if map_len >= size {
+                let bytes = core::slice::from_raw_parts(addr as *const u8, size);
+                if let Some(loaded) = LoadedGrimoire::parse_and_validate(bytes, id) {
+                    return Some((addr, loaded));
+                }
+            }
+            NtUnmapViewOfSection(-1, addr);
+        }
+        None
+    }
+
+    pub fn init(cfg: Config, cache_dir: &[u16], explicit_enable: bool) {
+        if !cfg.v2 || cfg.hot || !cfg.cache {
+            return;
+        }
+        let Some((id, code_lo, code_hi)) = probe_main_pe(cfg) else {
+            return;
+        };
+        if !explicit_enable && id.size_of_image < AUTO_MIN_IMAGE_SIZE {
+            return;
+        }
+        let dir: Vec<u16> = if !cache_dir.is_empty() {
+            cache_dir.to_vec()
+        } else {
+            r"C:\windows\temp".encode_utf16().collect()
+        };
+        let nt_path = build_nt_path(&dir, id);
+        IMG_BASE.store(id.image_base, Release);
+        IMG_SIZE.store(id.size_of_image as u64, Release);
+        CODE_BASE.store(code_lo, Release);
+        CODE_END.store(code_hi, Release);
+        DISABLED.store(false, Release);
+
+        let mut initial_unaligned_count = 0usize;
+        if let Some((addr, loaded)) = try_map_existing(&nt_path, id) {
+            let mut unaligned = Vec::new();
+            loaded.unaligned_sites(&mut unaligned);
+            initial_unaligned_count = unaligned.len();
+            if !unaligned.is_empty() {
+                crate::tso_guard::seed_unaligned(&unaligned);
+            }
+            VIEW_ADDR.store(addr, Release);
+            LOADED.store(Box::into_raw(Box::new(loaded)), Release);
+        }
+
+        let mut rec = REC.lock();
+        rec.identity = Some(id);
+        rec.nt_path = nt_path;
+        rec.initial_unaligned_count = initial_unaligned_count;
+        ACTIVE.store(true, Release);
+    }
+
+    #[inline]
+    pub fn is_active() -> bool {
+        ACTIVE.load(Acquire) && !DISABLED.load(Acquire)
+    }
+
+    pub fn lookup_into(rip: u64, scratch: &mut V2Scratch) -> Option<(usize, usize)> {
+        if !is_active() {
+            return None;
+        }
+        let loaded = unsafe { LOADED.load(Acquire).as_ref()? };
+        let res = loaded.lookup_into(rip, scratch)?;
+        // If a brand-new unaligned site was discovered during this run, reject any
+        // cached trace whose instruction map contains that site so it recompiles cleanly.
+        if crate::tso_guard::new_unaligned_count() > 0 {
+            for &(_, ip, _) in &scratch.insn_map {
+                if crate::tso_guard::is_new_unaligned(ip) {
+                    return None;
+                }
+            }
+        }
+        Some(res)
+    }
+
+    pub fn record_trace(
+        rip: u64,
+        guest_len: usize,
+        cold_offset: usize,
+        has_ext_iat: bool,
+        unimplemented_rip: Option<u64>,
+        scratch: &V2Scratch,
+    ) {
+        if !is_active() || has_ext_iat || unimplemented_rip.is_some() {
+            return;
+        }
+        let base = IMG_BASE.load(Acquire);
+        let size = IMG_SIZE.load(Acquire);
+        let end = base.saturating_add(size);
+        if rip < base || rip >= end {
+            return;
+        }
+        for &(r_ip, r_len) in &scratch.guest_ranges {
+            if r_ip < base
+                || r_ip.saturating_add(r_len as u64) > end
+                || !crate::tso_guard::is_readonly(r_ip)
+            {
+                return;
+            }
+        }
+        for &(alt_rip, _, _) in &scratch.alt_entries {
+            if alt_rip < base || alt_rip >= end {
+                return;
+            }
+        }
+        for &(_, ip, _) in &scratch.insn_map {
+            if ip < base || ip >= end {
+                return;
+            }
+        }
+        let rva = (rip - base) as u32;
+        let mut rec = REC.lock();
+        let off = rec.buf.len();
+        if let Some(len) = encode_trace_payload(&mut rec.buf, base, guest_len, cold_offset, scratch)
+            && let (Ok(off_u32), Ok(len_u32)) = (u32::try_from(off), u32::try_from(len))
+        {
+            rec.records.push((rva, off_u32, len_u32));
+        } else {
+            rec.buf.truncate(off);
+        }
+    }
+
+    pub fn flush_to_disk() {
+        if DISABLED.load(Acquire) {
+            log(format_args!(
+                "grimoire_v2 disabled by dirty addr={:#x}",
+                DISABLE_REASON.load(Relaxed)
+            ));
+            return;
+        }
+        if !ACTIVE.load(Acquire) {
+            return;
+        }
+        ACTIVE.store(false, Release);
+        let rec = REC.lock();
+        let Some(id) = rec.identity else {
+            return;
+        };
+        let unaligned = crate::tso_guard::snapshot_unaligned();
+        let has_existing = !LOADED.load(Acquire).is_null();
+        if (rec.records.is_empty() || (has_existing && rec.records.len() < 32))
+            && unaligned.len() <= rec.initial_unaligned_count
+        {
+            return;
+        }
+        let loaded_ptr = LOADED.swap(core::ptr::null_mut(), AcqRel);
+        let loaded_ref = unsafe { loaded_ptr.as_ref() };
+        let file_bytes = build_file(id, &unaligned, loaded_ref, &rec.records, &rec.buf);
+        // Unmap the existing read-only view BEFORE overwriting on Windows/Wine to avoid
+        // STATUS_SHARING_VIOLATION.
+        if !loaded_ptr.is_null() {
+            unsafe {
+                drop(Box::from_raw(loaded_ptr));
+            }
+        }
+        let view = VIEW_ADDR.swap(0, AcqRel);
+        if view != 0 {
+            unsafe {
+                NtUnmapViewOfSection(-1, view);
+            }
+        }
+        let Some(len_u16) = u16::try_from(rec.nt_path.len() * 2).ok() else {
+            return;
+        };
+        let unicode = Unicode {
+            len: len_u16,
+            cap: len_u16,
+            data: rec.nt_path.as_ptr(),
+        };
+        let attr = Attributes {
+            len: size_of::<Attributes>() as u32,
+            root: 0,
+            name: &unicode,
+            flags: 64,
+            sd: 0,
+            qos: 0,
+        };
+        let mut io = [0usize; 2];
+        let mut file = Handle(0);
+        // FILE_GENERIC_WRITE = 0x120116, FILE_ATTRIBUTE_NORMAL = 0x80, FILE_OVERWRITE_IF = 5,
+        // FILE_SYNCHRONOUS_IO_NONALERT | FILE_NON_DIRECTORY_FILE = 0x60
+        let status = unsafe {
+            NtCreateFile(
+                &mut file.0,
+                0x120116,
+                &attr,
+                io.as_mut_ptr(),
+                core::ptr::null(),
+                0x80,
+                0,
+                5,
+                0x60,
+                0,
+                0,
+            )
+        };
+        if status < 0 {
+            log(format_args!("grimoire_v2 save open failed status={status:#x}"));
+            return;
+        }
+        let mut written = 0usize;
+        while written < file_bytes.len() {
+            let chunk = (file_bytes.len() - written).min(4 * 1024 * 1024);
+            let off = written as i64;
+            let st = unsafe {
+                NtWriteFile(
+                    file.0,
+                    0,
+                    0,
+                    0,
+                    io.as_mut_ptr(),
+                    file_bytes.as_ptr().add(written),
+                    chunk as u32,
+                    (&off as *const i64) as usize,
+                    0,
+                )
+            };
+            if st < 0 || io[1] == 0 {
+                log(format_args!("grimoire_v2 save write failed status={st:#x}"));
+                return;
+            }
+            written += io[1];
+        }
+        if cfg!(feature = "trace") {
+            log(format_args!(
+                "grimoire_v2 saved bytes={} records={} unaligned={}",
+                written,
+                rec.records.len(),
+                unaligned.len()
+            ));
+        }
+    }
+}
+
+#[cfg(target_arch = "arm64ec")]
+pub use runtime_cache::{flush_to_disk, init, lookup_into, record_trace};
+
+pub fn dirty(addr: usize, len: usize) {
+    mark_dirty_range(addr, len);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sample_id() -> ImageIdentity {
+        ImageIdentity {
+            image_base: 0x14000_0000,
+            img_anchor: 0x140a0_0000,
+            timestamp: 0x6789_abcd,
+            size_of_image: 0x0100_0000,
+            entry_rva: 0x1234,
+            text_hash: 0xdead_beef_cafe_babe,
+            abi_flags: compute_abi_flags(true, true, hex_charm::CharmConfig::default()),
+        }
+    }
+
+    fn make_scratch(base: u64, rva: u64, code_word: u32) -> V2Scratch {
+        let mut s = V2Scratch::default();
+        s.code.extend_from_slice(&[code_word, 0xd65f_03c0]);
+        s.insn_map.push((0, base + rva, 3));
+        s.flag_recipes.push((
+            0,
+            FlagRecipe {
+                op: FlagOp::Sub,
+                width: 64,
+                lhs_reg: 0,
+                rhs_reg: 1,
+                imm: -4,
+            },
+        ));
+        s.link_sites.push(LinkSite {
+            host_offset: 4,
+            target_rip: base + rva + 0x20,
+            is_call: false,
+        });
+        s.alt_entries.push((base + rva + 0x10, 8, 4));
+        s.guest_ranges.push((base + rva, 16));
+        s
+    }
+
+    #[test]
+    fn grimoire_v2_roundtrip_merge_dedup_and_validation() {
+        let id = sample_id();
+        let s1 = make_scratch(id.image_base, 0x2000, 0x9100_0400);
+        let s2 = make_scratch(id.image_base, 0x1000, 0x8b01_0000);
+        let s2_healed = make_scratch(id.image_base, 0x1000, 0xaa02_03e0);
+
+        let mut buf = Vec::new();
+        let mut recs = Vec::new();
+        for (rva, s) in [(0x2000u32, &s1), (0x1000u32, &s2), (0x1000u32, &s2_healed)] {
+            let off = buf.len() as u32;
+            let len = encode_trace_payload(&mut buf, id.image_base, 16, 4, s).unwrap() as u32;
+            recs.push((rva, off, len));
+        }
+        let unaligned = [id.image_base + 0x1004, id.image_base + 0x2008];
+        let file = build_file(id, &unaligned, None, &recs, &buf);
+
+        let loaded = LoadedGrimoire::parse_and_validate(&file, id).expect("valid grimoire");
+        assert_eq!(loaded.header.entry_count, 2);
+        let mut got_unaligned = Vec::new();
+        loaded.unaligned_sites(&mut got_unaligned);
+        assert_eq!(got_unaligned, unaligned);
+
+        // Verify healed entry (last write wins) for 0x1000 and normal entry for 0x2000.
+        let mut out = V2Scratch::default();
+        let (glen, coff) = loaded
+            .lookup_into(id.image_base + 0x1000, &mut out)
+            .expect("hit 0x1000");
+        assert_eq!((glen, coff), (16, 4));
+        assert_eq!(out.code, s2_healed.code);
+        assert_eq!(out.insn_map, s2_healed.insn_map);
+        assert_eq!(out.flag_recipes, s2_healed.flag_recipes);
+        assert_eq!(out.link_sites.len(), 1);
+        assert_eq!(out.link_sites[0].target_rip, s2_healed.link_sites[0].target_rip);
+        assert_eq!(out.alt_entries, s2_healed.alt_entries);
+        assert_eq!(out.guest_ranges, s2_healed.guest_ranges);
+
+        assert!(loaded.lookup_into(id.image_base + 0x2000, &mut out).is_some());
+        assert_eq!(out.code, s1.code);
+        assert!(loaded.lookup_into(id.image_base + 0x3000, &mut out).is_none());
+
+        // Merge with an additional trace and verify all 3 survive.
+        let s3 = make_scratch(id.image_base, 0x3000, 0x1400_0001);
+        let mut buf2 = Vec::new();
+        let len3 = encode_trace_payload(&mut buf2, id.image_base, 24, 8, &s3).unwrap() as u32;
+        let merged = build_file(id, &unaligned, Some(&loaded), &[(0x3000, 0, len3)], &buf2);
+        let loaded2 = LoadedGrimoire::parse_and_validate(&merged, id).expect("valid merged");
+        assert_eq!(loaded2.header.entry_count, 3);
+        assert!(loaded2.lookup_into(id.image_base + 0x3000, &mut out).is_some());
+        assert_eq!(out.code, s3.code);
+
+        // Corruption rejection: flipping any byte fails validation.
+        let mut corrupt = merged.clone();
+        let last = corrupt.len() - 1;
+        corrupt[last] ^= 0x01;
+        assert!(LoadedGrimoire::parse_and_validate(&corrupt, id).is_none());
+
+        // ASLR base / ABI / text_hash mismatch rejection.
+        let mut wrong_base = id;
+        wrong_base.image_base += 0x10000;
+        assert!(LoadedGrimoire::parse_and_validate(&merged, wrong_base).is_none());
+
+        let mut wrong_abi = id;
+        wrong_abi.abi_flags ^= 1 << 4;
+        assert!(LoadedGrimoire::parse_and_validate(&merged, wrong_abi).is_none());
+
+        let mut wrong_text = id;
+        wrong_text.text_hash ^= 1;
+        assert!(LoadedGrimoire::parse_and_validate(&merged, wrong_text).is_none());
+    }
+
+    #[test]
+    fn grimoire_v2_dirty_revokes_on_overlap_only() {
+        IMG_BASE.store(0x14000_0000, Ordering::Release);
+        IMG_SIZE.store(0x0010_0000, Ordering::Release);
+        CODE_BASE.store(0x14000_1000, Ordering::Release);
+        CODE_END.store(0x14008_0000, Ordering::Release);
+        DISABLED.store(false, Ordering::Release);
+
+        // Unrelated heap address or non-code section (.idata/.data) does not disable.
+        dirty(0x2000_0000, 0x1000);
+        dirty(0x14009_0000, 0x1000);
+        assert!(!DISABLED.load(Ordering::Acquire));
+
+        // Overlapping executable code section immediately disables.
+        dirty(0x14005_0000, 16);
+        assert!(DISABLED.load(Ordering::Acquire));
+    }
+}

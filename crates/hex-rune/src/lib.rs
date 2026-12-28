@@ -12,6 +12,8 @@ pub use hex_state::GuestState;
 mod context;
 #[cfg(any(test, target_arch = "arm64ec"))]
 mod cpu;
+#[cfg(any(test, target_arch = "arm64ec"))]
+mod grimoire_v2;
 #[cfg(target_arch = "arm64ec")]
 #[macro_use]
 mod runtime;

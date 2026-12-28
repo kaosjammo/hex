@@ -19,6 +19,7 @@ use Phase::*;
 pub struct Local {
     pub inline: Option<hex_charm::v2::Ibc>,
     pub cache: Option<hex_ward::ThreadCache>,
+    pub scratch: hex_charm::v2::V2Scratch,
     pub guard: Option<hex_ward::JitGuard>,
     pub turns: u64,
     pub recover_misalign_rip: u64,
@@ -90,6 +91,7 @@ pub fn init() {
     let local = Box::new(Local {
         inline,
         cache: cfg.ibc.then(hex_ward::ThreadCache::new),
+        scratch: hex_charm::v2::V2Scratch::default(),
         guard: None,
         turns: 0,
         recover_misalign_rip: 0,
