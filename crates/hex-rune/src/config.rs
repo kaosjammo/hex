@@ -92,6 +92,19 @@ pub fn init() {
     }
     match engine.as_str() {
         "v2" => {
+            v2.charm.has_lrcpc = cfg.host_arm64_features.has_lrcpc();
+            v2.charm.has_lse = cfg.host_arm64_features.has_lse();
+            v2.charm.has_lse2 = cfg.host_arm64_features.has_lse2();
+            v2.charm.gs_is_x18 = cfg!(target_arch = "arm64ec");
+            v2.charm.escape_tso = true;
+            v2.charm.max_trace_blocks = 8;
+            v2.charm.max_trace_insns = 96;
+            let img_base = unsafe { *((peb() + 0x10) as *const u64) };
+            v2.charm.img_anchor = if img_base >= 0x1_0000 {
+                img_base.wrapping_add(0x00a0_0000) & !0xfff
+            } else {
+                0
+            };
             cfg = Config {
                 v2: true,
                 mb: cfg.mb,

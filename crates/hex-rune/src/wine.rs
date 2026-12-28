@@ -6,11 +6,14 @@ use hex_ward::{invalidate_all, invalidate_range};
 extern "system" fn ProcessInit() -> i32 {
     trace!("ProcessInit");
     crate::config::init();
+    if crate::config::get().v2 {
+        crate::tso_guard::install_veh();
+    }
     0
 }
 #[unsafe(no_mangle)]
 extern "system" fn ThreadInit() -> i32 {
-    crate::dispatch::THREADS.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+    crate::dispatch::on_thread_init();
     trace!("ThreadInit");
     let cpu = area();
     if cpu == 0 {
@@ -32,6 +35,7 @@ extern "system" fn ProcessTerm(process: usize, post: i32, status: i32) {
 #[unsafe(no_mangle)]
 extern "system" fn ThreadTerm(thread: usize, exit: i32) {
     if thread == 0 || thread == usize::MAX - 1 {
+        crate::dispatch::on_thread_term();
         crate::profile::finish();
     }
     trace!("ThreadTerm thread={thread:#x} exit={exit:#x}");
@@ -71,14 +75,34 @@ unsafe extern "system" fn ResetToConsistentState(rec: *mut u8, guest: *mut u8, h
             return;
         }
         let pc = host.add(0x108).cast::<usize>().read();
-        if let Some((rip, _, pins)) = hex_curse::lookup_fault(pc) {
-            crate::runtime::log(format_args!(
-                "fault rip={rip:#x} exception={:#x} address={:#x}",
-                rec.cast::<u32>().read_unaligned(),
-                rec.add(0x28).cast::<u64>().read_unaligned()
-            ));
+        if let Some((rip, _, pins, recipe)) = hex_curse::lookup_fault_with_recipe(pc) {
+            let exc_code = rec.cast::<u32>().read_unaligned();
             if persistent != (pins == hex_state::V2_GPRS) {
                 return;
+            }
+            let faulting_insn = (pc as *const u32).read_unaligned();
+            let is_lrcpc_insn = persistent
+                && (exc_code == crate::tso_guard::STATUS_DATATYPE_MISALIGNMENT
+                    || exc_code == crate::tso_guard::STATUS_ACCESS_VIOLATION)
+                && (faulting_insn & 0x3ffffc00 == 0x38bfc000
+                    || faulting_insn & 0x3ffffc00 == 0x089ffc00
+                    || faulting_insn & 0x3fe00c00 == 0x38e00000
+                    || faulting_insn & 0x3fe0fc00 == 0x08e0fc00)
+                && {
+                    let size = (faulting_insn >> 30) & 3;
+                    let rn = ((faulting_insn >> 5) & 31) as usize;
+                    let base_addr = if rn == 31 {
+                        host.add(0x100).cast::<u64>().read_unaligned()
+                    } else {
+                        host.add(8 + 8 * rn).cast::<u64>().read_unaligned()
+                    };
+                    size >= 1 && (base_addr & ((1u64 << size) - 1)) != 0
+                };
+            if !is_lrcpc_insn {
+                crate::runtime::log(format_args!(
+                    "fault rip={rip:#x} exception={exc_code:#x} address={:#x}",
+                    rec.add(0x28).cast::<u64>().read_unaligned()
+                ));
             }
             context::repair(rec, guest, active, rip);
             if persistent {
@@ -86,26 +110,66 @@ unsafe extern "system" fn ResetToConsistentState(rec: *mut u8, guest: *mut u8, h
                 // Wine under QEMU can classify the faulting store as a read.
                 // The CURSE match and active epoch pin keep this PC mapped.
                 // Only correct known v2 store forms on access violations.
-                if rec.cast::<u32>().read_unaligned() == 0xc0000005
-                    && rec.add(0x18).cast::<u32>().read_unaligned() >= 2
-                {
-                    let insn = (pc as *const u32).read_unaligned();
+                if exc_code == 0xc0000005 && rec.add(0x18).cast::<u32>().read_unaligned() >= 2 {
+                    let insn = faulting_insn;
                     let store = insn & 0x3b400000 == 0x39000000
-                        || insn == 0xf81f8de6
-                        || insn & 0x3f400000 == 0x08000000;
+                        || insn & 0x3bc00c00 == 0x38000000
+                        || insn & 0x3bc00c00 == 0x38000c00
+                        || insn & 0x3bc00c00 == 0x38000400
+                        || insn & 0x3be00c00 == 0x38200800
+                        || insn & 0x3fc00000 == 0x08000000
+                        || insn & 0x3ffffc00 == 0x089ffc00
+                        || insn & 0x3fe00c00 == 0x38e00000
+                        || insn & 0x3fe0fc00 == 0x08e0fc00
+                        || insn & 0xfe400000 == 0xa8000000
+                        || insn & 0x3b400000 == 0x3d000000
+                        || insn & 0x3bc00c00 == 0x3c000000
+                        || insn & 0x3be00c00 == 0x3c200800;
                     if store {
                         rec.add(0x20).cast::<u64>().write_unaligned(1)
                     }
                 }
             }
+            let mut recovered_gpr = (*active).gpr;
             for (g, h) in pins.into_iter().enumerate() {
                 if persistent || h != 0 {
                     let x = host.add(8 + 8 * h as usize).cast::<u64>().read_unaligned();
+                    recovered_gpr[g] = x;
                     guest.add(0x78 + 8 * g).cast::<u64>().write_unaligned(x);
                 }
             }
+            let mut flags = (*active).rflags;
+            if persistent {
+                let host_sp = host.add(0x100).cast::<usize>().read();
+                if host_sp != 0 {
+                    let op = ((host_sp + hex_state::lazy_flags::OP_OFF) as *const u64)
+                        .read_unaligned();
+                    if op != 0 {
+                        let lhs = ((host_sp + hex_state::lazy_flags::LHS_OFF) as *const u64)
+                            .read_unaligned();
+                        let rhs = ((host_sp + hex_state::lazy_flags::RHS_OFF) as *const u64)
+                            .read_unaligned();
+                        flags = hex_state::lazy_flags::reconstruct(flags, op, lhs, rhs);
+                        guest.add(0x44).cast::<u32>().write_unaligned(flags as u32);
+                    }
+                }
+            }
+            if recipe.op != hex_state::FlagOp::None {
+                let host_x6 = host.add(8 + 8 * 6).cast::<u64>().read_unaligned();
+                let host_cpsr = host.add(4).cast::<u32>().read_unaligned();
+                flags = recipe.reconstruct_with_ctx(flags, &recovered_gpr, host_x6, host_cpsr);
+                guest.add(0x44).cast::<u32>().write_unaligned(flags as u32);
+            }
             trace!("fault pins={pins:?}");
             let local = &mut *crate::profile::local();
+            if is_lrcpc_insn && (flags & 0x40000) == 0 {
+                // Self-heal unaligned LDAPR/STLR on non-LSE2 hosts: mark this guest RIP
+                // as unaligned, invalidate its compiled block, and let our first-chance
+                // VEH resume cleanly via NtContinue -> BeginSimulation!
+                crate::tso_guard::mark_unaligned(rip);
+                hex_ward::invalidate_range(rip, 1);
+                local.recover_misalign_rip = rip;
+            }
             local.switch(crate::profile::Phase::Dispatch);
             local.leave();
             // Mark this frame for reuse by the next BeginSimulation.
@@ -159,7 +223,37 @@ extern "system" fn NotifyMapViewOfSection(
 }
 #[unsafe(no_mangle)]
 extern "system" fn NotifyUnmapViewOfSection(base: usize, post: i32, status: i32) {
-    if post == 0 || status >= 0 {
+    use core::sync::atomic::{AtomicUsize, Ordering::Relaxed};
+    const SLOTS: usize = 16;
+    static UNMAP_BASE: [AtomicUsize; SLOTS] = [const { AtomicUsize::new(0) }; SLOTS];
+    static UNMAP_SIZE: [AtomicUsize; SLOTS] = [const { AtomicUsize::new(0) }; SLOTS];
+    static UNMAP_NEXT: AtomicUsize = AtomicUsize::new(0);
+
+    if post == 0 {
+        if let Some(size) = crate::tso_guard::query_allocation_extent(base as u64) {
+            let idx = UNMAP_NEXT.fetch_add(1, Relaxed) & (SLOTS - 1);
+            UNMAP_BASE[idx].store(base, Relaxed);
+            UNMAP_SIZE[idx].store(size, Relaxed);
+            crate::tso_guard::invalidate_ro_cache_range(base as u64, size);
+            crate::pack::dirty(base, size);
+            invalidate_range(base as u64, size);
+        } else {
+            crate::tso_guard::invalidate_ro_cache_range(0, 0);
+            crate::pack::dirty(base, 1);
+            invalidate_all();
+        }
+    } else if status >= 0 {
+        for i in 0..SLOTS {
+            if UNMAP_BASE[i].load(Relaxed) == base {
+                let size = UNMAP_SIZE[i].load(Relaxed);
+                if size > 0 {
+                    crate::tso_guard::invalidate_ro_cache_range(base as u64, size);
+                    invalidate_range(base as u64, size);
+                    return;
+                }
+            }
+        }
+        crate::tso_guard::invalidate_ro_cache_range(0, 0);
         crate::pack::dirty(base, 1);
         invalidate_all();
     }
@@ -179,13 +273,51 @@ extern "system" fn NotifyMemoryAlloc(
 }
 #[unsafe(no_mangle)]
 extern "system" fn NotifyMemoryFree(addr: usize, size: usize, _: u32, post: i32, status: i32) {
-    if post == 0 || status >= 0 {
-        invalidate(addr, size);
+    use core::sync::atomic::{AtomicUsize, Ordering::Relaxed};
+    const SLOTS: usize = 16;
+    static FREE_BASE: [AtomicUsize; SLOTS] = [const { AtomicUsize::new(0) }; SLOTS];
+    static FREE_SIZE: [AtomicUsize; SLOTS] = [const { AtomicUsize::new(0) }; SLOTS];
+    static FREE_NEXT: AtomicUsize = AtomicUsize::new(0);
+
+    if size != 0 {
+        if post == 0 || status >= 0 {
+            crate::tso_guard::invalidate_ro_cache_range(addr as u64, size);
+            invalidate(addr, size);
+        }
+        return;
+    }
+    // MEM_RELEASE passes size == 0: query exact extent on pre-call so non-code heap
+    // frees are filtered in O(1) by CODE_GRANULES instead of wiping the entire JIT cache!
+    if post == 0 {
+        if let Some(ext) = crate::tso_guard::query_allocation_extent(addr as u64) {
+            let idx = FREE_NEXT.fetch_add(1, Relaxed) & (SLOTS - 1);
+            FREE_BASE[idx].store(addr, Relaxed);
+            FREE_SIZE[idx].store(ext, Relaxed);
+            crate::tso_guard::invalidate_ro_cache_range(addr as u64, ext);
+            invalidate_range(addr as u64, ext);
+        } else {
+            crate::tso_guard::invalidate_ro_cache_range(0, 0);
+            invalidate_all();
+        }
+    } else if status >= 0 {
+        for i in 0..SLOTS {
+            if FREE_BASE[i].load(Relaxed) == addr {
+                let ext = FREE_SIZE[i].load(Relaxed);
+                if ext > 0 {
+                    crate::tso_guard::invalidate_ro_cache_range(addr as u64, ext);
+                    invalidate_range(addr as u64, ext);
+                    return;
+                }
+            }
+        }
+        crate::tso_guard::invalidate_ro_cache_range(0, 0);
+        invalidate_all();
     }
 }
 #[unsafe(no_mangle)]
 extern "system" fn NotifyMemoryProtect(addr: usize, size: usize, _: u32, post: i32, status: i32) {
     if post == 0 || status >= 0 {
+        crate::tso_guard::invalidate_ro_cache_range(addr as u64, size);
         invalidate(addr, size);
     }
 }

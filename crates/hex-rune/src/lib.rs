@@ -26,4 +26,6 @@ mod pack;
 #[cfg(target_arch = "arm64ec")]
 mod profile;
 #[cfg(target_arch = "arm64ec")]
+mod tso_guard;
+#[cfg(target_arch = "arm64ec")]
 mod wine;

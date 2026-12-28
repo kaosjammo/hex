@@ -18,7 +18,7 @@ for test in bridge fault; do
 done
 test "$(grep -Fc '[HEX] BeginSimulation' "$out/fault.log")" -eq 12
 if [[ ${HEX_ENGINE:-} == v2 ]]; then
-    test "$(grep -Fc '[HEX] fault pins=[8, 0, 1, 27, 15, 12, 25, 26, 2, 3, 4, 5, 19, 20, 21, 22]' "$out/fault.log")" -eq 12
+    test "$(grep -Fc '[HEX] fault pins=[8, 0, 1, 27, 15, 29, 25, 26, 2, 3, 4, 5, 19, 20, 21, 22]' "$out/fault.log")" -eq 12
     echo 'PASS: 12 v2 faults checked all GPRs, all 128-bit XMMs and EFLAGS'
     x86_64-w64-mingw32-clang -nostdlib -Wl,-e,start -DV2 -DFAULT -DXADD_FAULT \
         crates/hex-rune/tests/bridge.S -lkernel32 -o "$out/xadd.exe"

@@ -256,3 +256,39 @@ fn persistent_edges_restore_exact_stub_across_invalidation_and_retirement() {
     drop(guard);
     assert_eq!(stats().total_mapped_bytes, 0);
 }
+
+#[cfg(target_os = "linux")]
+#[test]
+fn split_emit_prepend_nop_rebases_branches_links_and_alts() {
+    let _serial = SERIAL.lock().unwrap();
+    flush_and_reclaim();
+    let guard = enter_jit();
+    let nop = 0xd503201f;
+    // Hot: word 0 = `b +2` (points to cold word 0, index 2), word 1 = RET
+    // Cold: word 2 = `nop`, word 3 = `b -2` (points back to hot word 1, index 1)
+    let code = [0x1400_0002, RET, nop, 0x17ff_fffe];
+    let cold_offset = 8; // 2 hot words (before prepend_nop)
+    // Callers add +4 to offsets when prepend_nop=true: hot link at +4, cold alt gate at +12 -> hot +8
+    let mut links = [(4u32, 0x2000u64)];
+    let mut alts = [(0x1004u64, 12u32, 8u32)];
+    let (hot_start, hot_len, cold_start, cold_len) =
+        try_emit_split_unflushed(&code, cold_offset, &mut links, &mut alts, true).unwrap();
+    assert_eq!(hot_len, 12); // prepended NOP + 2 hot words
+    assert_eq!(cold_len, 8);
+    assert!(cold_start > hot_start + hot_len);
+    let word = |pc| unsafe { (pc as *const u32).read() };
+    assert_eq!(word(hot_start), nop);
+    // Hot branch at hot_start + 4 should now jump directly to cold_start!
+    let expected_fwd = branch(hot_start + 4, cold_start).unwrap();
+    assert_eq!(word(hot_start + 4), expected_fwd);
+    // Cold branch at cold_start + 4 should jump directly back to hot_start + 8!
+    let expected_back = branch(cold_start + 4, hot_start + 8).unwrap();
+    assert_eq!(word(cold_start + 4), expected_back);
+    // Hot link stayed at offset +4; cold alt gate rebased to cold_start!
+    assert_eq!(links[0].0, 4);
+    assert_eq!(hot_start + alts[0].1 as usize, cold_start);
+    assert_eq!(alts[0].2, 8);
+    drop(guard);
+    flush_and_reclaim();
+    assert_eq!(stats().total_mapped_bytes, 0);
+}

@@ -16,6 +16,32 @@ static CALLS: AtomicU64 = AtomicU64::new(0);
 static COMPILED: AtomicU64 = AtomicU64::new(0);
 static BYTES: AtomicU64 = AtomicU64::new(0);
 pub static THREADS: AtomicU64 = AtomicU64::new(0);
+static LIVE_THREADS: AtomicU64 = AtomicU64::new(0);
+static MAX_LIVE_THREADS: AtomicU64 = AtomicU64::new(0);
+static EXIT_KINDS: [AtomicU64; 8] = [const { AtomicU64::new(0) }; 8];
+static ENTRY_SOURCES: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+
+pub fn on_thread_init() {
+    THREADS.fetch_add(1, Relaxed);
+    let live = LIVE_THREADS.fetch_add(1, Relaxed) + 1;
+    let mut prev = MAX_LIVE_THREADS.load(Relaxed);
+    while live > prev {
+        match MAX_LIVE_THREADS.compare_exchange_weak(prev, live, Relaxed, Relaxed) {
+            Ok(_) => break,
+            Err(p) => prev = p,
+        }
+    }
+}
+
+pub fn on_thread_term() {
+    let mut cur = LIVE_THREADS.load(Relaxed);
+    while cur > 0 {
+        match LIVE_THREADS.compare_exchange_weak(cur, cur - 1, Relaxed, Relaxed) {
+            Ok(_) => break,
+            Err(c) => cur = c,
+        }
+    }
+}
 
 pub fn report() {
     let (insns, returns) = profile::report(BLOCKS.load(Relaxed));
@@ -54,14 +80,33 @@ pub fn report() {
         stats.reclaimed_slabs,
         hex_curse::stats().reclaimed_blocks
     ));
+    let healed = crate::tso_guard::unaligned_count();
+    if healed > 0 {
+        crate::runtime::log(format_args!("misalign_healed={healed}"));
+    }
     crate::runtime::log(format_args!(
-        "blocks={} instructions={} ec_calls={} compiled={} code_bytes={} threads={}",
+        "exits=[c:{},call:{},ret:{},ij:{},cpuid:{},rdtsc:{},other:{}] entries=[e2x:{},ret:{},dj:{},bs:{}]",
+        EXIT_KINDS[0].load(Relaxed),
+        EXIT_KINDS[1].load(Relaxed),
+        EXIT_KINDS[2].load(Relaxed),
+        EXIT_KINDS[3].load(Relaxed),
+        EXIT_KINDS[4].load(Relaxed),
+        EXIT_KINDS[5].load(Relaxed),
+        EXIT_KINDS[7].load(Relaxed),
+        ENTRY_SOURCES[0].load(Relaxed),
+        ENTRY_SOURCES[1].load(Relaxed),
+        ENTRY_SOURCES[2].load(Relaxed),
+        ENTRY_SOURCES[3].load(Relaxed),
+    ));
+    crate::runtime::log(format_args!(
+        "blocks={} instructions={} ec_calls={} compiled={} code_bytes={} threads={} max_live_threads={}",
         returns + BLOCKS.load(Relaxed),
         insns + INSNS.load(Relaxed),
         CALLS.load(Relaxed),
         COMPILED.load(Relaxed),
         BYTES.load(Relaxed),
-        THREADS.load(Relaxed)
+        THREADS.load(Relaxed),
+        MAX_LIVE_THREADS.load(Relaxed)
     ));
 }
 
@@ -80,10 +125,27 @@ unsafe extern "system" {
 }
 
 // Never take a Rust slice directly over arbitrary (possibly mutable or
-// inaccessible) guest memory. Split at page boundaries for partial reads.
+// inaccessible) guest memory. Fast-path committed read-only pages cached by
+// `tso_guard` (invalidated on VirtualProtect/Free/Unmap) to avoid hundreds of
+// thousands of `NtReadVirtualMemory` syscalls during JIT compilation.
 pub fn read(mut addr: u64, mut buf: &mut [u8]) -> usize {
     let mut total = 0;
     while !buf.is_empty() {
+        if let Some(n) = crate::tso_guard::read_ro_fast(addr, buf) {
+            total += n;
+            addr = addr.wrapping_add(n as u64);
+            buf = &mut buf[n..];
+            continue;
+        }
+        // Populate the RO cache once per section so subsequent reads of .text/.rdata hit fast.
+        if crate::tso_guard::is_readonly(addr)
+            && let Some(n) = crate::tso_guard::read_ro_fast(addr, buf)
+        {
+            total += n;
+            addr = addr.wrapping_add(n as u64);
+            buf = &mut buf[n..];
+            continue;
+        }
         let n = buf.len().min(4096 - (addr as usize & 4095));
         let mut copied = 0;
         let status = unsafe { NtReadVirtualMemory(-1, addr, buf.as_mut_ptr(), n, &mut copied) };
@@ -200,9 +262,12 @@ fn stage2_block(rip: u64) -> CompiledEntry {
 #[derive(Default)]
 struct Translation {
     code: Vec<u32>,
+    cold_offset: usize,
     len: usize,
     map: Vec<(u32, u64, u8)>,
+    recipes: Vec<(u32, hex_state::FlagRecipe)>,
     links: Vec<(u32, u64)>,
+    alt_entries: Vec<(u64, u32, u32)>,
     ranges: Vec<(u64, usize)>,
     pins: [u8; 16],
     aot: bool,
@@ -231,13 +296,12 @@ fn translate(rip: u64, cfg: config::Config) -> Translation {
             ..Default::default()
         };
     }
-    let mut bytes = [0; DECODE_WINDOW];
-    let mut start = rip;
-    let mut n = read(rip, &mut bytes);
-    if n == 0 {
-        fail_at("unreadable guest code", rip, 15);
-    }
     if cfg.spell() {
+        let mut bytes = [0; DECODE_WINDOW];
+        let n = read(rip, &mut bytes);
+        if n == 0 {
+            fail_at("unreadable guest code", rip, 15);
+        }
         let b = hex_spell::compile_block(rip, &bytes[..n]);
         return Translation {
             code: b.code,
@@ -246,14 +310,45 @@ fn translate(rip: u64, cfg: config::Config) -> Translation {
             ..Default::default()
         };
     }
-    // Refill at trace jumps and window boundaries, never decode a truncated
-    // instruction simply because it spans the end of our scratch buffer.
+    // Fast-path cached read-only `.text`/`.rdata` pages directly without eager 256-byte
+    // `read(rip, &mut bytes)` copies! Avoid per-instruction `RtlIsEcCode` calls (caching
+    // the 4 KiB non-EC page) and avoid `RO_SLOTS` scans inside the same `.text` section.
+    let mut bytes = [0u8; DECODE_WINDOW];
+    let mut start = 0u64;
+    let mut n = 0usize;
+    let mut last_non_ec_page = rip >> 12;
+    let mut last_ro = crate::tso_guard::ro_span_of(rip).unwrap_or((0, 0));
+    if last_ro.0 == 0 && crate::tso_guard::is_readonly(rip) {
+        last_ro = crate::tso_guard::ro_span_of(rip).unwrap_or((0, 0));
+    }
     let read_guest = |ip: u64, out: &mut [u8]| {
-        let mut pos = ip.wrapping_sub(start) as usize;
-        if n.saturating_sub(pos) < out.len() {
+        let page = ip >> 12;
+        if page != last_non_ec_page {
             if ip != rip && ec(ip) {
                 return 0;
             }
+            last_non_ec_page = page;
+        }
+        if ip >= last_ro.0 && ip < last_ro.1 {
+            let avail = (last_ro.1 - ip) as usize;
+            if avail >= out.len() {
+                unsafe {
+                    core::ptr::copy_nonoverlapping(ip as *const u8, out.as_mut_ptr(), out.len());
+                }
+                return out.len();
+            }
+        } else if let Some(span) = crate::tso_guard::ro_span_of(ip) {
+            last_ro = span;
+            let avail = (span.1 - ip) as usize;
+            if avail >= out.len() {
+                unsafe {
+                    core::ptr::copy_nonoverlapping(ip as *const u8, out.as_mut_ptr(), out.len());
+                }
+                return out.len();
+            }
+        }
+        let mut pos = ip.wrapping_sub(start) as usize;
+        if n == 0 || ip < start || n.saturating_sub(pos) < out.len() {
             start = ip;
             n = read(ip, &mut bytes);
             pos = 0;
@@ -263,19 +358,34 @@ fn translate(rip: u64, cfg: config::Config) -> Translation {
         count
     };
     let b = if cfg.v2 {
-        hex_charm::v2::compile_trace(rip, cfg.charm, cfg.ibc, read_guest)
+        hex_charm::v2::compile_trace_dedup(
+            rip,
+            cfg.charm,
+            cfg.ibc,
+            read_guest,
+            crate::tso_guard::is_unaligned,
+            crate::tso_guard::is_readonly,
+            ec,
+            hex_ward::contains,
+        )
     } else {
         hex_charm::compile_trace(rip, cfg.charm, read_guest)
     };
+    if b.guest_len == 0 && b.unimplemented_rip.is_none() {
+        fail_at("unreadable guest code", rip, 15);
+    }
     Translation {
         code: b.code,
+        cold_offset: b.cold_offset,
         len: b.guest_len,
         map: b.insn_map,
+        recipes: b.flag_recipes,
         links: b
             .link_sites
             .iter()
             .map(|l| (l.host_offset, l.target_rip))
             .collect(),
+        alt_entries: b.alt_entries,
         ranges: b.guest_ranges,
         pins: b.pins,
         aot: false,
@@ -284,52 +394,79 @@ fn translate(rip: u64, cfg: config::Config) -> Translation {
 
 fn compile(rip: u64, ticket: u64, epoch: u64, cfg: config::Config) -> Option<CompiledEntry> {
     let mut t = translate(rip, cfg);
+    if t.cold_offset == 0 || t.cold_offset > t.code.len() * 4 {
+        t.cold_offset = t.code.len() * 4;
+    }
     if cfg.hot {
-        let mut prefix = crate::hot::prefix(t.code.len() * 4 + 4 * usize::from(cfg.ibc));
+        let mut prefix = crate::hot::prefix(rip, t.cold_offset + 4 * usize::from(cfg.ibc));
         let delta = (prefix.len() * 4) as u32;
         for m in &mut t.map {
             m.0 += delta
         }
+        for r in &mut t.recipes {
+            r.0 += delta
+        }
         for l in &mut t.links {
             l.0 += delta
         }
+        t.cold_offset += delta as usize;
+        t.alt_entries.clear();
         prefix.append(&mut t.code);
         t.code = prefix;
     }
+    let prepend_nop = cfg.ibc && cfg.v2;
     if cfg.ibc {
         // WARD can revoke an L1 entry without modifying another thread's
         // slots. Internal PC-relative branches move together with the body.
-        t.code.insert(0, 0xd503201f);
+        // For v2, `try_emit_split_unflushed` writes the leading NOP directly
+        // into the JIT slab, avoiding an O(N) `Vec::insert(0)` memmove!
+        if !prepend_nop {
+            t.code.insert(0, 0xd503201f);
+            t.cold_offset += 4;
+        }
         for point in &mut t.map {
             point.0 += 4;
+        }
+        for r in &mut t.recipes {
+            r.0 += 4;
         }
         for link in &mut t.links {
             link.0 += 4;
         }
+        for alt in &mut t.alt_entries {
+            alt.1 += 4;
+            alt.2 += 4;
+        }
     }
-    let host_start = match hex_ward::try_emit(&t.code) {
-        Ok(addr) => addr,
+    let (host_start, host_len, cold_start, cold_len) = match if cfg.v2 {
+        hex_ward::try_emit_split_unflushed(
+            &t.code,
+            t.cold_offset,
+            &mut t.links,
+            &mut t.alt_entries,
+            prepend_nop,
+        )
+    } else {
+        hex_ward::try_emit(&t.code).map(|a| (a, t.code.len() * 4, 0, 0))
+    } {
+        Ok(quad) => quad,
         Err(hex_ward::EmitError::Retry) => return None,
         Err(reason) => fatal(format_args!("JIT allocation failed {reason:?}")),
     };
-    let host_len = t.code.len() * 4;
-    let map: Vec<_> = t
-        .map
-        .into_iter()
-        .map(
-            |(host_offset, guest_rip, guest_len)| hex_curse::UnwindEntry {
-                host_offset,
-                guest_rip,
-                guest_len,
-            },
-        )
-        .collect();
+    let insn_count = t.map.len();
     assert!(
-        hex_curse::register_trace(host_start, host_len, epoch, &map, t.pins),
+        hex_curse::register_trace_tuples(
+            host_start,
+            host_len,
+            epoch,
+            &t.map,
+            t.pins,
+            &t.recipes
+        ),
         "invalid instruction map"
     );
     let entry = CompiledEntry {
-        instructions: map.len(),
+        instructions: insn_count,
         guest_rip: rip,
         guest_len: t.len,
         host_start,
@@ -337,12 +474,23 @@ fn compile(rip: u64, ticket: u64, epoch: u64, cfg: config::Config) -> Option<Com
     };
     let links = if cfg.chain { t.links.as_slice() } else { &[] };
     // Fresh chainable sites supplied by CHARM or the validated pack.
-    let publish = if cfg.v2 {
-        hex_ward::publish_v2
+    let published = if cfg.v2 {
+        let pending = [(host_start, host_len), (cold_start, cold_len)];
+        unsafe {
+            hex_ward::publish_v2_multi_flushed(
+                entry,
+                ticket,
+                t.ranges,
+                links,
+                &t.alt_entries,
+                cfg.ibc,
+                &pending,
+            )
+        }
     } else {
-        hex_ward::publish_trace
+        unsafe { hex_ward::publish_trace(entry, ticket, t.ranges, links, cfg.ibc) }
     };
-    if !unsafe { publish(entry, ticket, t.ranges, links, cfg.ibc) } {
+    if !published {
         return None;
     }
     if t.aot {
@@ -352,6 +500,56 @@ fn compile(rip: u64, ticket: u64, epoch: u64, cfg: config::Config) -> Option<Com
     }
     BYTES.fetch_add(host_len as u64, Relaxed);
     GUEST.fetch_add(t.len as u64, Relaxed);
+    Some(entry)
+}
+
+fn compile_ec_stub_entry(
+    f: u64,
+    ticket: u64,
+    epoch: u64,
+    cfg: config::Config,
+) -> Option<CompiledEntry> {
+    let mut hint = [0; 4];
+    if f < 4 || f & 3 != 0 || read(f - 4, &mut hint) != 4 {
+        return None;
+    }
+    let word = u32::from_le_bytes(hint);
+    if word == 0xd63f0200 {
+        // EC return continuation: handled via transfer() / hex_rune_call_ec.
+        return None;
+    }
+    let entry_thunk = f.wrapping_add_signed((word & !3) as i32 as i64);
+    if entry_thunk == f || !ec(entry_thunk) || read(entry_thunk, &mut hint) != 4 {
+        return None;
+    }
+    let code = hex_charm::v2::compile_ec_stub(f, entry_thunk);
+    let host_start = match hex_ward::try_emit(&code) {
+        Ok(addr) => addr,
+        Err(hex_ward::EmitError::Retry) => return None,
+        Err(reason) => fatal(format_args!("JIT allocation failed {reason:?}")),
+    };
+    let host_len = code.len() * 4;
+    let map = [hex_curse::UnwindEntry {
+        host_offset: 0,
+        guest_rip: f,
+        guest_len: 4,
+    }];
+    assert!(
+        hex_curse::register_trace(host_start, host_len, epoch, &map, hex_state::V2_GPRS),
+        "invalid EC stub map"
+    );
+    let entry = CompiledEntry {
+        instructions: 1,
+        guest_rip: f,
+        guest_len: 4,
+        host_start,
+        host_len,
+    };
+    if !unsafe { hex_ward::publish_v2(entry, ticket, alloc::vec![(f, 4)], &[], cfg.ibc) } {
+        return None;
+    }
+    COMPILED.fetch_add(1, Relaxed);
+    BYTES.fetch_add(host_len as u64, Relaxed);
     Some(entry)
 }
 
@@ -382,11 +580,19 @@ unsafe extern "C" fn hex_rune_dispatch(raw: *mut GuestState, source: u64) -> ! {
         }
     }
     let state = unsafe { &mut *raw };
+    ENTRY_SOURCES[(source as usize).min(3)].fetch_add(1, Relaxed);
     let name = match source {
         0 => "ExitToX64",
         1 => "RetToEntryThunk",
         2 => "DispatchJump",
-        _ => "BeginSimulation",
+        _ => {
+            if unsafe { (*local).self_healed_resume } {
+                unsafe { (*local).self_healed_resume = false };
+                "SelfHealResume"
+            } else {
+                "BeginSimulation"
+            }
+        }
     };
     trace!(
         "{name} rip={:#x} rsp={:#x} rax={:#x}",
@@ -397,7 +603,14 @@ unsafe extern "C" fn hex_rune_dispatch(raw: *mut GuestState, source: u64) -> ! {
         // borrowed thread cache across it. A fault releases the same pin
         // from ResetToConsistentState.
         let t = unsafe { &mut *local };
-        if cfg.v2 || !cfg.ibc || t.turns & 4095 == 0 {
+        let poll_mask = if cfg.v2 { 255 } else { 4095 };
+        if !cfg.ibc
+            || t.turns & poll_mask == 0
+            || (cfg.v2
+                && t.guard
+                    .as_ref()
+                    .is_some_and(|g| g.epoch() != hex_ward::current_epoch()))
+        {
             if t.turns & 4095 == 0
                 || (cfg.v2
                     && t.guard
@@ -421,12 +634,17 @@ unsafe extern "C" fn hex_rune_dispatch(raw: *mut GuestState, source: u64) -> ! {
         }
         let rip = state.rip;
         let stamp = t.guard.as_ref().map_or(1, |g| g.epoch());
+        let generation = hex_ward::generation();
         if let Some(cache) = &mut t.inline {
-            cache.sync(stamp, hex_ward::generation());
+            // In v2 every revoked block patches its offset-0 NOP gate to RET, so stale IBC
+            // slots bounce cleanly back to hex_v2_exit -> dispatcher. Only wipe the 512 KiB
+            // IBC table when physical slabs retire (epoch `stamp` changes).
+            cache.sync(stamp, stamp);
         }
+        let cache_stamp = if cfg.v2 { generation } else { stamp };
         let compiled = if cfg.legacy() && !cfg.profile {
             stage2_block(rip)
-        } else if let Some(hit) = t.cache.as_ref().and_then(|c| c.probe(rip, stamp)) {
+        } else if let Some(hit) = t.cache.as_ref().and_then(|c| c.probe(rip, cache_stamp)) {
             t.hits += 1;
             hit
         } else {
@@ -435,27 +653,35 @@ unsafe extern "C" fn hex_rune_dispatch(raw: *mut GuestState, source: u64) -> ! {
                 Ok(entry) => entry,
                 Err(ticket) => {
                     if (cfg.v2 || cfg.ibc) && ec(rip) {
-                        t.leave();
-                        if !cfg.v2 {
-                            unsafe {
-                                ProcessPendingCrossProcessEmulatorWork();
+                        if cfg.v2
+                            && cfg.ibc
+                            && !cfg.profile
+                            && let Some(stub) = compile_ec_stub_entry(rip, ticket, stamp, cfg)
+                        {
+                            stub
+                        } else {
+                            t.leave();
+                            if !cfg.v2 {
+                                unsafe {
+                                    ProcessPendingCrossProcessEmulatorWork();
+                                }
                             }
+                            transfer(state);
                         }
-                        transfer(state);
+                    } else {
+                        t.switch(Compile);
+                        let result = compile(rip, ticket, stamp, cfg);
+                        t.switch(Dispatch);
+                        let Some(entry) = result else {
+                            t.leave();
+                            continue;
+                        };
+                        entry
                     }
-                    t.switch(Compile);
-                    let result =
-                        compile(rip, ticket, t.guard.as_ref().map_or(1, |g| g.epoch()), cfg);
-                    t.switch(Dispatch);
-                    let Some(entry) = result else {
-                        t.leave();
-                        continue;
-                    };
-                    entry
                 }
             };
             if let Some(cache) = t.cache.as_mut() {
-                cache.fill(entry, stamp);
+                cache.fill(entry, cache_stamp);
             }
             entry
         };
@@ -473,6 +699,7 @@ unsafe extern "C" fn hex_rune_dispatch(raw: *mut GuestState, source: u64) -> ! {
                     state,
                     compiled.host_start + 4 * usize::from(cfg.ibc),
                     slots,
+                    cfg.charm.img_anchor,
                 );
             } else {
                 hex_run_block(state, compiled.host_start);
@@ -504,6 +731,8 @@ unsafe extern "C" fn hex_rune_dispatch(raw: *mut GuestState, source: u64) -> ! {
         if cfg!(feature = "progress") && t.turns % 10000000 == 0 {
             crate::runtime::log(format_args!("turns={} rip={:#x}", t.turns, state.rip));
         }
+        let ek = (state.exit_kind as usize).min(7);
+        EXIT_KINDS[ek].fetch_add(1, Relaxed);
         match state.exit_kind {
             0..=3 => {} // Continue, Call, Ret and IndirectJump all reclassify the target.
             k if k == ExitKind::Cpuid as u32 => cpu::cpuid(state),

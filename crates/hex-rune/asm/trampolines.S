@@ -55,6 +55,7 @@ ExitToX64:
     b .Lunwind
 .Lreuse:
     str xzr, [x17, #0x308]
+    str xzr, [x17, #0xb8]
     str x17, [x16, #0x30]
     mov x15, x17
     b .Ldispatch
@@ -79,6 +80,48 @@ ExitToX64:
 .globl RetToEntryThunk
 RetToEntryThunk:
     mov x6, #1
+    ldr x11, [x18, #0x1788]
+    ldr x17, [x11, #0x30]
+    cbz x17, .Lret_slow
+    ldr x10, [x17, #0xb8]
+    cbz x10, .Lret_slow
+    // Fast inline ARM64EC return directly back to RUNE v2 JIT code.
+    str xzr, [x17, #0xb8]
+    ldr x7, [x17, #0x20]
+    and x9, x7, #-16
+    mov x15, sp
+    cmp x15, x9
+    csel x15, x7, x15, eq
+    stp q14, q15, [x17, #0x1a0]
+    mov sp, x10
+    mov w7, #1
+    strb w7, [x11]
+    ldr x16, [x11, #0x48]
+    ldr x11, [sp, #0x1c8]
+    mov x6, x30
+    adr x30, hex_v2_exit
+    ldp x9, x10, [sp, #0x1e0]
+    cmp x9, x6
+    b.ne .Lret_ibc_way0
+    br x10
+.Lret_ibc_way0:
+    bfi x16, x6, #5, #14
+    ldp x9, x10, [x16]
+    cmp x9, x6
+    b.ne .Lret_ibc_way1
+    stp x6, x10, [sp, #0x1e0]
+    br x10
+.Lret_ibc_way1:
+    ldp x9, x10, [x16, #16]
+    cmp x9, x6
+    b.ne .Lret_ibc_miss
+    stp x6, x10, [sp, #0x1e0]
+    br x10
+.Lret_ibc_miss:
+    mov x7, #0
+    mov x9, #0
+    ret
+.Lret_slow:
     mov x9, x30
     b .Lresume
 .globl DispatchJump
@@ -88,6 +131,7 @@ DispatchJump:
     ldr x16, [x18, #0x1788]
     ldr x15, [x16, #0x30]
     cbz x15, .Loverflow
+    str xzr, [x15, #0xb8]
     // Recover the exact pre-alignment stack pointer on a balanced return.
     ldr x7, [x15, #0x20]
     and x17, x7, #-16

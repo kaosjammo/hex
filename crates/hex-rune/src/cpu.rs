@@ -5,6 +5,18 @@ use hex_state::*;
 #[derive(Clone, Copy)]
 pub struct HostArm64Features(Option<u64>);
 
+impl HostArm64Features {
+    pub fn has_lse(self) -> bool {
+        self.0.is_some_and(|b| b & (1u64 << 34) != 0)
+    }
+    pub fn has_lrcpc(self) -> bool {
+        self.0.is_some_and(|b| b & (1u64 << 45) != 0)
+    }
+    pub fn has_lse2(self) -> bool {
+        self.0.is_some_and(|b| b & (1u64 << 62) != 0)
+    }
+}
+
 #[cfg(target_arch = "arm64ec")]
 pub fn probe_host() -> HostArm64Features {
     // KUSER_SHARED_DATA.ProcessorFeatures (Wine ddk/wdm.h). Use ntdll so an

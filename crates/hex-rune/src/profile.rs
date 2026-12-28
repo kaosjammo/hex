@@ -21,10 +21,16 @@ pub struct Local {
     pub cache: Option<hex_ward::ThreadCache>,
     pub guard: Option<hex_ward::JitGuard>,
     pub turns: u64,
+    pub recover_misalign_rip: u64,
+    pub self_healed_resume: bool,
     pub hits: u64,
     pub misses: u64,
     pub insns: u64,
     pub returns: u64,
+    pub alloc_heads: [usize; 12],
+    pub alloc_counts: [u8; 12],
+    pub bump_cur: usize,
+    pub bump_end: usize,
     last: u64,
     phase: Phase,
     times: [u64; 4],
@@ -79,15 +85,23 @@ fn slot() -> *mut *mut Local {
 }
 pub fn init() {
     let cfg = config::get();
+    let inline: Option<hex_charm::v2::Ibc> = (cfg.v2 && cfg.ibc).then(Default::default);
+    let ibc_ptr = inline.as_ref().map_or(0usize, |c| c.ptr() as usize);
     let local = Box::new(Local {
-        inline: (cfg.v2 && cfg.ibc).then(Default::default),
-        cache: (cfg.ibc && !cfg.v2).then(hex_ward::ThreadCache::new),
+        inline,
+        cache: cfg.ibc.then(hex_ward::ThreadCache::new),
         guard: None,
         turns: 0,
+        recover_misalign_rip: 0,
+        self_healed_resume: false,
         hits: 0,
         misses: 0,
         insns: 0,
         returns: 0,
+        alloc_heads: [0; 12],
+        alloc_counts: [0; 12],
+        bump_cur: 0,
+        bump_end: 0,
         last: 0,
         phase: Dispatch,
         times: [0; 4],
@@ -95,6 +109,8 @@ pub fn init() {
     });
     unsafe {
         slot().write(Box::into_raw(local));
+        // EmulatorData[3] holds the thread's inline IBC base pointer for fast EC returns.
+        *((area() + 0x48) as *mut usize) = ibc_ptr;
     }
 }
 pub fn local() -> *mut Local {
@@ -103,6 +119,7 @@ pub fn local() -> *mut Local {
 pub fn finish() {
     if area() != 0 && !local().is_null() {
         let mut t = unsafe { Box::from_raw(slot().replace(core::ptr::null_mut())) };
+        crate::runtime::drain_tls_cache(&mut t.alloc_heads, &mut t.alloc_counts);
         t.switch(Dispatch);
         t.flush();
     }
