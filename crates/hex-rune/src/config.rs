@@ -8,6 +8,7 @@ pub struct Config {
     pub chain: bool,
     pub ibc: bool,
     pub profile: bool,
+    pub host_arm64_features: crate::cpu::HostArm64Features,
     pub charm: hex_charm::CharmConfig,
     pub mb: usize,
 }
@@ -39,6 +40,7 @@ pub fn init() {
         chain: true,
         ibc: true,
         profile: false,
+        host_arm64_features: crate::cpu::probe_host(),
         charm: Default::default(),
         mb: 64,
     };
@@ -73,6 +75,7 @@ pub fn init() {
                 }
                 _ if !flag && val != [48] => continue,
                 "HEX_V2_HOT" => v2.hot = flag,
+                "HEX_V2_DIAG_UNSAFE_NO_BARRIERS" => v2.charm.v2_diag_no_barriers = flag,
                 "HEX_V2_CHAIN" => v2.chain = flag,
                 "HEX_V2_INLINE_IBC" => v2.ibc = flag,
                 "HEX_V2_DEADFLAGS" => v2.charm.dead_flags = flag,
@@ -95,6 +98,11 @@ pub fn init() {
                 profile: cfg.profile,
                 ..v2
             };
+            if cfg.charm.v2_diag_no_barriers && (cfg.profile || cfg!(feature = "trace")) {
+                crate::runtime::log(format_args!(
+                    "WARNING: HEX_V2_DIAG_UNSAFE_NO_BARRIERS=1 (diagnostic only, not TSO-safe)"
+                ));
+            }
             path.clear();
         }
         "stage2" => {

@@ -25,6 +25,8 @@ pub struct CharmConfig {
     /// Enable only for guest code known to use unshared RSP/RBP frames.
     /// Otherwise order all guest loads and stores, including stack references.
     pub escape_tso: bool,
+    /// v2 diagnostics only. Ordinary guest accesses lose TSO ordering.
+    pub v2_diag_no_barriers: bool,
     pub max_trace_blocks: usize,
     pub max_trace_insns: usize,
     /// AOT only. Preferred image base and SizeOfImage in bytes.
@@ -37,6 +39,7 @@ impl Default for CharmConfig {
             reg_pinning: true,
             trace_fusion: true,
             escape_tso: false,
+            v2_diag_no_barriers: false,
             max_trace_blocks: 8,
             max_trace_insns: 128,
             reloc_range: None,

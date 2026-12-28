@@ -112,7 +112,7 @@ fn gpr(r: Register) -> u32 {
     V2_GPRS[r.full_register().number()] as u32
 }
 
-fn fast_move(a: &mut Asm, i: &I) -> bool {
+fn fast_move(a: &mut Asm, i: &I, order_memory: bool) -> bool {
     let w = width(i, 0);
     if i.mnemonic() != Mov || !matches!(w, 32 | 64) {
         return false;
@@ -146,9 +146,13 @@ fn fast_move(a: &mut Asm, i: &I) -> bool {
     let base = gpr(i.memory_base());
     if i.op1_kind() == OpKind::Memory && i.op0_register().is_gpr() {
         a.load(gpr(i.op0_register()), base, o, w);
-        a.emit(DMB);
+        if order_memory {
+            a.emit(DMB);
+        }
     } else if i.op0_kind() == OpKind::Memory && i.op1_register().is_gpr() {
-        a.emit(DMB);
+        if order_memory {
+            a.emit(DMB);
+        }
         a.store(gpr(i.op1_register()), base, o, w);
     } else {
         return false;
@@ -286,7 +290,7 @@ pub fn compile_trace(
     let mut a = Asm::default();
     let mut v = Asm {
         virtual_exits: true,
-        order_memory: true,
+        order_memory: !cfg.v2_diag_no_barriers,
         ..Default::default()
     };
     let live = cfg.dead_flags.then(|| liveness::analyse(&t));
@@ -342,12 +346,14 @@ pub fn compile_trace(
             }
         } else if i.mnemonic() == Call && i.op0_kind() == OpKind::NearBranch64 {
             a.imm(6, i.next_ip());
-            a.emit(DMB);
+            if v.order_memory {
+                a.emit(DMB);
+            }
             a.emit(0xf81f8de6); // str x6,[x15,#-8]!
             link(&mut a, &mut b, i.near_branch_target(), true);
             b.exit_kind = ExitKind::Call;
             fall = None;
-        } else if !fast_move(&mut a, i)
+        } else if !fast_move(&mut a, i, v.order_memory)
             && !(cfg.dead_flags && wide(&mut a, i, mask, next, &mut native))
         {
             let end = v.lift(i).expect("preflighted");

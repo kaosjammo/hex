@@ -25,7 +25,7 @@ pub fn report() {
         crate::hot::report()
     }
     crate::runtime::log(format_args!(
-        "hot={} engine={} chain={} ibc={} regpin={} deadflags={} trace={} cache_mb={} profile={}",
+        "hot={} engine={} chain={} ibc={} regpin={} deadflags={} trace={} cache_mb={} profile={} diag_no_barriers={} host_arm64_features={}",
         cfg.hot as u8,
         if cfg.v2 {
             2
@@ -40,7 +40,9 @@ pub fn report() {
         cfg.charm.dead_flags as u8,
         cfg.charm.trace_fusion as u8,
         cfg.mb,
-        cfg.profile as u8
+        cfg.profile as u8,
+        cfg.charm.v2_diag_no_barriers as u8,
+        cfg.host_arm64_features
     ));
     crate::runtime::log(format_args!(
         "ward_live_bytes={} guest_bytes={} host_bytes={} chains_patched={} grimoire_hits={} ward_reclaimed_slabs={} curse_reclaimed_blocks={}",

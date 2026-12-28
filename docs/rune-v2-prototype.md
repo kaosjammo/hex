@@ -84,7 +84,9 @@ XMM0–13 cover 138,532 of 139,329 operands (99.43%). XMM14 and XMM15 are the le
 
 ## Convention and isolation
 
-`HEX_ENGINE=stage2` selects the SPELL dispatcher with its optimisations disabled. `HEX_ENGINE=stage3a` and the unset default retain Stage 3A and its CHARM controls. `HEX_ENGINE=v2` uses a separate [code generator](../crates/hex-charm/src/v2/mod.rs) and [entry assembly](../crates/hex-charm/src/v2/entry.S) shared between the Linux ARM64 oracle and Wine ARM64EC. It uses `core` and `alloc` in the DLL. It ignores CHARM overrides and the Stage 3 pack. The four `HEX_V2_` switches default to 1, the cache to 64 MiB and both instruments to 0.
+`HEX_ENGINE=stage2` selects the SPELL dispatcher with its optimisations disabled. `HEX_ENGINE=stage3a` and the unset default retain Stage 3A and its CHARM controls. `HEX_ENGINE=v2` uses a separate [code generator](../crates/hex-charm/src/v2/mod.rs) and [entry assembly](../crates/hex-charm/src/v2/entry.S) shared between the Linux ARM64 oracle and Wine ARM64EC. It uses `core` and `alloc` in the DLL. It ignores CHARM overrides and the Stage 3 pack. The four `HEX_V2_` optimisation switches default to 1, the cache to 64 MiB and both instruments to 0.
+
+`HEX_V2_DIAG_UNSAFE_NO_BARRIERS` defaults to 0. Setting it to 1 on v2 removes `DMB ISH` from ordinary guest loads and stores for timing experiments. This breaks x86 TSO. Explicit fences, `LOCK` and memory `XCHG` retain their ordering. The summary records the effective setting as `diag_no_barriers` and lists the ARM64 extensions Wine exposes as `host_arm64_features`. A failed probe reports `unknown` and an empty selection reports `none`.
 
 | Guest or role | Persistent ARM64EC location |
 |---|---|
@@ -98,7 +100,7 @@ XMM0–13 cover 138,532 of 139,329 operands (99.43%). XMM14 and XMM15 are the le
 | XMM14–15 | GuestState |
 | Temporary values | x6, x7, x9, x10, x11 and v14, v15 |
 
-The entry saves x19–22, x25–27, x29, x30 and d8–15 once in a 16-byte-aligned 0x1a0-byte frame on Wine’s 0x40000-byte emulator stack. It loads the guest registers and executes one `BLR x6`. The link register points to the shared exit. That exit stores RIP from x6, kind from x7, auxiliary data from x9 and the resident register file, then restores the native frame. Hardware SP stays fixed inside translated code. Guest CALL and RET operate on x15. There is no hardware return stack for guest calls, FlagM, AFP or removal of guest memory ordering barriers.
+The entry saves x19–22, x25–27, x29, x30 and d8–15 once in a 16-byte-aligned 0x1a0-byte frame on Wine’s 0x40000-byte emulator stack. It loads the guest registers and executes one `BLR x6`. The link register points to the shared exit. That exit stores RIP from x6, kind from x7, auxiliary data from x9 and the resident register file, then restores the native frame. Hardware SP stays fixed inside translated code. Guest CALL and RET operate on x15. There is no hardware return stack for guest calls, FlagM or AFP. Guest memory ordering barriers remain enabled by default.
 
 **Direct links.** An unlinked direct exit materialises a 64-bit target in x6, sets kind and auxiliary data and returns to the shared exit. This costs 4–7 words depending on the immediate, exceeding the 3–4 word target for high addresses. WARD records the first MOVZ word, checks the publication ticket and signed 26-bit branch displacement (−128 MiB to +128 MiB − 4), writes a single aligned B and flushes the instruction cache. The destination skips the IBC gate. A linked edge has no guest spill, reload, stack operation or per-block frame. Invalidation restores the saved word. Stage 3A sites still restore RET.
 

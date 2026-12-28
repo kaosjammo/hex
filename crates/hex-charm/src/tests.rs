@@ -238,6 +238,43 @@ fn persistent_fast_paths_and_materialisation() {
 }
 
 #[test]
+fn v2_diagnostic_only_removes_ordinary_memory_barriers() {
+    let compile = |bytes: &[u8], cfg| {
+        let b = v2::compile_block(0x1000, bytes, cfg, false);
+        assert_eq!(b.unimplemented_rip, None);
+        b.code
+    };
+    let normal = CharmConfig::default();
+    let diagnostic = CharmConfig {
+        v2_diag_no_barriers: true,
+        ..normal
+    };
+    for bytes in [
+        &[0x48, 0x8b, 0x01, 0x48, 0x89, 0x01][..], // fast MOV
+        &[0x8a, 0x01, 0x88, 0x01],                 // byte MOV
+        &[0x0f, 0x10, 0x01, 0x0f, 0x11, 0x01],     // MOVUPS
+        &[0xe8, 0, 0, 0, 0],                       // direct CALL
+        &[0xc3],                                   // RET
+    ] {
+        let mut ordered = compile(bytes, normal);
+        assert!(ordered.contains(&DMB));
+        ordered.retain(|&w| w != DMB);
+        assert_eq!(compile(bytes, diagnostic), ordered);
+    }
+    for bytes in [
+        &[0xf0, 0x48, 0x01, 0x01][..], // LOCK ADD
+        &[0x48, 0x87, 0x01],           // implicit LOCK XCHG
+        &[0x0f, 0xae, 0xf0],           // MFENCE
+        &[0x0f, 0xae, 0xe8],           // LFENCE
+        &[0x0f, 0xae, 0xf8],           // SFENCE
+    ] {
+        let ordered = compile(bytes, normal);
+        assert!(ordered.contains(&DMB));
+        assert_eq!(compile(bytes, diagnostic), ordered);
+    }
+}
+
+#[test]
 fn persistent_cache_layout_collision_and_generation() {
     assert_eq!(core::mem::size_of::<v2::IbcSlot>(), 16);
     let mut cache = v2::Ibc::default();

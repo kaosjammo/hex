@@ -41,6 +41,7 @@ WINEDEBUG=+loaddll timeout -k 5 90 scripts/run-hex-wine.sh .cache/smoke/hello.ex
     >"$out/hello.out" 2>"$out/hello.log"
 printf 'Hello from HEX\r\n' | cmp - "$out/hello.out"
 python3 - "$out/hello.log" .cache/smoke/hello.exe <<'PY'
+import os
 import re
 import struct
 import sys
@@ -54,6 +55,12 @@ assert "fex.dll" not in log.lower() and "starting fex" not in log.lower()
 assert log.index('hex.dll" at') < log.index('[HEX] ProcessInit')
 calls = [line for line in log.splitlines() if line.startswith("[HEX]")]
 assert calls[0] == "[HEX] ProcessInit"
+diag = os.getenv("HEX_ENGINE") == "v2" and os.getenv("HEX_V2_DIAG_UNSAFE_NO_BARRIERS") == "1"
+warning = "[HEX] WARNING: HEX_V2_DIAG_UNSAFE_NO_BARRIERS=1 (diagnostic only, not TSO-safe)"
+assert calls.count(warning) == int(diag)
+if diag:
+    assert calls.pop(1) == warning
+assert f"diag_no_barriers={int(diag)} host_arm64_features=" in log
 for i in range(64):
     assert calls[i+1].startswith(f"[HEX] BTCpu64IsProcessorFeaturePresent({i}) = ")
 assert calls[65] == "[HEX] ThreadInit"

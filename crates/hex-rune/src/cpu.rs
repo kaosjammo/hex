@@ -1,5 +1,54 @@
 use hex_state::*;
 
+// Snapshot Wine's host PF_* bytes during ProcessInit, before the AMD64 probes.
+// Keep these separate from the guest feature table below.
+#[derive(Clone, Copy)]
+pub struct HostArm64Features(Option<u64>);
+
+#[cfg(target_arch = "arm64ec")]
+pub fn probe_host() -> HostArm64Features {
+    // KUSER_SHARED_DATA.ProcessorFeatures (Wine ddk/wdm.h). Use ntdll so an
+    // unavailable mapping cannot fault the loader or masquerade as all zeroes.
+    let mut pf = [0u8; 64];
+    let n = crate::dispatch::read(0x7ffe_0274, &mut pf);
+    HostArm64Features((n == pf.len()).then(|| {
+        pf.iter()
+            .enumerate()
+            .fold(0, |bits, (i, &v)| bits | (u64::from(v != 0) << i))
+    }))
+}
+
+impl core::fmt::Display for HostArm64Features {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        let Some(bits) = self.0 else {
+            return f.write_str("unknown");
+        };
+        let mut sep = "";
+        // PF_ARM_* indices from Wine winnt.h.
+        for (index, name) in [
+            (34, "lse"),
+            (45, "lrcpc"),
+            (31, "crc32"),
+            (43, "dp"),
+            (30, "crypto"),
+            (44, "jscvt"),
+            (46, "sve"),
+            (47, "sve2"),
+            (62, "lse2"),
+        ] {
+            if bits & (1u64 << index) != 0 {
+                f.write_str(sep)?;
+                f.write_str(name)?;
+                sep = ",";
+            }
+        }
+        if sep.is_empty() {
+            f.write_str("none")?;
+        }
+        Ok(())
+    }
+}
+
 // Windows PF_* indices for CX8, MMX, SSE, TSC, PAE, SSE2, DAZ, NX,
 // CX16, fast fail and RDTSCP. Do not advertise AVX or XSAVE.
 pub fn feature(index: u32) -> u8 {
@@ -48,6 +97,17 @@ pub fn cpuid(state: &mut GuestState) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn host_features_are_independent_of_guest_flags() {
+        let bits = (1 << 34) | (1 << 45) | (1 << 31) | (1 << 43) | (1 << 39);
+        assert_eq!(
+            HostArm64Features(Some(bits)).to_string(),
+            "lse,lrcpc,crc32,dp"
+        );
+        assert_eq!(HostArm64Features(Some(0)).to_string(), "none");
+        assert_eq!(HostArm64Features(None).to_string(), "unknown");
+    }
+
     #[test]
     fn baseline() {
         let mut info = Info {
