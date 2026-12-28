@@ -52,6 +52,7 @@ pub fn compile(ip: u64, bytes: &[u8], single: bool) -> CompiledSpell {
 }
 
 pub type Supported<T = ()> = Result<T, ()>;
+#[inline(always)]
 pub fn width(i: &I, k: u32) -> u32 {
     8 * if i.op_kind(k) == OpKind::Memory {
         i.memory_size().size()

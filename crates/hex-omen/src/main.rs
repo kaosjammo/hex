@@ -111,6 +111,8 @@ fn main() -> io::Result<()> {
                         let cfg = hex_charm::CharmConfig {
                             dead_flags: tier[0] != 9,
                             trace_fusion: tier[0] == 2,
+                            has_lrcpc: tier[0] == 2,
+                            escape_tso: tier[0] == 2,
                             ..Default::default()
                         };
                         hex_charm::v2::compile_block(state.rip, rest, cfg, tier[0] != 9).code
@@ -141,7 +143,7 @@ fn main() -> io::Result<()> {
                 hex_ward::icache::flush(CODE as *const u8, size);
                 let run: hex_state::BlockFn = std::mem::transmute(CODE as usize);
                 if tier[0] >= 2 {
-                    hex_charm::v2::hex_v2_enter(&mut state, CODE as usize, ibc.ptr())
+                    hex_charm::v2::hex_v2_enter(&mut state, CODE as usize, ibc.ptr(), 0)
                 } else {
                     run(&mut state);
                 }
@@ -206,6 +208,7 @@ fn contended_lock_xadd() {
                                                 &mut s,
                                                 CODE as usize,
                                                 ptr::null(),
+                                                0,
                                             );
                                         } else {
                                             run(&mut s)

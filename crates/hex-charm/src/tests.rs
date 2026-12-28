@@ -217,28 +217,45 @@ fn arbitrary_decode_keeps_sorted_offsets_and_valid_links() {
 
 #[test]
 fn persistent_fast_paths_and_materialisation() {
+    use hex_spell::arm64::DMB_LD;
     let compile = |b: &[u8]| v2::compile_block(0x1000, b, Default::default(), true);
     let b = compile(&[0x48, 0x01, 0xc8, 0x48, 0x39, 0xd8, 0x75, 0x40]);
     assert_eq!(b.pins, hex_state::V2_GPRS);
     assert_eq!(b.insn_map[1].0, 4);
     assert_eq!(b.code[0], 0x8b000108); // add x8,x8,x0
-    assert_eq!(b.code[1], 0xeb1b0106); // subs x6,x8,x27
+    assert!(b.code.contains(&0xeb1b011f)); // cmp x8,x27
     assert_eq!(
         b.code[b.insn_map[2].0 as usize / 4] & 0xff00001f,
         0x54000001
     );
     for l in &b.link_sites {
-        assert_eq!(b.code[l.host_offset as usize / 4] & 0xffe0001f, 0xd2800006);
+        let w = b.code[l.host_offset as usize / 4];
+        assert!(
+            w & 0xffe0001f == 0xd2800006
+                || w & 0x7c000000 == 0x14000000
+                || w & 0xff000010 == 0x54000000
+                || w & 0x7e000000 == 0x34000000
+                || w & 0x7e000000 == 0x36000000
+        );
     }
     let b = compile(&[0x48, 0x8b, 0x54, 0x24, 0x20]);
-    assert_eq!(&b.code[..2], &[0xf94011e1, DMB]); // ldr x1,[x15,#32]
+    assert_eq!(&b.code[..2], &[0xf94011e1, DMB_LD]); // ldr x1,[x15,#32]; dmb ishld
+    // add rax, rcx ; mov rdx, [rsp+32] ; xor eax, eax -> fault recipe defers flag computation!
     let b = compile(&[0x48, 0x01, 0xc8, 0x48, 0x8b, 0x54, 0x24, 0x20, 0x31, 0xc0]);
     let before_fault = &b.code[..b.insn_map[1].0 as usize / 4];
-    assert!(before_fault.contains(&0xf9004629)); // str x9,[x17,#136]
+    assert_eq!(before_fault, &[0x8b000108]); // single add, zero RFLAGS traffic!
+    assert_eq!(b.flag_recipes.len(), 1);
+    assert_eq!(b.flag_recipes[0].0, b.insn_map[1].0);
+    let mut gpr = [0u64; 16];
+    gpr[hex_state::RAX] = 0x8000_0000_0000_0000;
+    gpr[hex_state::RCX] = 1;
+    let flags = b.flag_recipes[0].1.reconstruct(hex_state::rflags::DEFAULT, &gpr);
+    assert_eq!(flags & 0xed7, 0xa96);
 }
 
 #[test]
 fn v2_diagnostic_only_removes_ordinary_memory_barriers() {
+    use hex_spell::arm64::{DMB_LD, DMB_ST};
     let compile = |bytes: &[u8], cfg| {
         let b = v2::compile_block(0x1000, bytes, cfg, false);
         assert_eq!(b.unimplemented_rip, None);
@@ -249,6 +266,7 @@ fn v2_diagnostic_only_removes_ordinary_memory_barriers() {
         v2_diag_no_barriers: true,
         ..normal
     };
+    let is_ord_barrier = |w: u32| matches!(w, DMB | DMB_LD | DMB_ST);
     for bytes in [
         &[0x48, 0x8b, 0x01, 0x48, 0x89, 0x01][..], // fast MOV
         &[0x8a, 0x01, 0x88, 0x01],                 // byte MOV
@@ -257,8 +275,8 @@ fn v2_diagnostic_only_removes_ordinary_memory_barriers() {
         &[0xc3],                                   // RET
     ] {
         let mut ordered = compile(bytes, normal);
-        assert!(ordered.contains(&DMB));
-        ordered.retain(|&w| w != DMB);
+        assert!(ordered.iter().any(|&w| is_ord_barrier(w)));
+        ordered.retain(|&w| !is_ord_barrier(w));
         assert_eq!(compile(bytes, diagnostic), ordered);
     }
     for bytes in [
@@ -280,16 +298,137 @@ fn persistent_cache_layout_collision_and_generation() {
     let mut cache = v2::Ibc::default();
     let key = 0x7ff712345678;
     let slot = v2::index(key);
-    let read = |c: &v2::Ibc| unsafe { c.ptr().add(slot).cast::<[u64; 2]>().read_unaligned() };
+    let read = |c: &v2::Ibc, way: usize| unsafe {
+        c.ptr()
+            .add(slot * 2 + way)
+            .cast::<[u64; 2]>()
+            .read_unaligned()
+    };
     cache.sync(7, 9);
     cache.fill(key, 0x40);
     cache.sync(7, 9);
-    assert_eq!(read(&cache), [key, 0x40]);
-    cache.fill(key + 1, 0x80);
-    assert_eq!(read(&cache), [key + 1, 0x80]);
+    assert_eq!(read(&cache, 0), [key, 0x40]);
+    let collide = key ^ (1 << 28);
+    assert_eq!(v2::index(collide), slot);
+    cache.fill(collide, 0x80);
+    assert_eq!(read(&cache, 0), [collide, 0x80]);
+    assert_eq!(read(&cache, 1), [key, 0x40]);
     cache.sync(7, 10);
-    assert_eq!(read(&cache)[1], 0);
+    assert_eq!(read(&cache, 0)[1], 0);
     cache.fill(key, 0x90);
     cache.sync(8, 10);
-    assert_eq!(read(&cache)[1], 0);
+    assert_eq!(read(&cache, 0)[1], 0);
+}
+
+#[test]
+fn v2_ubfx_and_8bit_and_zext_fusion() {
+    let cfg = CharmConfig {
+        has_lrcpc: true,
+        has_lse: true,
+        escape_tso: true,
+        ..Default::default()
+    };
+    // `shrq $2, %rdx; andl $0xf, %edx; xorl %eax, %eax; ret` -> single 64-bit UBFM `ubfx x_rdx, x_rdx, #2, #4`
+    let ubfx_bytes = [0x48, 0xc1, 0xea, 0x02, 0x83, 0xe2, 0x0f, 0x31, 0xc0, 0xc3];
+    let b = v2::compile_block(0x1000, &ubfx_bytes, cfg, false);
+    assert_eq!(b.unimplemented_rip, None);
+    let rdx = hex_state::V2_GPRS[hex_state::RDX] as u32;
+    let expected_ubfm = 0xd340_0000 | (2 << 16) | (5 << 10) | (rdx << 5) | rdx;
+    assert!(
+        b.code.contains(&expected_ubfm),
+        "expected UBFM {expected_ubfm:#x} in {:x?}",
+        b.code
+    );
+
+    // `movzbl (%rdi), %ecx; andb $0x7, %cl; xorl %eax, %eax; ret` -> 1-insn `and w_rcx, w_rcx, #7` (no bfxil!)
+    let and8_bytes = [0x0f, 0xb6, 0x0f, 0x80, 0xe1, 0x07, 0x31, 0xc0, 0xc3];
+    let b2 = v2::compile_block(0x1000, &and8_bytes, cfg, false);
+    assert_eq!(b2.unimplemented_rip, None);
+    let rcx = hex_state::V2_GPRS[hex_state::RCX] as u32;
+    let bfxil_mask = 0x7f80_0000u32;
+    assert!(
+        !b2.code.iter().any(|&w| (w & bfxil_mask) == 0x3300_0000),
+        "unexpected BFM/BFXIL in {:x?}",
+        b2.code
+    );
+    assert!(
+        b2.code
+            .iter()
+            .any(|&w| (w & 0xff80_03ff) == (0x1200_0000 | (rcx << 5) | rcx)),
+        "expected 1-insn AND imm on rcx in {:x?}",
+        b2.code
+    );
+}
+
+#[test]
+fn v2_t0_cmp_zero_forwarding_and_rsp_mem_cache() {
+    let cfg = CharmConfig {
+        has_lrcpc: true,
+        has_lse: true,
+        escape_tso: true,
+        ..Default::default()
+    };
+    // `cmpw $0, 0x132(%rsi); je +0x40; movzwl 0x132(%rsi), %r8d; ret`
+    // Only ONE `ldaprh` should be emitted (the second load forwards from T0 = x6!).
+    let cmp_fwd = [
+        0x66, 0x83, 0xbe, 0x32, 0x01, 0x00, 0x00, 0x00, // cmpw $0, 0x132(%rsi)
+        0x74, 0x40,                                     // je +0x40
+        0x44, 0x0f, 0xb7, 0x86, 0x32, 0x01, 0x00, 0x00, // movzwl 0x132(%rsi), %r8d
+        0xc3,                                           // ret
+    ];
+    let b = v2::compile_block(0x1000, &cmp_fwd, cfg, false);
+    assert_eq!(b.unimplemented_rip, None);
+    let ldaprh_count = b
+        .code
+        .iter()
+        .filter(|&&w| (w & 0xffff_fc00) == 0x78bf_c000)
+        .count();
+    assert_eq!(ldaprh_count, 1, "expected 1 ldaprh, got {ldaprh_count} in {:x?}", b.code);
+
+    // Private stack store-to-load forwarding: `movq %rax, 0x10(%rsp); movq 0x10(%rsp), %rcx; ret`
+    // Should forward `mov x_rcx, x_rax` with zero LDR from [x15, #0x10]!
+    let rsp_fwd = [
+        0x48, 0x89, 0x44, 0x24, 0x10, // movq %rax, 0x10(%rsp)
+        0x48, 0x8b, 0x4c, 0x24, 0x10, // movq 0x10(%rsp), %rcx
+        0xc3,                         // ret
+    ];
+    let b2 = v2::compile_block(0x1000, &rsp_fwd, cfg, false);
+    assert_eq!(b2.unimplemented_rip, None);
+    // Count 64-bit unsigned-offset LDRs from x15 (RSP): should be 0 (RET uses ldr post-index)!
+    let ldr_uimm_rsp = b2
+        .code
+        .iter()
+        .filter(|&&w| (w & 0xffc0_03e0) == (0xf940_0000 | (15 << 5)))
+        .count();
+    assert_eq!(ldr_uimm_rsp, 0, "expected forwarded stack load in {:x?}", b2.code);
+}
+
+#[test]
+fn v2_cf_only_and_incdec_nzcv_upgrade() {
+    let cfg = CharmConfig {
+        has_lrcpc: true,
+        has_lse: true,
+        escape_tso: true,
+        ..Default::default()
+    };
+    // `cmpb $3, %al; je +0x40; decb %cl; ret` — Pattern 7 preserves Cpsr.C, so `decb %cl`
+    // updates RFLAGS.CF inline without calling `blr x10` (`hex_v2_flush_cf`)!
+    let cf_only_bytes = [0x3c, 0x03, 0x74, 0x40, 0xfe, 0xc9, 0xc3];
+    let b = v2::compile_block(0x1000, &cf_only_bytes, cfg, false);
+    assert_eq!(b.unimplemented_rip, None);
+    assert!(
+        !b.code.contains(&0xd63f_0140),
+        "unexpected blr x10 flush call in {:x?}",
+        b.code
+    );
+
+    // `subl %ecx, %eax; incl %edx; ret` — `incl %edx` upgrades `subl` to `subs`, avoiding flush!
+    let inc_upgrade = [0x29, 0xc8, 0xff, 0xc2, 0xc3];
+    let b2 = v2::compile_block(0x1000, &inc_upgrade, cfg, false);
+    assert_eq!(b2.unimplemented_rip, None);
+    assert!(
+        !b2.code.contains(&0xd63f_0140),
+        "unexpected blr x10 flush call in {:x?}",
+        b2.code
+    );
 }

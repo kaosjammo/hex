@@ -6,28 +6,62 @@ use iced_x86::{Instruction as I, Mnemonic::*, OpKind, RflagsBits as F};
 
 pub const ALL: u32 = F::CF | F::PF | F::AF | F::ZF | F::SF | F::OF;
 
+#[inline(always)]
 pub(crate) fn may_fault(i: &I) -> bool {
     i.is_stack_instruction()
         || i.is_string_instruction()
         || matches!(i.mnemonic(), Div | Idiv)
-        || (i.mnemonic() != Lea && i.op_kinds().any(|k| k == OpKind::Memory))
+        || (i.mnemonic() != Lea
+            && (0..i.op_count()).any(|k| i.op_kind(k) == OpKind::Memory))
 }
 
+#[inline(always)]
 pub fn writes(i: &I) -> u32 {
-    (i.rflags_written() | i.rflags_cleared() | i.rflags_set() | i.rflags_undefined()) & ALL
+    match i.mnemonic() {
+        Mov | Movzx | Movsx | Movsxd | Lea | Push | Pop | Leave | Nop | Fnop | Endbr64
+        | Endbr32 | Call | Ret | Jmp | Jo | Jno | Jb | Jae | Je | Jne | Jbe | Ja | Js | Jns
+        | Jp | Jnp | Jl | Jge | Jle | Jg | Cmovo | Cmovno | Cmovb | Cmovae | Cmove | Cmovne
+        | Cmovbe | Cmova | Cmovs | Cmovns | Cmovp | Cmovnp | Cmovl | Cmovge | Cmovle | Cmovg
+        | Seto | Setno | Setb | Setae | Sete | Setne | Setbe | Seta | Sets | Setns | Setp
+        | Setnp | Setl | Setge | Setle | Setg | Cbw | Cwde | Cdqe | Cwd | Cdq | Cqo | Bswap
+        | Not | Xchg | Movss | Movsd | Movups | Movupd | Movaps | Movapd | Movdqu | Movdqa
+        | Movd | Movq | Pxor | Xorps | Xorpd | Por | Orps | Orpd | Pand | Andps | Andpd
+        | Paddb | Paddw | Paddd | Paddq | Psubb | Psubw | Psubd | Psubq | Pshufd | Addss
+        | Addsd | Subss | Subsd | Mulss | Mulsd | Divss | Divsd | Cvtsi2ss | Cvtsi2sd
+        | Cvtss2sd | Cvtsd2ss | Cvtss2si | Cvtsd2si | Cvttss2si | Cvttsd2si | Pause
+        | Prefetcht0 | Prefetcht1 | Prefetcht2 | Prefetchnta | Prefetchw => 0,
+        Add | Sub | Cmp | Neg | Adc | Sbb | And | Or | Xor | Test | Cmpxchg | Xadd => ALL,
+        Inc | Dec => ALL & !F::CF,
+        _ => (i.rflags_written() | i.rflags_cleared() | i.rflags_set() | i.rflags_undefined())
+            & ALL,
+    }
 }
 
-fn kills(i: &I) -> u32 {
-    // Count zero preserves every flag. For undefined bits keep SPELL's
-    // deterministic result when it leaves a bit untouched (e.g. IMUL).
+#[inline(always)]
+pub(crate) fn kills(i: &I) -> u32 {
+    // Count zero preserves every flag. Architecturally undefined flags (Intel SDM)
+    // are killed so dead producers never flush lazy flags solely to preserve undefined bits.
     match i.mnemonic() {
-        Sal | Shl | Shr | Sar | Shld | Shrd | Rol | Ror => {
+        Add | Sub | Cmp | Neg | Adc | Sbb | And | Or | Xor | Test | Cmpxchg | Xadd
+        | Mul | Imul | Div | Idiv | Bsf | Bsr => return ALL,
+        Inc | Dec => return ALL & !F::CF,
+        Bt | Bts | Btr | Btc => return ALL & !F::ZF,
+        Sal | Shl | Shr | Sar | Shld | Shrd => {
             let mask = if hex_spell::width(i, 0) == 64 { 63 } else { 31 };
-            if !matches!(i.try_immediate(i.op_count()-1),Ok(n) if n & mask != 0) {
-                return 0;
-            }
+            return if matches!(i.try_immediate(i.op_count() - 1), Ok(n) if n & mask != 0) {
+                ALL
+            } else {
+                0
+            };
         }
-        And | Or | Xor | Test => return writes(i),
+        Rol | Ror => {
+            let mask = if hex_spell::width(i, 0) == 64 { 63 } else { 31 };
+            return if matches!(i.try_immediate(i.op_count() - 1), Ok(n) if n & mask != 0) {
+                F::CF | F::OF
+            } else {
+                0
+            };
+        }
         _ => {}
     }
     writes(i) & !i.rflags_undefined()
@@ -71,5 +105,1445 @@ pub(crate) fn analyse(t: &Trace) -> Live {
         if !changed {
             return live;
         }
+    }
+}
+
+#[inline(always)]
+fn clobbers_gpr(i: &I, reg: u8) -> bool {
+    let r = reg as usize;
+    if i.op0_kind() == OpKind::Register
+        && i.op0_register().is_gpr()
+        && !matches!(i.mnemonic(), Cmp | Test | Bt)
+        && i.op0_register().full_register().number() == r
+    {
+        return true;
+    }
+    if i.op1_kind() == OpKind::Register
+        && i.op1_register().is_gpr()
+        && matches!(i.mnemonic(), Xchg | Xadd)
+        && i.op1_register().full_register().number() == r
+    {
+        return true;
+    }
+    if i.is_stack_instruction() && r == hex_state::RSP {
+        return true;
+    }
+    if i.is_string_instruction()
+        && matches!(r, hex_state::RSI | hex_state::RDI | hex_state::RCX)
+    {
+        return true;
+    }
+    match i.mnemonic() {
+        Leave => matches!(r, hex_state::RSP | hex_state::RBP),
+        Cbw | Cwde | Cdqe => r == hex_state::RAX,
+        Cwd | Cdq | Cqo => r == hex_state::RDX,
+        Mul | Imul if i.op_count() == 1 => matches!(r, hex_state::RAX | hex_state::RDX),
+        Div | Idiv | Rdtsc | Xgetbv => matches!(r, hex_state::RAX | hex_state::RDX),
+        Rdtscp => matches!(r, hex_state::RAX | hex_state::RDX | hex_state::RCX),
+        Cpuid => matches!(
+            r,
+            hex_state::RAX | hex_state::RBX | hex_state::RCX | hex_state::RDX
+        ),
+        Cmpxchg => r == hex_state::RAX,
+        Loop | Loope | Loopne => r == hex_state::RCX,
+        _ => false,
+    }
+}
+
+fn is_high_byte(r: iced_x86::Register) -> bool {
+    matches!(
+        r,
+        iced_x86::Register::AH
+            | iced_x86::Register::BH
+            | iced_x86::Register::CH
+            | iced_x86::Register::DH
+    )
+}
+
+fn preserves_t0_in_v2(i: &I) -> bool {
+    if i.has_lock_prefix() {
+        return false;
+    }
+    let w = hex_spell::width(i, 0);
+    match i.mnemonic() {
+        Nop | Fnop | Endbr64 | Endbr32 | Prefetchw | Prefetchnta | Prefetcht0 | Prefetcht1
+        | Prefetcht2 | Pause | Mfence | Lfence | Sfence => true,
+        Mov => matches!(w, 8 | 16 | 32 | 64),
+        Movzx => matches!(w, 16 | 32 | 64) && i.op0_kind() == OpKind::Register,
+        Movsx | Movsxd => matches!(w, 16 | 32 | 64) && i.op0_kind() == OpKind::Register,
+        Lea => {
+            matches!(w, 16 | 32 | 64)
+                && i.op0_kind() == OpKind::Register
+                && (i.is_ip_rel_memory_operand()
+                    || (!i.memory_base().is_gpr32()
+                        && !i.memory_index().is_gpr32()
+                        && !(i.memory_base() == iced_x86::Register::None
+                            && i.memory_index() == iced_x86::Register::None
+                            && i.memory_displ_size() == 4)))
+        }
+        Push => i.stack_pointer_increment().unsigned_abs() == 8,
+        Pop => {
+            i.stack_pointer_increment() == 8
+                && i.op0_kind() == OpKind::Register
+                && i.op0_register().is_gpr64()
+        }
+        Leave => i.code() != iced_x86::Code::Leavew,
+        Bswap => matches!(w, 32 | 64),
+        Not => matches!(w, 8 | 16 | 32 | 64),
+        Cbw | Cwde | Cdqe | Cwd | Cdq | Cqo => true,
+        _ => false,
+    }
+}
+
+fn is_cpsr_cf_recipe(op: hex_state::FlagOp) -> bool {
+    matches!(
+        op,
+        hex_state::FlagOp::IncCpsrC
+            | hex_state::FlagOp::IncCpsrCInv
+            | hex_state::FlagOp::DecCpsrC
+            | hex_state::FlagOp::DecCpsrCInv
+    )
+}
+
+fn make_flag_recipe(
+    i: &I,
+    cf_is_canonical: bool,
+    cf_known: Option<bool>,
+    cur_nzcv: Option<(usize, bool, bool, bool, bool)>,
+) -> Option<(hex_state::FlagRecipe, Option<usize>)> {
+    use hex_state::{FlagOp, FlagRecipe};
+    if i.has_lock_prefix() {
+        return None;
+    }
+    let m = i.mnemonic();
+    let w = hex_spell::width(i, 0);
+    // Support `BT r32/r64, imm` (updates CF only on top of materialized OF/SF/ZF/AF/PF).
+    if m == Bt
+        && matches!(w, 32 | 64)
+        && i.op0_kind() == OpKind::Register
+        && i.op0_register().is_gpr()
+        && let Ok(bit) = i.try_immediate(1)
+    {
+        return Some((
+            FlagRecipe {
+                op: FlagOp::Bt,
+                width: w as u8,
+                lhs_reg: i.op0_register().full_register().number() as u8,
+                rhs_reg: 0xff,
+                imm: (bit as u32 & (w - 1)) as i32,
+            },
+            None,
+        ));
+    }
+    if !matches!(w, 8 | 16 | 32 | 64) {
+        return None;
+    }
+    // Support memory LHS for CMP / TEST via host scratch `T0` (`x6`)!
+    if matches!(m, Cmp | Test) && i.op0_kind() == OpKind::Memory {
+        let op = if m == Cmp { FlagOp::Cmp } else { FlagOp::Test };
+        if i.op1_kind() == OpKind::Register
+            && i.op1_register().is_gpr()
+            && !is_high_byte(i.op1_register())
+        {
+            return Some((
+                FlagRecipe {
+                    op,
+                    width: w as u8,
+                    lhs_reg: hex_state::SCRATCH_T0,
+                    rhs_reg: i.op1_register().full_register().number() as u8,
+                    imm: 0,
+                },
+                None,
+            ));
+        } else if let Ok(v) = i.try_immediate(1) {
+            let sv = if w == 32 { v as i32 as i64 } else { v as i64 };
+            if sv >= i32::MIN as i64 && sv <= i32::MAX as i64 {
+                return Some((
+                    FlagRecipe {
+                        op,
+                        width: w as u8,
+                        lhs_reg: hex_state::SCRATCH_T0,
+                        rhs_reg: 0xff,
+                        imm: sv as i32,
+                    },
+                    None,
+                ));
+            }
+        }
+        return None;
+    }
+    // Support memory INC / DEC via host scratch `T0` (`x6`) holding `new_val` when `mask == 0`!
+    if matches!(m, Inc | Dec) && i.op0_kind() == OpKind::Memory {
+        let (op, dep) = if cf_is_canonical {
+            (if m == Inc { FlagOp::Inc } else { FlagOp::Dec }, None)
+        } else if let Some(cf) = cf_known {
+            (
+                match (m == Inc, cf) {
+                    (true, false) => FlagOp::IncCf0,
+                    (true, true) => FlagOp::IncCf1,
+                    (false, false) => FlagOp::DecCf0,
+                    (false, true) => FlagOp::DecCf1,
+                },
+                None,
+            )
+        } else if let Some((prod, sub, false, _, false)) = cur_nzcv {
+            (
+                match (m == Inc, sub) {
+                    (true, false) => FlagOp::IncCpsrC,
+                    (true, true) => FlagOp::IncCpsrCInv,
+                    (false, false) => FlagOp::DecCpsrC,
+                    (false, true) => FlagOp::DecCpsrCInv,
+                },
+                Some(prod),
+            )
+        } else {
+            return None;
+        };
+        return Some((
+            FlagRecipe {
+                op,
+                width: w as u8,
+                lhs_reg: hex_state::SCRATCH_T0,
+                rhs_reg: 0xff,
+                imm: 1,
+            },
+            dep,
+        ));
+    }
+    if i.op0_kind() != OpKind::Register
+        || !i.op0_register().is_gpr()
+        || is_high_byte(i.op0_register())
+    {
+        return None;
+    }
+    let lhs_reg = i.op0_register().full_register().number() as u8;
+    match m {
+        Inc | Dec => {
+            let (op, dep) = if cf_is_canonical {
+                (if m == Inc { FlagOp::Inc } else { FlagOp::Dec }, None)
+            } else if let Some(cf) = cf_known {
+                (
+                    match (m == Inc, cf) {
+                        (true, false) => FlagOp::IncCf0,
+                        (true, true) => FlagOp::IncCf1,
+                        (false, false) => FlagOp::DecCf0,
+                        (false, true) => FlagOp::DecCf1,
+                    },
+                    None,
+                )
+            } else if let Some((prod, sub, false, _, false)) = cur_nzcv {
+                (
+                    match (m == Inc, sub) {
+                        (true, false) => FlagOp::IncCpsrC,
+                        (true, true) => FlagOp::IncCpsrCInv,
+                        (false, false) => FlagOp::DecCpsrC,
+                        (false, true) => FlagOp::DecCpsrCInv,
+                    },
+                    Some(prod),
+                )
+            } else {
+                return None;
+            };
+            Some((
+                FlagRecipe {
+                    op,
+                    width: w as u8,
+                    lhs_reg,
+                    rhs_reg: 0xff,
+                    imm: 1,
+                },
+                dep,
+            ))
+        }
+        Xor | Sub
+            if i.op1_kind() == OpKind::Register
+                && i.op1_register() == i.op0_register() =>
+        {
+            Some((
+                FlagRecipe {
+                    op: FlagOp::ZeroConst,
+                    width: w as u8,
+                    lhs_reg: 0xff,
+                    rhs_reg: 0xff,
+                    imm: 0,
+                },
+                None,
+            ))
+        }
+        And | Or | Xor => Some((
+            FlagRecipe {
+                op: FlagOp::Logic,
+                width: w as u8,
+                lhs_reg,
+                rhs_reg: 0xff,
+                imm: 0,
+            },
+            None,
+        )),
+        Add | Sub | Cmp | Test => {
+            let op = match m {
+                Add => FlagOp::Add,
+                Sub => FlagOp::Sub,
+                Cmp => FlagOp::Cmp,
+                Test => FlagOp::Test,
+                _ => unreachable!(),
+            };
+            if i.op1_kind() == OpKind::Register
+                && i.op1_register().is_gpr()
+                && !is_high_byte(i.op1_register())
+            {
+                let rhs_reg = i.op1_register().full_register().number() as u8;
+                if matches!(m, Add | Sub) && rhs_reg == lhs_reg {
+                    return None;
+                }
+                Some((
+                    FlagRecipe {
+                        op,
+                        width: w as u8,
+                        lhs_reg,
+                        rhs_reg,
+                        imm: 0,
+                    },
+                    None,
+                ))
+            } else if let Ok(v) = i.try_immediate(1) {
+                let sv = if w == 32 { v as i32 as i64 } else { v as i64 };
+                if sv >= i32::MIN as i64 && sv <= i32::MAX as i64 {
+                    Some((
+                        FlagRecipe {
+                            op,
+                            width: w as u8,
+                            lhs_reg,
+                            rhs_reg: 0xff,
+                            imm: sv as i32,
+                        },
+                        None,
+                    ))
+                } else {
+                    None
+                }
+            } else {
+                None
+            }
+        }
+        _ => None,
+    }
+}
+
+fn is_nzcv_producer(i: &I) -> Option<(bool, bool, bool, bool)> {
+    // Returns (sub, keeps_cf, cf_only, fp_cmp)
+    let m = i.mnemonic();
+    if matches!(m, Ucomiss | Ucomisd | Comiss | Comisd) && !i.has_lock_prefix() {
+        return Some((false, false, false, true));
+    }
+    let w = hex_spell::width(i, 0);
+    if i.has_lock_prefix() {
+        if matches!(w, 32 | 64)
+            && matches!(m, Add | Sub | Inc | Dec | And | Or | Xor | Xadd | Cmpxchg)
+            && i.op0_kind() == OpKind::Memory
+        {
+            let sub = matches!(m, Sub | Dec | Cmpxchg);
+            let keeps_cf = matches!(m, Inc | Dec);
+            return Some((sub, keeps_cf, false, false));
+        }
+        return None;
+    }
+    if m == Bt && matches!(w, 32 | 64)
+        && (i.op0_kind() == OpKind::Register
+            || (i.op0_kind() == OpKind::Memory && i.try_immediate(1).is_ok()))
+    {
+        return Some((true, false, true, false));
+    }
+    if !matches!(w, 8 | 16 | 32 | 64) {
+        return None;
+    }
+    match m {
+        Add | Inc => Some((false, m == Inc, false, false)),
+        Sub | Dec | Cmp | Neg => Some((true, m == Dec, false, false)),
+        And | Or | Xor | Test => Some((false, false, false, false)),
+        _ => None,
+    }
+}
+
+fn preserves_nzcv_in_v2(i: &I) -> bool {
+    if i.has_lock_prefix() {
+        return false;
+    }
+    let w = hex_spell::width(i, 0);
+    match i.mnemonic() {
+        Nop | Fnop | Endbr64 | Endbr32 | Prefetchw | Prefetchnta | Prefetcht0 | Prefetcht1
+        | Prefetcht2 | Pause | Mfence | Lfence | Sfence => true,
+        Mov => matches!(w, 8 | 16 | 32 | 64),
+        Movzx => matches!(w, 16 | 32 | 64) && i.op0_kind() == OpKind::Register,
+        Movsx | Movsxd => matches!(w, 16 | 32 | 64) && i.op0_kind() == OpKind::Register,
+        Lea => {
+            matches!(w, 16 | 32 | 64)
+                && i.op0_kind() == OpKind::Register
+                && (i.is_ip_rel_memory_operand()
+                    || (!i.memory_base().is_gpr32()
+                        && !i.memory_index().is_gpr32()
+                        && !(i.memory_base() == iced_x86::Register::None
+                            && i.memory_index() == iced_x86::Register::None
+                            && i.memory_displ_size() == 4)))
+        }
+        Push => i.stack_pointer_increment().unsigned_abs() == 8,
+        Pop => {
+            i.stack_pointer_increment() == 8
+                && i.op0_kind() == OpKind::Register
+                && i.op0_register().is_gpr64()
+        }
+        Leave => i.code() != iced_x86::Code::Leavew,
+        Bswap => matches!(w, 32 | 64),
+        Cbw | Cwde | Cdqe | Cwd | Cdq | Cqo | Not => true,
+        Movups | Movupd | Movdqu | Movss | Movsd | Movd | Movq | Pxor | Xorps | Xorpd | Por
+        | Orps | Orpd | Pand | Andps | Andpd | Pandn | Andnps | Andnpd | Paddb | Paddw | Paddd
+        | Paddq | Psubb | Psubw | Psubd | Psubq | Pcmpeqb | Pcmpeqw | Pcmpeqd | Pcmpgtb | Pcmpgtw
+        | Pcmpgtd | Pmullw | Pmaxsw | Pminsw | Pmaxub | Pminub | Addss | Addsd | Subss | Subsd
+        | Mulss | Mulsd | Divss | Divsd | Sqrtss | Sqrtsd | Minss | Minsd | Maxss | Maxsd
+        | Cvtsi2ss | Cvtsi2sd | Cvtss2sd | Cvtsd2ss | Cvtss2si | Cvtsd2si | Cvttss2si | Cvttsd2si
+        | Pmovmskb => {
+            (!i.op0_register().is_xmm() || i.op0_register().number() < 14)
+                && (!i.op1_register().is_xmm() || i.op1_register().number() < 14)
+        }
+        _ => false,
+    }
+}
+
+fn is_nzcv_consumer(i: &I) -> bool {
+    i.is_jcc_short_or_near()
+        || matches!(
+            i.mnemonic(),
+            Cmovb
+                | Cmovae
+                | Cmova
+                | Cmovbe
+                | Cmove
+                | Cmovne
+                | Cmovo
+                | Cmovno
+                | Cmovs
+                | Cmovns
+                | Cmovp
+                | Cmovnp
+                | Cmovl
+                | Cmovge
+                | Cmovle
+                | Cmovg
+                | Setb
+                | Setae
+                | Seta
+                | Setbe
+                | Sete
+                | Setne
+                | Seto
+                | Setno
+                | Sets
+                | Setns
+                | Setp
+                | Setnp
+                | Setl
+                | Setge
+                | Setle
+                | Setg
+        )
+}
+
+pub(crate) enum SmallArr<T: Copy, const N: usize> {
+    Stack([core::mem::MaybeUninit<T>; N], usize),
+    Heap(Vec<T>),
+}
+
+impl<T: Copy, const N: usize> Default for SmallArr<T, N> {
+    #[inline]
+    fn default() -> Self {
+        Self::Stack([const { core::mem::MaybeUninit::uninit() }; N], 0)
+    }
+}
+
+impl<T: Copy, const N: usize> SmallArr<T, N> {
+    #[inline]
+    pub fn filled(val: T, len: usize) -> Self {
+        if len <= N {
+            // Initialize ONLY `0..len` (avoiding wasteful 128-element stack memset when `len ~ 14`!).
+            let mut arr = [const { core::mem::MaybeUninit::uninit() }; N];
+            for slot in &mut arr[..len] {
+                slot.write(val);
+            }
+            Self::Stack(arr, len)
+        } else {
+            Self::Heap(vec![val; len])
+        }
+    }
+}
+
+impl<T: Copy, const N: usize> core::ops::Deref for SmallArr<T, N> {
+    type Target = [T];
+    #[inline]
+    fn deref(&self) -> &[T] {
+        match self {
+            Self::Stack(a, n) => unsafe {
+                core::slice::from_raw_parts(a.as_ptr().cast::<T>(), *n)
+            },
+            Self::Heap(v) => v,
+        }
+    }
+}
+
+impl<T: Copy, const N: usize> core::ops::DerefMut for SmallArr<T, N> {
+    #[inline]
+    fn deref_mut(&mut self) -> &mut [T] {
+        match self {
+            Self::Stack(a, n) => unsafe {
+                core::slice::from_raw_parts_mut(a.as_mut_ptr().cast::<T>(), *n)
+            },
+            Self::Heap(v) => v,
+        }
+    }
+}
+
+const NONE_IDX: u16 = u16::MAX;
+
+pub(crate) struct V2Live {
+    /// Flags written by instruction `k` (cached so `compile_trace_dedup` avoids re-calling `writes()`).
+    pub writes: SmallArr<u16, 64>,
+    /// Flags that must be materialized into `GuestState.rflags` after instruction `k`.
+    pub mem_out: SmallArr<u32, 64>,
+    /// Whether instruction `k` should set hardware NZCV for a downstream consumer.
+    pub need_nzcv: SmallArr<bool, 64>,
+    /// Number of downstream instructions consuming hardware NZCV produced by `k`.
+    pub nzcv_users: SmallArr<u8, 64>,
+    /// True if a downstream `IncCpsrC`/`DecCpsrC` fault recipe depends on `k`'s hardware `Cpsr.C`.
+    pub cpsr_cf_needed: SmallArr<bool, 64>,
+    /// Known incoming CF value at instruction `k` (eliminates `hex_v2_flush_cf` on INC/DEC/ADC/SBB).
+    pub cf_known: SmallArr<Option<bool>, 64>,
+    /// Fault-time flag reconstruction recipe at instruction `k` (NONE if canonical).
+    pub fault_recipes: SmallArr<hex_state::FlagRecipe, 64>,
+    /// Fault-time flag reconstruction recipe for `leaf_entry_push[k]` (before RSP decrements).
+    pub push_recipes: SmallArr<hex_state::FlagRecipe, 64>,
+    /// Cold-exit lazy-flag recipe to sink into an external taken `Jcc` or `JMP` exit stub.
+    pub exit_recipes: SmallArr<hex_state::FlagRecipe, 64>,
+    /// True at instruction `k` iff incoming `st.nzcv` and `st.recipe` are both `None`
+    /// (safe to expose `k` as an independent canonical entry point in WARD).
+    pub clean_entry: SmallArr<bool, 64>,
+    /// Merged hardware NZCV state at an internal diamond join `(sub, keeps_cf, cf_only, fp_cmp)`.
+    pub join_nzcv: SmallArr<Option<(bool, bool, bool, bool)>, 64>,
+}
+
+#[derive(Clone, Copy)]
+struct NzcvState {
+    prods: [u16; 4],
+    count: u8,
+    sub: bool,
+    keeps_cf: bool,
+    cf_only: bool,
+    fp_cmp: bool,
+}
+
+impl NzcvState {
+    #[inline]
+    fn single(prod: usize, sub: bool, keeps_cf: bool, cf_only: bool, fp_cmp: bool) -> Self {
+        Self {
+            prods: [prod as u16, 0, 0, 0],
+            count: 1,
+            sub,
+            keeps_cf,
+            cf_only,
+            fp_cmp,
+        }
+    }
+    #[inline]
+    fn kind(self) -> (bool, bool, bool, bool) {
+        (self.sub, self.keeps_cf, self.cf_only, self.fp_cmp)
+    }
+    #[inline]
+    fn single_prod(self) -> Option<(usize, bool, bool, bool, bool)> {
+        (self.count == 1).then_some((self.prods[0] as usize, self.sub, self.keeps_cf, self.cf_only, self.fp_cmp))
+    }
+    fn merge(&mut self, other: Self) -> bool {
+        if self.kind() != other.kind() {
+            return false;
+        }
+        for idx in 0..other.count as usize {
+            let p = other.prods[idx];
+            if !self.prods[..self.count as usize].contains(&p) {
+                if self.count as usize >= self.prods.len() {
+                    return false;
+                }
+                self.prods[self.count as usize] = p;
+                self.count += 1;
+            }
+        }
+        true
+    }
+}
+
+#[derive(Clone, Copy)]
+struct FwdState {
+    recipe: Option<hex_state::FlagRecipe>,
+    recipe_prod: u16,
+    recipe_cpsr_dep: u16,
+    branched_since_recipe: bool,
+    cf_stale: bool,
+    cf_known: Option<bool>,
+    /// If the latest flag producer was `CMP lhs, max_unsigned(w)` (0xff/0xffff/0xffffffff/u64::MAX).
+    last_cmp_max_u: bool,
+    /// If the latest flag producer was `CMP`/`SUB` (so `ZF == 1` implies `CF == 0`).
+    last_was_cmp: bool,
+    /// If the latest flag producer was integer `CMP`/`SUB`/`AND`/`OR`/`XOR`/`TEST`
+    /// (so `ZF == 1` implies all 6 flags are `ZF|PF` = `FlagRecipe::ZERO_CONST`).
+    last_zf_implies_zero_flags: bool,
+    nzcv: Option<NzcvState>,
+}
+
+impl Default for FwdState {
+    #[inline]
+    fn default() -> Self {
+        Self {
+            recipe: None,
+            recipe_prod: NONE_IDX,
+            recipe_cpsr_dep: NONE_IDX,
+            branched_since_recipe: false,
+            cf_stale: false,
+            cf_known: None,
+            last_cmp_max_u: false,
+            last_was_cmp: false,
+            last_zf_implies_zero_flags: false,
+            nzcv: None,
+        }
+    }
+}
+
+fn is_sinkable_recipe(op: hex_state::FlagOp) -> bool {
+    matches!(
+        op,
+        hex_state::FlagOp::Add
+            | hex_state::FlagOp::Sub
+            | hex_state::FlagOp::Cmp
+            | hex_state::FlagOp::Logic
+            | hex_state::FlagOp::Test
+            | hex_state::FlagOp::ZeroConst
+    )
+}
+
+pub(crate) fn analyse_v2(
+    t: &Trace,
+    unique_pred: &[Option<(u16, bool)>],
+    enable_recipes: bool,
+) -> V2Live {
+    let n = t.insns.len();
+    let linear = t.is_linear;
+    // Fast-path: if no instruction in the trace writes arithmetic flags, skip Pass 1 and Pass 2!
+    if !t.has_flag_writer {
+        return V2Live {
+            writes: SmallArr::filled(0, n),
+            mem_out: SmallArr::filled(ALL, n),
+            need_nzcv: SmallArr::filled(false, n),
+            nzcv_users: SmallArr::filled(0, n),
+            cpsr_cf_needed: SmallArr::filled(false, n),
+            cf_known: SmallArr::filled(None, n),
+            fault_recipes: SmallArr::filled(hex_state::FlagRecipe::NONE, n),
+            push_recipes: SmallArr::filled(hex_state::FlagRecipe::NONE, n),
+            exit_recipes: SmallArr::filled(hex_state::FlagRecipe::NONE, n),
+            clean_entry: SmallArr::filled(true, n),
+            join_nzcv: SmallArr::filled(None, if linear { 0 } else { n }),
+        };
+    }
+    let mut writes_arr = SmallArr::<u16, 64>::filled(0, n);
+    let mut kills_arr = SmallArr::<u32, 64>::filled(0, n);
+    let mut faults_arr = SmallArr::<bool, 64>::filled(false, n);
+    let mut has_adc_sbb_mem_inc_dec = false;
+    for (k, i) in t.insns.iter().enumerate() {
+        let w = writes(i);
+        writes_arr[k] = w as u16;
+        if w != 0 {
+            kills_arr[k] = kills(i);
+            let m = i.mnemonic();
+            if matches!(m, Adc | Sbb)
+                || (matches!(m, Inc | Dec) && i.op0_kind() == OpKind::Memory)
+            {
+                has_adc_sbb_mem_inc_dec = true;
+            }
+        }
+        faults_arr[k] = may_fault(i);
+    }
+    let mut has_cpsr_recipe = false;
+    let mut has_any_recipe = false;
+    let mut has_exit_recipe = false;
+    let mut has_inc_cf_nzcv = false;
+    let mut inc_cf_nzcv = SmallArr::<Option<NzcvState>, 64>::filled(None, n);
+    let mut fault_recipes = SmallArr::<hex_state::FlagRecipe, 64>::filled(hex_state::FlagRecipe::NONE, n);
+    let mut fault_recipe_prod = SmallArr::<u16, 64>::filled(NONE_IDX, n);
+    let mut fault_cpsr_dep = SmallArr::<u16, 64>::filled(NONE_IDX, n);
+    let mut push_recipes = SmallArr::<hex_state::FlagRecipe, 64>::filled(hex_state::FlagRecipe::NONE, n);
+    let mut push_recipe_prod = SmallArr::<u16, 64>::filled(NONE_IDX, n);
+    let mut push_cpsr_dep = SmallArr::<u16, 64>::filled(NONE_IDX, n);
+    let mut exit_recipes = SmallArr::<hex_state::FlagRecipe, 64>::filled(hex_state::FlagRecipe::NONE, n);
+    let mut exit_recipe_prod = SmallArr::<u16, 64>::filled(NONE_IDX, n);
+    let mut clean_entry = SmallArr::<bool, 64>::filled(false, n);
+    let mut cf_known = SmallArr::<Option<bool>, 64>::filled(None, n);
+    let mut join_nzcv_state = SmallArr::<Option<NzcvState>, 64>::filled(None, if linear { 0 } else { n });
+    let mut fault_covered = SmallArr::<bool, 64>::filled(false, n);
+    let mut nzcv_consumed = SmallArr::<bool, 64>::filled(false, n);
+    let mut need_nzcv = SmallArr::<bool, 64>::filled(false, n);
+    let mut nzcv_users = SmallArr::<u8, 64>::filled(0, n);
+    let mut cpsr_cf_needed = SmallArr::<bool, 64>::filled(false, n);
+
+    // Pass 1: forward CFG tracking of FlagRecipe, CF knowledge, and hardware NZCV.
+    // For linear traces (~70% of compiles), skip allocating/updating `fall_state` & `taken_state`!
+    let mut fall_state = SmallArr::<FwdState, 64>::filled(FwdState::default(), if linear { 0 } else { n });
+    let mut taken_state = SmallArr::<FwdState, 64>::filled(FwdState::default(), if linear { 0 } else { n });
+    let mut st = FwdState::default();
+    for (k, i) in t.insns.iter().enumerate() {
+        if k > 0 {
+            if linear {
+                if t.fall_idx[k - 1] != Some(k) {
+                    st = FwdState::default();
+                }
+            } else if let Some((p, is_taken)) = unique_pred[k] {
+                if is_taken {
+                    st = taken_state[p as usize];
+                } else if p as usize + 1 != k {
+                    st = fall_state[p as usize];
+                }
+            } else {
+                st = FwdState::default();
+                let mut merged: Option<NzcvState> = None;
+                let mut ok = true;
+                let mut preds = 0usize;
+                for p in 0..n {
+                    if t.fall_idx[p] == Some(k) {
+                        if p >= k {
+                            ok = false;
+                            break;
+                        }
+                        preds += 1;
+                        if let Some(nz) = fall_state[p].nzcv {
+                            match &mut merged {
+                                None => merged = Some(nz),
+                                Some(m) => {
+                                    if !m.merge(nz) {
+                                        ok = false;
+                                        break;
+                                    }
+                                }
+                            }
+                        } else {
+                            ok = false;
+                            break;
+                        }
+                    }
+                    if t.target_idx[p] == Some(k) {
+                        if p >= k {
+                            ok = false;
+                            break;
+                        }
+                        preds += 1;
+                        if let Some(nz) = taken_state[p].nzcv {
+                            match &mut merged {
+                                None => merged = Some(nz),
+                                Some(m) => {
+                                    if !m.merge(nz) {
+                                        ok = false;
+                                        break;
+                                    }
+                                }
+                            }
+                        } else {
+                            ok = false;
+                            break;
+                        }
+                    }
+                }
+                if ok && preds >= 2 && let Some(m) = merged {
+                    st.nzcv = Some(m);
+                    join_nzcv_state[k] = Some(m);
+                }
+            }
+        }
+        // Start optimistically with incoming NZCV-free entries; after Pass 2 we clear any `k`
+        // crossed by an active fault/push/exit recipe interval from `< k`.
+        clean_entry[k] = st.nzcv.is_none();
+        cf_known[k] = st.cf_known;
+        if t.unsupported == Some(i.ip()) {
+            st = FwdState::default();
+            continue;
+        }
+        if let Some(iret) = t.inlined_ret[k] {
+            match iret {
+                crate::trace::InlinedRet::Unchecked { .. } => {
+                    if let Some(r) = st.recipe
+                        && (r.lhs_reg == hex_state::RSP as u8 || r.rhs_reg == hex_state::RSP as u8)
+                    {
+                        st.recipe = None;
+                        st.recipe_prod = NONE_IDX;
+                        st.recipe_cpsr_dep = NONE_IDX;
+                    }
+                }
+                crate::trace::InlinedRet::Checked { .. } => {
+                    st.nzcv = None;
+                    if let Some(r) = st.recipe
+                        && (r.lhs_reg == hex_state::RSP as u8
+                            || r.rhs_reg == hex_state::RSP as u8
+                            || r.lhs_reg == hex_state::SCRATCH_T0
+                            || is_cpsr_cf_recipe(r.op))
+                    {
+                        st.recipe = None;
+                        st.recipe_prod = NONE_IDX;
+                        st.recipe_cpsr_dep = NONE_IDX;
+                    }
+                }
+            }
+            if !linear {
+                fall_state[k] = st;
+            }
+            continue;
+        }
+        let mut entry_push_ok = true;
+        if t.leaf_entry_push[k].is_some() {
+            if enable_recipes && let Some(r) = st.recipe {
+                push_recipes[k] = r;
+                push_recipe_prod[k] = st.recipe_prod;
+                push_cpsr_dep[k] = st.recipe_cpsr_dep;
+                has_any_recipe = true;
+                has_cpsr_recipe |= is_cpsr_cf_recipe(r.op);
+            } else {
+                entry_push_ok = false;
+            }
+            // The push modifies RSP and clobbers T0 (x6) before `insns[k]` executes.
+            if let Some(r) = st.recipe
+                && (r.lhs_reg == hex_state::RSP as u8
+                    || r.rhs_reg == hex_state::RSP as u8
+                    || r.lhs_reg == hex_state::SCRATCH_T0)
+            {
+                st.recipe = None;
+                st.recipe_prod = NONE_IDX;
+                st.recipe_cpsr_dep = NONE_IDX;
+            }
+        }
+        if enable_recipes && faults_arr[k] && !matches!(i.mnemonic(), Div | Idiv) {
+            if let Some(r) = st.recipe {
+                fault_recipes[k] = r;
+                fault_recipe_prod[k] = st.recipe_prod;
+                fault_cpsr_dep[k] = st.recipe_cpsr_dep;
+                fault_covered[k] = entry_push_ok;
+                has_any_recipe = true;
+                has_cpsr_recipe |= is_cpsr_cf_recipe(r.op);
+            }
+        } else if t.leaf_entry_push[k].is_some() {
+            fault_covered[k] = entry_push_ok;
+        }
+        // Unconditional JMP: sink FlagRecipe into external JMP if a branch occurred since producer!
+        if i.is_jmp_short_or_near() {
+            if enable_recipes
+                && st.branched_since_recipe
+                && t.target_of(k).is_none()
+                && let Some(r) = st.recipe
+                && is_sinkable_recipe(r.op)
+            {
+                let ext_live = t.exit_live_of(i.near_branch_target());
+                if ext_live != 0 {
+                    exit_recipes[k] = r;
+                    exit_recipe_prod[k] = st.recipe_prod;
+                    has_exit_recipe = true;
+                    has_any_recipe = true;
+                }
+            }
+            if !linear {
+                taken_state[k] = st;
+            }
+            continue;
+        }
+        // CALL / RET / indirect JMP: sink FlagRecipe right before the exit transfer ONLY when
+        // a conditional branch occurred since the producer (moving lazy stores off the sibling arm!).
+        if matches!(i.mnemonic(), Call | Ret | Jmp) {
+            if enable_recipes
+                && st.branched_since_recipe
+                && let Some(r) = st.recipe
+                && is_sinkable_recipe(r.op)
+            {
+                let ext_live = if i.mnemonic() == Call && i.op0_kind() == OpKind::NearBranch64 {
+                    t.exit_live_of(i.near_branch_target())
+                } else if i.mnemonic() == Call
+                    && let Some(tgt) = t.ro_call_target_of(i.ip())
+                {
+                    t.exit_live_of(tgt)
+                } else {
+                    ALL
+                };
+                if ext_live != 0 {
+                    exit_recipes[k] = r;
+                    exit_recipe_prod[k] = st.recipe_prod;
+                    fault_recipes[k] = hex_state::FlagRecipe::NONE;
+                    fault_recipe_prod[k] = NONE_IDX;
+                    fault_cpsr_dep[k] = NONE_IDX;
+                    fault_covered[k] = true;
+                    has_exit_recipe = true;
+                    has_any_recipe = true;
+                }
+            }
+            continue;
+        }
+        // Check if this instruction consumes hardware NZCV directly!
+        if is_nzcv_consumer(i) {
+            if enable_recipes
+                && i.is_jcc_short_or_near()
+                && let Some(r) = st.recipe
+                && is_sinkable_recipe(r.op)
+            {
+                if t.target_of(k).is_none() {
+                    let ext_live = t.exit_live_of(i.near_branch_target());
+                    if ext_live != 0 {
+                        exit_recipes[k] = r;
+                        exit_recipe_prod[k] = st.recipe_prod;
+                        has_exit_recipe = true;
+                        has_any_recipe = true;
+                    }
+                }
+            }
+            let used_nzcv = if let Some(nz) = st.nzcv
+                && if nz.fp_cmp {
+                    crate::alu::native_fp(i).is_some()
+                } else {
+                    (!nz.cf_only || (i.rflags_read() & ALL) == F::CF)
+                        && crate::alu::native(i, nz.sub, nz.keeps_cf).is_some()
+                }
+            {
+                nzcv_consumed[k] = true;
+                for idx in 0..nz.count as usize {
+                    let prod = nz.prods[idx] as usize;
+                    need_nzcv[prod] = true;
+                    nzcv_users[prod] = nzcv_users[prod].saturating_add(1);
+                }
+                true
+            } else {
+                // Reading from RFLAGS via condition_from_rflags clobbers NZCV and T0!
+                st.nzcv = None;
+                if let Some(r) = st.recipe
+                    && (r.lhs_reg == hex_state::SCRATCH_T0 || is_cpsr_cf_recipe(r.op))
+                {
+                    st.recipe = None;
+                    st.recipe_prod = NONE_IDX;
+                    st.recipe_cpsr_dep = NONE_IDX;
+                }
+                false
+            };
+            // Compute branch-implied CF on taken vs fall-through edges!
+            let mut tk = st;
+            let mut fl = st;
+            if i.is_jcc_short_or_near() {
+                tk.branched_since_recipe = true;
+                fl.branched_since_recipe = true;
+            }
+            match i.mnemonic() {
+                Jb => {
+                    tk.cf_known = Some(true);
+                    fl.cf_known = Some(false);
+                }
+                Jae => {
+                    tk.cf_known = Some(false);
+                    fl.cf_known = Some(true);
+                }
+                Ja => {
+                    tk.cf_known = Some(false);
+                }
+                Jbe => {
+                    fl.cf_known = Some(false);
+                }
+                Je if st.last_was_cmp => {
+                    tk.cf_known = Some(false);
+                    if st.last_cmp_max_u {
+                        fl.cf_known = Some(true);
+                    }
+                }
+                Jne if st.last_was_cmp => {
+                    fl.cf_known = Some(false);
+                    if st.last_cmp_max_u {
+                        tk.cf_known = Some(true);
+                    }
+                }
+                _ => {}
+            }
+            if enable_recipes && st.last_zf_implies_zero_flags {
+                let zc = hex_state::FlagRecipe {
+                    op: hex_state::FlagOp::ZeroConst,
+                    width: 8,
+                    lhs_reg: 0xff,
+                    rhs_reg: 0xff,
+                    imm: 0,
+                };
+                match i.mnemonic() {
+                    Je => {
+                        tk.recipe = Some(zc);
+                        tk.recipe_prod = k as u16;
+                        tk.recipe_cpsr_dep = NONE_IDX;
+                    }
+                    Jne => {
+                        fl.recipe = Some(zc);
+                        fl.recipe_prod = k as u16;
+                        fl.recipe_cpsr_dep = NONE_IDX;
+                    }
+                    _ => {}
+                }
+            }
+            // Carry hardware NZCV onto BOTH taken and fall-through targets when `used_nzcv`:
+            // if a target consumes it, `nzcv_users[prod] >= 2` disables CBZ/TBZ fusion automatically!
+            if i.is_jcc_short_or_near() && !used_nzcv {
+                tk.nzcv = None;
+                fl.nzcv = None;
+            }
+            if let Some(r) = fl.recipe
+                && ((r.lhs_reg == hex_state::SCRATCH_T0 && !i.is_jcc_short_or_near())
+                    || (r.lhs_reg < 16 && clobbers_gpr(i, r.lhs_reg))
+                    || (r.rhs_reg < 16 && clobbers_gpr(i, r.rhs_reg)))
+            {
+                fl.recipe = None;
+                fl.recipe_prod = NONE_IDX;
+                fl.recipe_cpsr_dep = NONE_IDX;
+            }
+            if !linear {
+                if t.target_idx[k].is_some() {
+                    taken_state[k] = tk;
+                }
+                if t.fall_idx[k].is_some_and(|f| f != k + 1 || unique_pred[f] != Some((k as u16, false))) {
+                    fall_state[k] = fl;
+                }
+            }
+            st = fl;
+            continue;
+        }
+        // Check 32/64-bit ADC/SBB consuming hardware CF directly (when not writing flags)!
+        if matches!(i.mnemonic(), Adc | Sbb)
+            && matches!(hex_spell::width(i, 0), 32 | 64)
+            && !i.has_lock_prefix()
+        {
+            if let Some(nz) = st.nzcv
+                && !nz.keeps_cf
+                && !nz.fp_cmp
+            {
+                nzcv_consumed[k] = true;
+                for idx in 0..nz.count as usize {
+                    let prod = nz.prods[idx] as usize;
+                    need_nzcv[prod] = true;
+                    nzcv_users[prod] = nzcv_users[prod].saturating_add(1);
+                }
+            }
+            st = FwdState {
+                cf_stale: true,
+                ..FwdState::default()
+            };
+            if !linear && t.fall_idx[k].is_some_and(|f| f != k + 1 || unique_pred[f] != Some((k as u16, false))) {
+                fall_state[k] = st;
+            }
+            continue;
+        }
+        if writes_arr[k] != 0 {
+            let writes_cf = (writes_arr[k] as u32 & F::CF) != 0;
+            // Record incoming NZCV for register INC/DEC so Pass 2 can upgrade the CF producer
+            // to set hardware NZCV instead of calling `hex_v2_flush_cf`!
+            if matches!(i.mnemonic(), Inc | Dec)
+                && i.op0_kind() == OpKind::Register
+                && !i.has_lock_prefix()
+                && st.cf_known.is_none()
+                && let Some(nz) = st.nzcv
+                && !nz.keeps_cf
+                && !nz.fp_cmp
+            {
+                inc_cf_nzcv[k] = Some(nz);
+                has_inc_cf_nzcv = true;
+            }
+            let rec = if enable_recipes {
+                make_flag_recipe(
+                    i,
+                    !st.cf_stale,
+                    st.cf_known,
+                    st.nzcv.and_then(NzcvState::single_prod),
+                )
+            } else {
+                None
+            };
+            st.recipe = rec.map(|(r, _)| r);
+            st.recipe_prod = if rec.is_some() { k as u16 } else { NONE_IDX };
+            st.recipe_cpsr_dep = rec.and_then(|(_, dep)| dep).map_or(NONE_IDX, |d| d as u16);
+            st.branched_since_recipe = false;
+            st.last_zf_implies_zero_flags =
+                matches!(i.mnemonic(), Cmp | Sub | And | Or | Xor | Test);
+            if writes_cf {
+                st.cf_stale = true;
+                st.last_was_cmp = matches!(i.mnemonic(), Cmp | Sub);
+                let w = hex_spell::width(i, 0);
+                let max_u = if matches!(w, 8 | 16 | 32) {
+                    (1u64 << w) - 1
+                } else {
+                    u64::MAX
+                };
+                st.last_cmp_max_u = i.mnemonic() == Cmp
+                    && matches!(w, 8 | 16 | 32 | 64)
+                    && matches!(i.try_immediate(1), Ok(v) if (v & max_u) == max_u);
+                st.cf_known = if matches!(i.mnemonic(), And | Or | Xor | Test) {
+                    Some(false)
+                } else if i.mnemonic() == Cmp
+                    && matches!(w, 8 | 16 | 32 | 64)
+                    && matches!(i.try_immediate(1), Ok(v) if (v & max_u) == 0)
+                {
+                    Some(false)
+                } else {
+                    None
+                };
+            } else {
+                st.last_was_cmp = false;
+                st.last_cmp_max_u = false;
+            }
+            st.nzcv = is_nzcv_producer(i)
+                .map(|(sub, keeps_cf, cf_only, fp_cmp)| NzcvState::single(k, sub, keeps_cf, cf_only, fp_cmp));
+        } else {
+            let keep_nzcv = preserves_nzcv_in_v2(i);
+            if !keep_nzcv {
+                st.nzcv = None;
+            }
+            if let Some(r) = st.recipe
+                && ((r.lhs_reg == hex_state::SCRATCH_T0 && !preserves_t0_in_v2(i))
+                    || (is_cpsr_cf_recipe(r.op) && !keep_nzcv)
+                    || (r.lhs_reg < 16 && clobbers_gpr(i, r.lhs_reg))
+                    || (r.rhs_reg < 16 && clobbers_gpr(i, r.rhs_reg)))
+            {
+                st.recipe = None;
+                st.recipe_prod = NONE_IDX;
+                st.recipe_cpsr_dep = NONE_IDX;
+            }
+        }
+        if !linear && t.fall_idx[k].is_some_and(|f| f != k + 1 || unique_pred[f] != Some((k as u16, false))) {
+            fall_state[k] = st;
+        }
+    }
+
+    // Validate CpsrC fault recipes (skipped for ~99% of traces):
+    if has_cpsr_recipe {
+        for k in 0..n {
+            if is_cpsr_cf_recipe(fault_recipes[k].op) {
+                let inc_prod = fault_recipe_prod[k];
+                if inc_prod != NONE_IDX && need_nzcv[inc_prod as usize] {
+                    fault_recipes[k] = hex_state::FlagRecipe::NONE;
+                    fault_covered[k] = false;
+                } else if fault_cpsr_dep[k] != NONE_IDX {
+                    let cf_prod = fault_cpsr_dep[k] as usize;
+                    need_nzcv[cf_prod] = true;
+                    cpsr_cf_needed[cf_prod] = true;
+                }
+            }
+            if is_cpsr_cf_recipe(push_recipes[k].op) {
+                let inc_prod = push_recipe_prod[k];
+                if inc_prod != NONE_IDX && need_nzcv[inc_prod as usize] {
+                    push_recipes[k] = hex_state::FlagRecipe::NONE;
+                    fault_covered[k] = false;
+                } else if push_cpsr_dep[k] != NONE_IDX {
+                    let cf_prod = push_cpsr_dep[k] as usize;
+                    need_nzcv[cf_prod] = true;
+                    cpsr_cf_needed[cf_prod] = true;
+                }
+            }
+        }
+    }
+
+    // Pass 2: backward liveness for GuestState.rflags materialisation.
+    // Fast scalar sweep for linear traces (~70% of compiles): zero `mem_in` array!
+    let has_back_edge = !linear
+        && (0..n).any(|k| {
+            t.target_idx[k].is_some_and(|j| j <= k) || t.fall_idx[k].is_some_and(|j| j <= k)
+        });
+    let mut mem_in = SmallArr::<u32, 64>::filled(0, if linear { 0 } else { n });
+    let mut mem_out = SmallArr::<u32, 64>::filled(0, n);
+    let has_exit_live = !t.exit_live.is_empty();
+    'pass2: loop {
+        if linear {
+            let mut next_in = 0u32;
+            for (k, i) in t.insns.iter().enumerate().rev() {
+                let ext_live = |ip: u64| if has_exit_live { t.exit_live_of(ip) } else { ALL };
+                let fall_live = |ext_ip: u64| {
+                    if t.fall_idx[k].is_some() {
+                        next_in
+                    } else {
+                        ext_live(ext_ip)
+                    }
+                };
+                let out = if let Some(iret) = t.inlined_ret[k] {
+                    match iret {
+                        crate::trace::InlinedRet::Unchecked { ret_ip, .. } => fall_live(ret_ip),
+                        crate::trace::InlinedRet::Checked { .. } => ALL,
+                    }
+                } else if i.is_jmp_short_or_near() {
+                    if exit_recipes[k].op != hex_state::FlagOp::None {
+                        0
+                    } else {
+                        ext_live(i.near_branch_target())
+                    }
+                } else if conditional(i) {
+                    let taken = if exit_recipes[k].op != hex_state::FlagOp::None {
+                        0
+                    } else {
+                        ext_live(i.near_branch_target())
+                    };
+                    taken | fall_live(i.next_ip())
+                } else if i.mnemonic() == Call && i.op0_kind() == OpKind::NearBranch64 {
+                    if exit_recipes[k].op != hex_state::FlagOp::None {
+                        0
+                    } else {
+                        ext_live(i.near_branch_target())
+                    }
+                } else if i.mnemonic() == Call
+                    && let Some(tgt) = t.ro_call_target_of(i.ip())
+                {
+                    if exit_recipes[k].op != hex_state::FlagOp::None {
+                        0
+                    } else {
+                        ext_live(tgt)
+                    }
+                } else if matches!(i.mnemonic(), Call | Ret | Jmp)
+                    && exit_recipes[k].op != hex_state::FlagOp::None
+                {
+                    0
+                } else if t.unsupported == Some(i.ip())
+                    || i.flow_control() != iced_x86::FlowControl::Next
+                {
+                    ALL
+                } else {
+                    fall_live(i.next_ip())
+                };
+                mem_out[k] = out;
+                let reads = if nzcv_consumed[k] || t.inlined_ret[k].is_some() {
+                    0
+                } else {
+                    i.rflags_read() & ALL
+                };
+                let faults =
+                    (faults_arr[k] && t.inlined_ret[k].is_none()) || t.leaf_entry_push[k].is_some();
+                let fault_need = if !faults {
+                    0
+                } else if !fault_covered[k] {
+                    ALL
+                } else if fault_recipes[k].op == hex_state::FlagOp::Bt
+                    || push_recipes[k].op == hex_state::FlagOp::Bt
+                {
+                    ALL & !F::CF
+                } else {
+                    0
+                };
+                next_in = if t.unsupported == Some(i.ip()) {
+                    ALL
+                } else {
+                    (out & !kills_arr[k]) | reads | fault_need
+                };
+            }
+        } else {
+            loop {
+                let mut changed = false;
+                for (k, i) in t.insns.iter().enumerate().rev() {
+                    let ext_live = |ip: u64| if has_exit_live { t.exit_live_of(ip) } else { ALL };
+                    let edge = |target: Option<usize>, ext_ip: u64| {
+                        target.map_or_else(|| ext_live(ext_ip), |j| mem_in[j])
+                    };
+                    let out = if let Some(iret) = t.inlined_ret[k] {
+                        match iret {
+                            crate::trace::InlinedRet::Unchecked { ret_ip, .. } => {
+                                edge(t.fall_idx[k], ret_ip)
+                            }
+                            crate::trace::InlinedRet::Checked { .. } => ALL,
+                        }
+                    } else if i.is_jmp_short_or_near() {
+                        if exit_recipes[k].op != hex_state::FlagOp::None {
+                            0
+                        } else {
+                            edge(t.target_of(k), i.near_branch_target())
+                        }
+                    } else if conditional(i) {
+                        let taken = if exit_recipes[k].op != hex_state::FlagOp::None {
+                            0
+                        } else {
+                            edge(t.target_of(k), i.near_branch_target())
+                        };
+                        taken | edge(t.next(k), i.next_ip())
+                    } else if i.mnemonic() == Call && i.op0_kind() == OpKind::NearBranch64 {
+                        if exit_recipes[k].op != hex_state::FlagOp::None {
+                            0
+                        } else {
+                            ext_live(i.near_branch_target())
+                        }
+                    } else if i.mnemonic() == Call
+                        && let Some(tgt) = t.ro_call_target_of(i.ip())
+                    {
+                        if exit_recipes[k].op != hex_state::FlagOp::None {
+                            0
+                        } else {
+                            ext_live(tgt)
+                        }
+                    } else if matches!(i.mnemonic(), Call | Ret | Jmp)
+                        && exit_recipes[k].op != hex_state::FlagOp::None
+                    {
+                        0
+                    } else if t.unsupported == Some(i.ip())
+                        || i.flow_control() != iced_x86::FlowControl::Next
+                    {
+                        ALL
+                    } else {
+                        edge(t.next(k), i.next_ip())
+                    };
+                    mem_out[k] = out;
+                    let reads = if nzcv_consumed[k] || t.inlined_ret[k].is_some() {
+                        0
+                    } else {
+                        i.rflags_read() & ALL
+                    };
+                    let faults =
+                        (faults_arr[k] && t.inlined_ret[k].is_none()) || t.leaf_entry_push[k].is_some();
+                    let fault_need = if !faults {
+                        0
+                    } else if !fault_covered[k] {
+                        ALL
+                    } else if fault_recipes[k].op == hex_state::FlagOp::Bt
+                        || push_recipes[k].op == hex_state::FlagOp::Bt
+                    {
+                        ALL & !F::CF
+                    } else {
+                        0
+                    };
+                    let input = if t.unsupported == Some(i.ip()) {
+                        ALL
+                    } else {
+                        (out & !kills_arr[k]) | reads | fault_need
+                    };
+                    changed |= mem_in[k] != input;
+                    mem_in[k] = input;
+                }
+                if !changed || !has_back_edge {
+                    break;
+                }
+            }
+        }
+        // Safety check: ADC/SBB only uses the direct NZCV path when `mem_out[k] & writes(i) == 0`.
+        if !has_adc_sbb_mem_inc_dec {
+            break 'pass2;
+        }
+        let mut need_rerun = false;
+        for (k, i) in t.insns.iter().enumerate() {
+            let m = i.mnemonic();
+            if matches!(m, Adc | Sbb)
+                && (mem_out[k] & writes_arr[k] as u32) != 0
+                && nzcv_consumed[k]
+            {
+                nzcv_consumed[k] = false;
+                need_rerun = true;
+            }
+            if matches!(m, Inc | Dec)
+                && i.op0_kind() == OpKind::Memory
+                && (mem_out[k] & writes_arr[k] as u32) != 0
+            {
+                let k16 = k as u16;
+                for m_idx in 0..n {
+                    if fault_recipe_prod[m_idx] == k16 {
+                        fault_recipes[m_idx] = hex_state::FlagRecipe::NONE;
+                    }
+                    if push_recipe_prod[m_idx] == k16 {
+                        push_recipes[m_idx] = hex_state::FlagRecipe::NONE;
+                    }
+                }
+            }
+        }
+        if !need_rerun {
+            break 'pass2;
+        }
+    }
+
+    // Upgrade CF producers for register INC/DEC whose CF is live (eliminates `hex_v2_flush_cf`!).
+    if has_inc_cf_nzcv {
+        for k in 0..n {
+            if let Some(nz) = inc_cf_nzcv[k]
+                && (mem_out[k] & writes_arr[k] as u32) != 0
+                && (mem_out[k] & F::CF) != 0
+            {
+                for idx in 0..nz.count as usize {
+                    let prod = nz.prods[idx] as usize;
+                    need_nzcv[prod] = true;
+                    nzcv_users[prod] = nzcv_users[prod].saturating_add(1);
+                }
+            }
+        }
+    }
+
+    // Prune redundant exit_recipes when the target doesn't actually need flags OR
+    // when the producer already materialized lazy flags on the hot path!
+    if has_exit_recipe {
+        for k in 0..n {
+            if exit_recipes[k].op == hex_state::FlagOp::None {
+                continue;
+            }
+            if !linear
+                && let Some(j) = t.target_of(k)
+                && mem_in[j] == 0
+            {
+                exit_recipes[k] = hex_state::FlagRecipe::NONE;
+                continue;
+            }
+            let prod = exit_recipe_prod[k];
+            if prod != NONE_IDX && (mem_out[prod as usize] & writes_arr[prod as usize] as u32) != 0
+            {
+                exit_recipes[k] = hex_state::FlagRecipe::NONE;
+            }
+        }
+    }
+
+    // Clear `clean_entry` for any instruction `idx` strictly inside an active recipe interval.
+    if has_any_recipe && t.blocks > 1 {
+        for j in 0..n {
+            if fault_recipes[j].op != hex_state::FlagOp::None {
+                let p = fault_recipe_prod[j];
+                if p != NONE_IDX && (p as usize) < j {
+                    for c in &mut clean_entry[(p as usize + 1)..=j] {
+                        *c = false;
+                    }
+                }
+            }
+            if push_recipes[j].op != hex_state::FlagOp::None {
+                let p = push_recipe_prod[j];
+                if p != NONE_IDX && (p as usize) < j {
+                    for c in &mut clean_entry[(p as usize + 1)..=j] {
+                        *c = false;
+                    }
+                }
+            }
+            if exit_recipes[j].op != hex_state::FlagOp::None {
+                let p = exit_recipe_prod[j];
+                if p != NONE_IDX && (p as usize) < j {
+                    for c in &mut clean_entry[(p as usize + 1)..=j] {
+                        *c = false;
+                    }
+                }
+            }
+        }
+    }
+
+    let mut join_nzcv = SmallArr::<Option<(bool, bool, bool, bool)>, 64>::filled(None, if linear { 0 } else { n });
+    if !linear {
+        for k in 0..n {
+            if let Some(nz) = join_nzcv_state[k]
+                && nz.prods[..nz.count as usize]
+                    .iter()
+                    .all(|&p| need_nzcv[p as usize])
+            {
+                join_nzcv[k] = Some(nz.kind());
+            }
+        }
+    }
+
+    V2Live {
+        writes: writes_arr,
+        mem_out,
+        need_nzcv,
+        nzcv_users,
+        cpsr_cf_needed,
+        cf_known,
+        fault_recipes,
+        push_recipes,
+        exit_recipes,
+        clean_entry,
+        join_nzcv,
     }
 }

@@ -43,6 +43,20 @@ pub(crate) fn native(i: &I, sub: bool, keeps_cf: bool) -> Option<u32> {
     })
 }
 
+/// Map x86 condition code directly onto ARM64 `fcmp` NZCV flags for `UCOMIS*`/`COMIS*`.
+/// (`E`/`NE` are excluded because ARM64 `fcmp` sets `Z=0, V=1` on NaN while x86 sets `ZF=1`.)
+pub(crate) fn native_fp(i: &I) -> Option<u32> {
+    Some(match i.condition_code() {
+        C::a => 12,  // GT (!Z && N==V) -> CF=0 && ZF=0
+        C::ae => 10, // GE (N==V)       -> CF=0
+        C::b => LT,  // LT (N!=V)       -> CF=1 (Less || Unordered)
+        C::be => 13, // LE (Z || N!=V)  -> CF=1 || ZF=1
+        C::p => VS,  // VS (V==1)       -> PF=1 (Unordered)
+        C::np => VS ^ 1, // VC (V==0)   -> PF=0 (Ordered)
+        _ => return None,
+    })
+}
+
 pub(crate) struct Flags {
     mask: u32,
     logical: bool,

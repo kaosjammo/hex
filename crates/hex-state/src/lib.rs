@@ -178,4 +178,404 @@ pub type BlockFn = unsafe extern "C" fn(*mut GuestState);
 
 /// RUNE v2 maps every guest GPR, including RCX in x0. Unlike CHARM,
 /// zero is a real register here. Shared with the CURSE fault reader.
-pub const V2_GPRS: [u8; 16] = [8, 0, 1, 27, 15, 12, 25, 26, 2, 3, 4, 5, 19, 20, 21, 22];
+pub const V2_GPRS: [u8; 16] = [8, 0, 1, 27, 15, 29, 25, 26, 2, 3, 4, 5, 19, 20, 21, 22];
+
+/// Fault-time flag reconstruction recipe. Allows translated code to skip eager
+/// RFLAGS materialisation before potentially-faulting memory instructions while
+/// still reconstructing exact architectural EFLAGS if a hardware exception fires.
+#[repr(u8)]
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
+pub enum FlagOp {
+    /// `GuestState.rflags` is already canonical.
+    #[default]
+    None = 0,
+    /// `dst = old_dst + rhs` (32/64-bit, `lhs_reg != rhs_reg`).
+    Add = 1,
+    /// `dst = old_dst - rhs` (32/64-bit, `lhs_reg != rhs_reg`).
+    Sub = 2,
+    /// `lhs - rhs` (neither operand modified, 8/16/32/64-bit).
+    Cmp = 3,
+    /// Logical result already in `lhs_reg` (`CF=OF=AF=0`, `ZF/SF/PF` from result).
+    Logic = 4,
+    /// `lhs & rhs` (neither operand modified, 8/16/32/64-bit).
+    Test = 5,
+    /// `dst = old_dst + 1`, preserving `CF` from `GuestState.rflags`.
+    Inc = 6,
+    /// `dst = old_dst - 1`, preserving `CF` from `GuestState.rflags`.
+    Dec = 7,
+    /// Constant zero result (`xor r, r` / `sub r, r`): `ZF=1, PF=1`, others 0.
+    ZeroConst = 8,
+    /// `dst = old_dst + 1` with known `CF = 0`.
+    IncCf0 = 9,
+    /// `dst = old_dst + 1` with known `CF = 1`.
+    IncCf1 = 10,
+    /// `dst = old_dst - 1` with known `CF = 0`.
+    DecCf0 = 11,
+    /// `dst = old_dst - 1` with known `CF = 1`.
+    DecCf1 = 12,
+    /// `dst = old_dst + 1` with `CF` taken directly from ARM64 `Cpsr.C` (bit 29).
+    IncCpsrC = 13,
+    /// `dst = old_dst + 1` with `CF` taken inverted from ARM64 `Cpsr.C` (`!C`, after sub/cmp).
+    IncCpsrCInv = 14,
+    /// `dst = old_dst - 1` with `CF` taken directly from ARM64 `Cpsr.C` (bit 29).
+    DecCpsrC = 15,
+    /// `dst = old_dst - 1` with `CF` taken inverted from ARM64 `Cpsr.C` (`!C`, after sub/cmp).
+    DecCpsrCInv = 16,
+    /// `BT r, imm`: updates ONLY `CF = (lhs_reg >> imm) & 1`, preserving `OF/SF/ZF/AF/PF`.
+    Bt = 17,
+}
+
+/// Sentinel `FlagRecipe::lhs_reg` value indicating host scratch register `T0` (`x6`).
+pub const SCRATCH_T0: u8 = 16;
+
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
+pub struct FlagRecipe {
+    pub op: FlagOp,
+    pub width: u8,
+    pub lhs_reg: u8,
+    pub rhs_reg: u8,
+    pub imm: i32,
+}
+
+impl FlagRecipe {
+    pub const NONE: Self = Self {
+        op: FlagOp::None,
+        width: 0,
+        lhs_reg: 0,
+        rhs_reg: 0xff,
+        imm: 0,
+    };
+
+    /// Reconstruct exact x86-64 RFLAGS from `base_rflags` and the recovered
+    /// guest GPR values at the faulting instruction boundary.
+    pub fn reconstruct(self, base_rflags: u64, gpr: &[u64; 16]) -> u64 {
+        self.reconstruct_with_ctx(base_rflags, gpr, 0, 0)
+    }
+
+    /// Reconstruct exact x86-64 RFLAGS, also supplying host scratch `T0` (`x6`)
+    /// when `lhs_reg == SCRATCH_T0`.
+    pub fn reconstruct_with_t0(self, base_rflags: u64, gpr: &[u64; 16], t0: u64) -> u64 {
+        self.reconstruct_with_ctx(base_rflags, gpr, t0, 0)
+    }
+
+    /// Reconstruct exact x86-64 RFLAGS, supplying host scratch `T0` (`x6`) and
+    /// ARM64 `Cpsr` (for hardware `NZCV.C` bit 29).
+    pub fn reconstruct_with_ctx(
+        self,
+        base_rflags: u64,
+        gpr: &[u64; 16],
+        t0: u64,
+        cpsr: u32,
+    ) -> u64 {
+        if self.op == FlagOp::None {
+            return base_rflags;
+        }
+        let w = self.width as u32;
+        let mask = if w == 64 { u64::MAX } else { (1u64 << w) - 1 };
+        let sign_bit = 1u64 << (w - 1);
+        let rhs_val = if self.rhs_reg < 16 {
+            gpr[self.rhs_reg as usize]
+        } else {
+            self.imm as i64 as u64
+        } & mask;
+        let lhs_val = if self.lhs_reg < 16 {
+            gpr[self.lhs_reg as usize] & mask
+        } else if self.lhs_reg == SCRATCH_T0 {
+            t0 & mask
+        } else {
+            0
+        };
+        if self.op == FlagOp::Bt {
+            let bit = (self.imm as u32) & (w - 1);
+            let mut f = base_rflags & !rflags::CF;
+            if ((lhs_val >> bit) & 1) != 0 {
+                f |= rflags::CF;
+            }
+            return f;
+        }
+
+        let mut flags = base_rflags & !rflags::ARITH_MASK;
+        let set_szp = |f: &mut u64, res: u64| {
+            if res == 0 {
+                *f |= rflags::ZF;
+            }
+            if res & sign_bit != 0 {
+                *f |= rflags::SF;
+            }
+            if ((res as u8).count_ones() & 1) == 0 {
+                *f |= rflags::PF;
+            }
+        };
+
+        match self.op {
+            FlagOp::None | FlagOp::Bt => return base_rflags,
+            FlagOp::ZeroConst => {
+                flags |= rflags::ZF | rflags::PF;
+            }
+            FlagOp::Logic => {
+                set_szp(&mut flags, lhs_val);
+            }
+            FlagOp::Test => {
+                set_szp(&mut flags, lhs_val & rhs_val);
+            }
+            FlagOp::Add
+            | FlagOp::Inc
+            | FlagOp::IncCf0
+            | FlagOp::IncCf1
+            | FlagOp::IncCpsrC
+            | FlagOp::IncCpsrCInv => {
+                let b = if self.op == FlagOp::Add { rhs_val } else { 1 };
+                let res = lhs_val;
+                let a = res.wrapping_sub(b) & mask;
+                set_szp(&mut flags, res);
+                if ((a ^ b ^ res) & 0x10) != 0 {
+                    flags |= rflags::AF;
+                }
+                if ((!(a ^ b) & (a ^ res)) & sign_bit) != 0 {
+                    flags |= rflags::OF;
+                }
+                match self.op {
+                    FlagOp::Inc => flags |= base_rflags & rflags::CF,
+                    FlagOp::IncCf0 => {}
+                    FlagOp::IncCf1 => flags |= rflags::CF,
+                    FlagOp::IncCpsrC => {
+                        if ((cpsr >> 29) & 1) != 0 {
+                            flags |= rflags::CF;
+                        }
+                    }
+                    FlagOp::IncCpsrCInv => {
+                        if ((cpsr >> 29) & 1) == 0 {
+                            flags |= rflags::CF;
+                        }
+                    }
+                    _ => {
+                        if res < a {
+                            flags |= rflags::CF;
+                        }
+                    }
+                }
+            }
+            FlagOp::Sub
+            | FlagOp::Dec
+            | FlagOp::DecCf0
+            | FlagOp::DecCf1
+            | FlagOp::DecCpsrC
+            | FlagOp::DecCpsrCInv
+            | FlagOp::Cmp => {
+                let (a, b, res) = match self.op {
+                    FlagOp::Cmp => (lhs_val, rhs_val, lhs_val.wrapping_sub(rhs_val) & mask),
+                    FlagOp::Dec
+                    | FlagOp::DecCf0
+                    | FlagOp::DecCf1
+                    | FlagOp::DecCpsrC
+                    | FlagOp::DecCpsrCInv => {
+                        let res = lhs_val;
+                        (res.wrapping_add(1) & mask, 1, res)
+                    }
+                    _ => {
+                        let res = lhs_val;
+                        (res.wrapping_add(rhs_val) & mask, rhs_val, res)
+                    }
+                };
+                set_szp(&mut flags, res);
+                if ((a ^ b ^ res) & 0x10) != 0 {
+                    flags |= rflags::AF;
+                }
+                if (((a ^ b) & (a ^ res)) & sign_bit) != 0 {
+                    flags |= rflags::OF;
+                }
+                match self.op {
+                    FlagOp::Dec => flags |= base_rflags & rflags::CF,
+                    FlagOp::DecCf0 => {}
+                    FlagOp::DecCf1 => flags |= rflags::CF,
+                    FlagOp::DecCpsrC => {
+                        if ((cpsr >> 29) & 1) != 0 {
+                            flags |= rflags::CF;
+                        }
+                    }
+                    FlagOp::DecCpsrCInv => {
+                        if ((cpsr >> 29) & 1) == 0 {
+                            flags |= rflags::CF;
+                        }
+                    }
+                    _ => {
+                        if a < b {
+                            flags |= rflags::CF;
+                        }
+                    }
+                }
+            }
+        }
+        flags
+    }
+}
+
+/// Global lazy-flag encoding shared between `entry.S` (`hex_v2_flush_flags`),
+/// `hex-charm` v2 codegen, and `hex-rune` fault recovery (`ResetToConsistentState`).
+///
+/// Encoding: `(kind << 2) | size_code` where:
+/// - `size_code`: `0=8-bit, 1=16-bit, 2=32-bit, 3=64-bit`
+/// - `kind`: `1=Logic, 2=Add, 3=Sub, 4=Inc, 5=Dec` (`0` = canonical `GuestState.rflags`).
+pub mod lazy_flags {
+    use crate::rflags;
+
+    pub const OP_OFF: usize = 0x190;
+    pub const LHS_OFF: usize = 0x198;
+    pub const RHS_OFF: usize = 0x1a0;
+    pub const FN_OFF: usize = 0x1a8;
+    pub const FN_CF_OFF: usize = 0x1c0;
+    pub const ANCHOR_OFF: usize = 0x1c8;
+    pub const LR_SAVE_OFF: usize = 0x1d0;
+
+    pub const KIND_LOGIC: u64 = 1;
+    pub const KIND_ADD: u64 = 2;
+    pub const KIND_SUB: u64 = 3;
+    pub const KIND_INC: u64 = 4;
+    pub const KIND_DEC: u64 = 5;
+    /// Bit 5 set => packed 10-bit immediate in bits [15:6], op in bits [4:0] (Add/Sub 8..64).
+    pub const IMM_FLAG: u64 = 32;
+    /// Direct shift lazy-flag ops (32/64-bit, immediate count `1 <= rhs < width`).
+    pub const OP_SHL32: u64 = 24;
+    pub const OP_SHL64: u64 = 25;
+    pub const OP_SHR32: u64 = 26;
+    pub const OP_SHR64: u64 = 27;
+    pub const OP_SAR32: u64 = 28;
+    pub const OP_SAR64: u64 = 29;
+
+    #[inline]
+    pub const fn encode(kind: u64, width: u32) -> u64 {
+        let sc = match width {
+            8 => 0,
+            16 => 1,
+            32 => 2,
+            64 => 3,
+            _ => 0,
+        };
+        (kind << 2) | sc
+    }
+
+    /// Encode `Add`/`Sub` with a small immediate `0 <= imm < 1024` into a single 16-bit
+    /// `MOVZ` word (`(imm << 6) | encode(kind, width) | IMM_FLAG`), cutting runtime lazy
+    /// flag emission to 2 instructions and 1 `STP` store.
+    #[inline]
+    pub const fn encode_imm(kind: u64, width: u32, imm: u64) -> u64 {
+        (imm << 6) | encode(kind, width) | IMM_FLAG
+    }
+
+    pub fn reconstruct(base_rflags: u64, op: u64, lhs: u64, rhs: u64) -> u64 {
+        if op == 0 {
+            return base_rflags;
+        }
+        let (op, rhs) = if (op & IMM_FLAG) != 0 {
+            (op & 31, op >> 6)
+        } else {
+            (op, rhs)
+        };
+        if (OP_SHL32..=OP_SAR64).contains(&op) {
+            let w: u32 = if (op & 1) == 1 { 64 } else { 32 };
+            let mask = if w == 64 { u64::MAX } else { 0xffff_ffff };
+            let sign_bit = 1u64 << (w - 1);
+            let a = lhs & mask;
+            let cnt = (rhs as u32) & (w - 1);
+            if cnt == 0 {
+                return base_rflags;
+            }
+            let (res, cf, of) = match op {
+                OP_SHL32 | OP_SHL64 => {
+                    let res = (a << cnt) & mask;
+                    let cf = (a >> (w - cnt)) & 1;
+                    let of = cf ^ ((res >> (w - 1)) & 1);
+                    (res, cf, of)
+                }
+                OP_SHR32 | OP_SHR64 => {
+                    let res = a >> cnt;
+                    let cf = (a >> (cnt - 1)) & 1;
+                    let of = (a >> (w - 1)) & 1;
+                    (res, cf, of)
+                }
+                OP_SAR32 | OP_SAR64 => {
+                    let res = if w == 64 {
+                        ((a as i64) >> cnt) as u64
+                    } else {
+                        ((a as i32) >> cnt) as u32 as u64
+                    };
+                    let cf = (a >> (cnt - 1)) & 1;
+                    (res, cf, 0)
+                }
+                _ => unreachable!(),
+            };
+            let mut flags = base_rflags & !(rflags::CF | rflags::PF | rflags::ZF | rflags::SF | rflags::OF);
+            if cf != 0 {
+                flags |= rflags::CF;
+            }
+            if of != 0 {
+                flags |= rflags::OF;
+            }
+            if res == 0 {
+                flags |= rflags::ZF;
+            }
+            if res & sign_bit != 0 {
+                flags |= rflags::SF;
+            }
+            if ((res as u8).count_ones() & 1) == 0 {
+                flags |= rflags::PF;
+            }
+            return flags;
+        }
+        let kind = op >> 2;
+        let w = 8u32 << (op & 3);
+        let mask = if w == 64 { u64::MAX } else { (1u64 << w) - 1 };
+        let sign_bit = 1u64 << (w - 1);
+        let a = lhs & mask;
+        let b = if kind >= KIND_INC { 1 } else { rhs & mask };
+        let mut flags = base_rflags & !rflags::ARITH_MASK;
+        let set_szp = |f: &mut u64, res: u64| {
+            if res == 0 {
+                *f |= rflags::ZF;
+            }
+            if res & sign_bit != 0 {
+                *f |= rflags::SF;
+            }
+            if ((res as u8).count_ones() & 1) == 0 {
+                *f |= rflags::PF;
+            }
+        };
+        match kind {
+            KIND_LOGIC => {
+                set_szp(&mut flags, a);
+            }
+            KIND_ADD | KIND_INC => {
+                let res = a.wrapping_add(b) & mask;
+                set_szp(&mut flags, res);
+                if ((a ^ b ^ res) & 0x10) != 0 {
+                    flags |= rflags::AF;
+                }
+                if ((!(a ^ b) & (a ^ res)) & sign_bit) != 0 {
+                    flags |= rflags::OF;
+                }
+                if kind == KIND_INC {
+                    flags |= base_rflags & rflags::CF;
+                } else if res < a {
+                    flags |= rflags::CF;
+                }
+            }
+            KIND_SUB | KIND_DEC => {
+                let res = a.wrapping_sub(b) & mask;
+                set_szp(&mut flags, res);
+                if ((a ^ b ^ res) & 0x10) != 0 {
+                    flags |= rflags::AF;
+                }
+                if (((a ^ b) & (a ^ res)) & sign_bit) != 0 {
+                    flags |= rflags::OF;
+                }
+                if kind == KIND_DEC {
+                    flags |= base_rflags & rflags::CF;
+                } else if a < b {
+                    flags |= rflags::CF;
+                }
+            }
+            _ => return base_rflags,
+        }
+        flags
+    }
+}

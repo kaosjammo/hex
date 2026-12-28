@@ -4,13 +4,14 @@
 //! reads and writes are redirected to the persistent register file.
 use super::*;
 use hex_spell::arm64::STATE;
+use hex_state::offsets as off;
 
-const HOST: [u32; 7] = [6, 7, 9, 10, 11, 14, 15];
+const HOST: [u32; 8] = [6, 7, 9, 10, 11, 12, 14, 15];
 const NONE: u8 = 255;
 const V: u8 = 32;
 struct Temps<'a> {
     a: &'a mut Asm,
-    owner: [u8; 7],
+    owner: [u8; 8],
     locked: u8,
 }
 impl Temps<'_> {
@@ -28,7 +29,7 @@ impl Temps<'_> {
         self.owner[k] = NONE;
     }
     fn flush(&mut self) {
-        for k in 0..7 {
+        for k in 0..8 {
             self.spill(k)
         }
     }
@@ -39,7 +40,7 @@ impl Temps<'_> {
         if id == STATE as u8 {
             return 17;
         }
-        let range = if id >= V { 5..7 } else { 0..5 };
+        let range = if id >= V { 6..8 } else { 0..6 };
         let k = if let Some(k) = self.owner.iter().position(|&r| r == id) {
             k
         } else {
@@ -258,6 +259,10 @@ impl Temps<'_> {
         } else if w & 0x1f800000 == 0x12800000 {
             let keep = w >> 29 & 3 == 3;
             self.field(&mut w, 0, false, keep);
+        } else if w & 0x1f800000 == 0x12000000 {
+            // Logical immediate (ORR/AND/EOR/ANDS #imm): only Rn and Rd are registers.
+            self.field(&mut w, 5, false, true);
+            self.field(&mut w, 0, false, false);
         } else {
             let merge = w & 0xffc00000 == 0xb3400000;
             self.field(&mut w, 5, false, true);
@@ -279,7 +284,7 @@ fn target(k: usize, w: u32) -> usize {
 pub(super) fn emit(a: &mut Asm, words: &[u32], returns_target: bool) {
     let mut t = Temps {
         a,
-        owner: [NONE; 7],
+        owner: [NONE; 8],
         locked: 0,
     };
     let mut labels = Vec::new();

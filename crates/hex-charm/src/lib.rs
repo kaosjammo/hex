@@ -27,8 +27,19 @@ pub struct CharmConfig {
     pub escape_tso: bool,
     /// v2 diagnostics only. Ordinary guest accesses lose TSO ordering.
     pub v2_diag_no_barriers: bool,
+    /// Host supports Armv8.3-A LRCPC (LDAPR/LDAPRB/LDAPRH).
+    pub has_lrcpc: bool,
+    /// Host supports Armv8.1-A LSE atomics.
+    pub has_lse: bool,
+    /// Host supports Armv8.4-A LSE2 (unaligned LDAPR/STLR without alignment faults).
+    pub has_lse2: bool,
+    /// On Windows ARM64EC, x18 holds GuestState.gs_base (TEB).
+    pub gs_is_x18: bool,
     pub max_trace_blocks: usize,
     pub max_trace_insns: usize,
+    /// Page-aligned base anchor held in `x11` during RUNE v2 execution (0 = disabled).
+    /// Any guest address within ±16 MiB materializes in 1–2 instructions via `add/sub x11, #hi, lsl #12`.
+    pub img_anchor: u64,
     /// AOT only. Preferred image base and SizeOfImage in bytes.
     pub reloc_range: Option<(u64, u32)>,
 }
@@ -40,8 +51,13 @@ impl Default for CharmConfig {
             trace_fusion: true,
             escape_tso: false,
             v2_diag_no_barriers: false,
+            has_lrcpc: false,
+            has_lse: false,
+            has_lse2: false,
+            gs_is_x18: false,
             max_trace_blocks: 8,
             max_trace_insns: 128,
+            img_anchor: 0,
             reloc_range: None,
         }
     }
@@ -63,6 +79,8 @@ pub struct CompiledCharm {
     pub guest_len: usize,
     pub guest_ranges: Vec<(u64, usize)>,
     pub code: Vec<u32>,
+    /// Byte offset inside `code` where cold footers begin (`code.len() * 4` when unsplit).
+    pub cold_offset: usize,
     pub relocs: Vec<VaReloc>,
     /// Static final exit. Side exits and early traps report through GuestState.
     pub exit_kind: ExitKind,
@@ -70,7 +88,11 @@ pub struct CompiledCharm {
     /// Sorted byte offsets for instructions with host code. Elided jumps and
     /// other zero-word instructions still contribute to guest_ranges.
     pub insn_map: Vec<(u32, u64, u8)>,
+    /// Optional fault-time flag reconstruction recipes keyed by `insn_map` host_offset.
+    pub flag_recipes: Vec<(u32, hex_state::FlagRecipe)>,
     pub link_sites: Vec<LinkSite>,
+    /// Secondary canonical entry points `(guest_rip, gate_offset_bytes, direct_offset_bytes)` inside this region.
+    pub alt_entries: Vec<(u64, u32, u32)>,
     /// For a fault in guest code, copy X[pins[g]] into gpr[g] for non-zero
     /// entries before recovery. This map is invariant across all trace joins.
     pub pins: [u8; 16],
@@ -112,11 +134,14 @@ pub fn compile_trace(
         guest_len: 0,
         guest_ranges: Vec::new(),
         code: Vec::new(),
+        cold_offset: 0,
         relocs: Vec::new(),
         exit_kind: ExitKind::Continue,
         unimplemented_rip: t.unsupported,
         insn_map: Vec::new(),
+        flag_recipes: Vec::new(),
         link_sites: Vec::new(),
+        alt_entries: Vec::new(),
         pins,
         block_count: t.blocks,
     };

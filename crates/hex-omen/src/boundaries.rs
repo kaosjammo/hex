@@ -51,7 +51,7 @@ fn install(
 }
 fn run(s: &mut GuestState, c: &Ibc) {
     let e = ward::lookup(s.rip).unwrap();
-    unsafe { v2::hex_v2_enter(s, e.host_start + 4, c.ptr()) }
+    unsafe { v2::hex_v2_enter(s, e.host_start + 4, c.ptr(), 0) }
 }
 fn snapshot(
     entries: &[CompiledEntry],
@@ -102,9 +102,13 @@ pub fn check(
     if mode == 6 || mode == 7 {
         let dest = ward::lookup(target).unwrap();
         if mode == 6 {
-            let other = target + 1;
-            assert_eq!(v2::index(target), v2::index(other));
-            ibc.fill(other, entries[1].host_start);
+            // Fill BOTH ways of the 2-way IBC set with colliding keys so `target` misses IBC.
+            let other1 = target ^ (1 << 28);
+            let other2 = target ^ (1 << 29);
+            assert_eq!(v2::index(target), v2::index(other1));
+            assert_eq!(v2::index(target), v2::index(other2));
+            ibc.fill(other1, entries[1].host_start);
+            ibc.fill(other2, entries[1].host_start);
         } else {
             let mut stale = bytes[4..].to_vec();
             stale[1] ^= 1;

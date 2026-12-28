@@ -1,12 +1,175 @@
 //! Bounded decoding. Prefer fall-through at conditionals and follow direct
 //! jumps. Resolve both edges after discovery so forward joins work too.
 use crate::CharmConfig;
-use alloc::{collections::BTreeMap, vec::Vec};
+use crate::liveness::SmallArr;
+use alloc::vec::Vec;
 use hex_spell::arm64::Asm;
 use iced_x86::{Decoder, DecoderOptions, Instruction as I, Mnemonic::*};
 
+/// Compact stack-backed growable list (zero heap alloc for `<= N` elements).
+pub(crate) struct StackVec<T: Copy, const N: usize> {
+    buf: [core::mem::MaybeUninit<T>; N],
+    len: usize,
+    heap: Vec<T>,
+}
+
+impl<T: Copy, const N: usize> Default for StackVec<T, N> {
+    #[inline]
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl<T: Copy, const N: usize> StackVec<T, N> {
+    #[inline]
+    pub(crate) fn new() -> Self {
+        Self {
+            buf: [const { core::mem::MaybeUninit::uninit() }; N],
+            len: 0,
+            heap: Vec::new(),
+        }
+    }
+    #[inline]
+    pub(crate) fn push(&mut self, v: T) {
+        if self.heap.is_empty() {
+            if self.len < N {
+                self.buf[self.len].write(v);
+                self.len += 1;
+            } else {
+                let cur = unsafe {
+                    core::slice::from_raw_parts(self.buf.as_ptr().cast::<T>(), self.len)
+                };
+                self.heap.reserve(N * 2);
+                self.heap.extend_from_slice(cur);
+                self.heap.push(v);
+            }
+        } else {
+            self.heap.push(v);
+        }
+    }
+    #[inline]
+    pub(crate) fn as_slice(&self) -> &[T] {
+        if self.heap.is_empty() {
+            unsafe { core::slice::from_raw_parts(self.buf.as_ptr().cast::<T>(), self.len) }
+        } else {
+            &self.heap
+        }
+    }
+    #[inline]
+    pub(crate) fn as_mut_slice(&mut self) -> &mut [T] {
+        if self.heap.is_empty() {
+            unsafe { core::slice::from_raw_parts_mut(self.buf.as_mut_ptr().cast::<T>(), self.len) }
+        } else {
+            &mut self.heap
+        }
+    }
+}
+
+impl<T: Copy, const N: usize> core::ops::Deref for StackVec<T, N> {
+    type Target = [T];
+    #[inline]
+    fn deref(&self) -> &[T] {
+        self.as_slice()
+    }
+}
+
+impl<T: Copy, const N: usize> core::ops::DerefMut for StackVec<T, N> {
+    #[inline]
+    fn deref_mut(&mut self) -> &mut [T] {
+        self.as_mut_slice()
+    }
+}
+
 pub(crate) fn conditional(i: &I) -> bool {
     i.is_jcc_short_or_near() || matches!(i.mnemonic(), Jrcxz | Jecxz | Loop | Loope | Loopne)
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum InlinedRet {
+    /// Read-only inlined leaf with balanced RSP: `[rsp]` cannot have been overwritten.
+    Unchecked { ret_ip: u64, needs_pop: bool },
+    /// Memory-writing inlined leaf with balanced RSP: verify popped `[rsp] == ret_ip`.
+    Checked { ret_ip: u64 },
+}
+
+impl InlinedRet {
+    pub(crate) fn ret_ip(self) -> u64 {
+        match self {
+            Self::Unchecked { ret_ip, .. } | Self::Checked { ret_ip } => ret_ip,
+        }
+    }
+}
+
+/// Compact flat map for intra-region RIP -> insn index lookup (avg ~14 entries).
+/// Tracks `[min_ip, max_ip]` so strictly increasing sequential decodes skip linear scans in O(1).
+pub(crate) struct LabelMap {
+    entries: Vec<(u64, usize)>,
+    min_ip: u64,
+    max_ip: u64,
+}
+
+impl Default for LabelMap {
+    #[inline]
+    fn default() -> Self {
+        Self {
+            entries: Vec::new(),
+            min_ip: u64::MAX,
+            max_ip: 0,
+        }
+    }
+}
+
+impl LabelMap {
+    #[inline]
+    pub fn with_capacity(cap: usize) -> Self {
+        Self {
+            entries: Vec::with_capacity(cap),
+            min_ip: u64::MAX,
+            max_ip: 0,
+        }
+    }
+    #[inline]
+    pub fn contains_key(&self, k: &u64) -> bool {
+        let key = *k;
+        if key < self.min_ip || key > self.max_ip {
+            return false;
+        }
+        self.entries.iter().any(|&(rip, _)| rip == key)
+    }
+    #[inline]
+    pub fn get(&self, k: &u64) -> Option<&usize> {
+        let key = *k;
+        if key < self.min_ip || key > self.max_ip {
+            return None;
+        }
+        self.entries.iter().find(|&&(rip, _)| rip == key).map(|(_, idx)| idx)
+    }
+    #[inline]
+    pub fn insert(&mut self, k: u64, v: usize) {
+        if k >= self.min_ip && k <= self.max_ip {
+            if let Some(entry) = self.entries.iter_mut().find(|(rip, _)| *rip == k) {
+                entry.1 = v;
+                return;
+            }
+        }
+        self.insert_new(k, v);
+    }
+    #[inline]
+    pub fn insert_new(&mut self, k: u64, v: usize) {
+        if k < self.min_ip {
+            self.min_ip = k;
+        }
+        if k > self.max_ip {
+            self.max_ip = k;
+        }
+        self.entries.push((k, v));
+    }
+    #[inline]
+    pub fn clear(&mut self) {
+        self.entries.clear();
+        self.min_ip = u64::MAX;
+        self.max_ip = 0;
+    }
 }
 
 #[derive(Default)]
@@ -15,7 +178,524 @@ pub(crate) struct Trace {
     pub unsupported: Option<u64>,
     pub written: u16,
     pub blocks: usize,
-    pub labels: BTreeMap<u64, usize>,
+    pub labels: LabelMap,
+    /// Explicit intra-region branch target index per instruction (used by `decode_region`).
+    pub target_idx: Vec<Option<usize>>,
+    /// Explicit intra-region fall-through index per instruction (used by `decode_region`).
+    pub fall_idx: Vec<Option<usize>>,
+    /// If `insns[k]` is the first instruction of an inlined leaf that requires pushing `ret_ip`,
+    /// holds `Some((call_ip, call_len, ret_ip))`.
+    pub leaf_entry_push: Vec<Option<(u64, u8, u64)>>,
+    /// If `insns[k]` is a `RET` inside an inlined leaf, holds its inlined return mode.
+    pub inlined_ret: Vec<Option<InlinedRet>>,
+    /// Direct external exit targets whose live-in flag mask was proven narrower than ALL.
+    pub exit_live: Vec<(u64, u32)>,
+    /// Resolved read-only IAT `call [rip+disp]` targets (keyed by call IP) for liveness peeking.
+    pub ro_call_targets: Vec<(u64, u64)>,
+    /// Extra guest byte ranges read during target-peek (must be tracked for SMC invalidation).
+    pub peek_ranges: Vec<(u64, usize)>,
+    /// True if any instruction in the trace writes arithmetic flags.
+    pub has_flag_writer: bool,
+    /// True if any instruction in the trace is an IP-relative indirect `CALL [rip+disp]`.
+    pub has_ro_call: bool,
+    /// True if the region has zero internal branch targets and every fall-through is sequential.
+    pub is_linear: bool,
+}
+
+impl Trace {
+    #[inline]
+    pub fn exit_live_of(&self, ip: u64) -> u32 {
+        for &(k, v) in &self.exit_live {
+            if k == ip {
+                return v;
+            }
+        }
+        crate::liveness::ALL
+    }
+    #[inline]
+    pub fn ro_call_target_of(&self, ip: u64) -> Option<u64> {
+        for &(k, v) in &self.ro_call_targets {
+            if k == ip {
+                return Some(v);
+            }
+        }
+        None
+    }
+}
+
+fn leaf_writes_memory(i: &I) -> bool {
+    if i.is_string_instruction() || i.is_stack_instruction() {
+        return true;
+    }
+    if matches!(i.mnemonic(), Xchg | Xadd | Cmpxchg | Cmpxchg8b | Cmpxchg16b) {
+        return true;
+    }
+    if i.op0_kind() == iced_x86::OpKind::Memory && !matches!(i.mnemonic(), Cmp | Test | Bt | Comiss | Comisd | Ucomiss | Ucomisd) {
+        return true;
+    }
+    false
+}
+
+fn leaf_touches_rsp(i: &I) -> bool {
+    use iced_x86::{OpKind, Register};
+    if i.is_stack_instruction() || i.mnemonic() == Leave {
+        return true;
+    }
+    for op in 0..i.op_count() {
+        match i.op_kind(op) {
+            OpKind::Register if i.op_register(op).full_register() == Register::RSP => return true,
+            OpKind::Memory
+                if i.memory_base().full_register() == Register::RSP
+                    || i.memory_index().full_register() == Register::RSP =>
+            {
+                return true;
+            }
+            _ => {}
+        }
+    }
+    false
+}
+
+/// Fast preflight check for the ~95% of ordinary x86-64 instructions that RUNE v2 / SPELL
+/// always supports, avoiding full Tier-0 `probe.lift(&i)` codegen during `decode_region`.
+/// Returns `Some(ends_block)` if definitely supported, or `None` to fall back to `probe.lift(&i)`.
+#[inline(always)]
+fn fast_preflight(i: &I) -> Option<bool> {
+    use iced_x86::{OpKind, Register as R};
+    if i.is_invalid()
+        || i.has_lock_prefix()
+        || i.has_rep_prefix()
+        || i.has_repne_prefix()
+        || i.segment_prefix() != R::None
+    {
+        return None;
+    }
+    if i.is_jcc_short_or_near() || i.is_jmp_short_or_near() {
+        return Some(true);
+    }
+    let m = i.mnemonic();
+    match m {
+        Nop | Fnop | Endbr64 | Endbr32 | Pause | Prefetchw | Prefetchnta | Prefetcht0
+        | Prefetcht1 | Prefetcht2 => return Some(false),
+        Ret if i.op_count() == 0 => return Some(true),
+        Call if i.op0_kind() == OpKind::NearBranch64 => return Some(true),
+        Call | Jmp
+            if i.op_count() == 1
+                && hex_spell::width(i, 0) == 64
+                && ((i.op0_kind() == OpKind::Register && i.op0_register().is_gpr64())
+                    || i.op0_kind() == OpKind::Memory) =>
+        {
+            return Some(true);
+        }
+        Push | Pop
+            if i.stack_pointer_increment().unsigned_abs() == 8
+                && i.op0_kind() == OpKind::Register
+                && i.op0_register().is_gpr64() =>
+        {
+            return Some(false);
+        }
+        Leave if i.code() != iced_x86::Code::Leavew => return Some(false),
+        Cbw | Cwde | Cdqe | Cwd | Cdq | Cqo => return Some(false),
+        Mov | Movzx | Movsx | Movsxd | Lea | Add | Sub | Inc | Dec | Cmp | Test | And | Or
+        | Xor | Neg | Not | Adc | Sbb | Shl | Sal | Shr | Sar | Rol | Ror | Bt | Bswap
+        | Cmovb | Cmovae | Cmova | Cmovbe | Cmove | Cmovne | Cmovo | Cmovno | Cmovs | Cmovns
+        | Cmovp | Cmovnp | Cmovl | Cmovge | Cmovle | Cmovg | Setb | Setae | Seta | Setbe
+        | Sete | Setne | Seto | Setno | Sets | Setns | Setp | Setnp | Setl | Setge | Setle
+        | Setg => {
+            let w0 = hex_spell::width(i, 0);
+            if !matches!(w0, 8 | 16 | 32 | 64) {
+                return None;
+            }
+            for op in 0..i.op_count() {
+                match i.op_kind(op) {
+                    OpKind::Register if i.op_register(op).is_gpr() => {}
+                    OpKind::Memory
+                        if !i.memory_base().is_gpr16() && !i.memory_index().is_gpr16() => {}
+                    OpKind::Immediate8
+                    | OpKind::Immediate8_2nd
+                    | OpKind::Immediate16
+                    | OpKind::Immediate32
+                    | OpKind::Immediate64
+                    | OpKind::Immediate8to16
+                    | OpKind::Immediate8to32
+                    | OpKind::Immediate8to64
+                    | OpKind::Immediate32to64 => {}
+                    _ => return None,
+                }
+            }
+            if m == Lea && !matches!(w0, 16 | 32 | 64) {
+                return None;
+            }
+            if m == Bt && !matches!(w0, 32 | 64) {
+                return None;
+            }
+            if m == Bswap && !matches!(w0, 32 | 64) {
+                return None;
+            }
+            if matches!(m, Movzx | Movsx | Movsxd)
+                && !(matches!(w0, 16 | 32 | 64)
+                    && matches!(hex_spell::width(i, 1), 8 | 16 | 32))
+            {
+                return None;
+            }
+            return Some(false);
+        }
+        _ => {}
+    }
+    None
+}
+
+/// Check if an instruction is a pure `sub rsp, imm` or `add rsp, imm` frame adjustment.
+fn leaf_rsp_adjust(i: &I) -> Option<i64> {
+    use iced_x86::{OpKind, Register};
+    if matches!(i.mnemonic(), Add | Sub)
+        && i.op0_kind() == OpKind::Register
+        && i.op0_register() == Register::RSP
+        && let Ok(imm) = i.try_immediate(1)
+    {
+        let v = imm as i64;
+        return Some(if i.mnemonic() == Sub { -v } else { v });
+    }
+    None
+}
+
+/// Try to decode a small leaf function (`<= 14` insns in Tier 1, `<= 24` insns with memory writes
+/// & balanced `push`/`pop` in Tier 2), straight-line with optional cold conditional side-exits or
+/// a single forward-branch fast epilogue like `_Query_perf_frequency`, ending in plain `RET`.
+/// Returns `(insns, needs_push, wrote_mem, fast_taken_idx)`.
+fn try_decode_leaf(
+    callee_ip: u64,
+    allow_mem_write: bool,
+    probe: &mut Asm,
+    read: &mut impl FnMut(u64, &mut [u8]) -> usize,
+) -> Option<(Vec<I>, bool, bool, Option<usize>)> {
+    let mut leaf = Vec::new();
+    let mut ip = callee_ip;
+    let mut bytes = [0u8; 15];
+    let mut lbuf = [0u8; 64];
+    let mut has_may_fault_or_exit = false;
+    let mut wrote_mem = false;
+    let mut rsp_delta: i64 = 0;
+    let mut fast_taken_idx: Option<usize> = None;
+    let max_len = if allow_mem_write { 12 } else { 14 };
+    let mut step = 0usize;
+    let mut i = I::default();
+    while step < max_len {
+        let lbase = ip;
+        let llen = read(ip, &mut lbuf).min(lbuf.len());
+        if llen == 0 {
+            return None;
+        }
+        let mut dec = Decoder::with_ip(64, &lbuf[..llen], lbase, DecoderOptions::NONE);
+        let partial = llen < lbuf.len();
+        while step < max_len {
+            if ip < lbase || ip >= lbase + llen as u64 {
+                break;
+            }
+            let off = (ip - lbase) as usize;
+            if !partial && llen - off < 15 {
+                break;
+            }
+            if dec.ip() != ip {
+                let _ = dec.set_position(off);
+                dec.set_ip(ip);
+            }
+            dec.decode_out(&mut i);
+            step += 1;
+            if i.is_invalid() || i.has_lock_prefix() {
+                return None;
+            }
+            if fast_preflight(&i).is_none() {
+                probe.code.clear();
+                if probe.lift(&i).is_err() {
+                    return None;
+                }
+            }
+            if i.mnemonic() == Ret && i.op_count() == 0 {
+                if rsp_delta != 0 {
+                    return None;
+                }
+                let main_ret_end = i.next_ip();
+                leaf.push(i);
+                // Multi-RET read-only leaf epilogue (e.g. `cmp; jne L; mov al, 1; ret; L: xor al, al; ret`):
+                // If an earlier Jcc jumped right after this RET to a tiny <=4-insn read-only RET epilogue,
+                // include it so both return arms inline seamlessly with zero CALL/RET overhead!
+                if !allow_mem_write && fast_taken_idx.is_none() {
+                    let mut alt_tgt: Option<u64> = None;
+                    let mut multi = false;
+                    for li in &leaf {
+                        if li.is_jcc_short_or_near() {
+                            let t = li.near_branch_target();
+                            if t >= main_ret_end && t <= main_ret_end + 16 {
+                                match alt_tgt {
+                                    None => alt_tgt = Some(t),
+                                    Some(prev) if prev == t => {}
+                                    _ => multi = true,
+                                }
+                            }
+                        }
+                    }
+                    if !multi && let Some(mut eip) = alt_tgt {
+                        let mut epi = Vec::new();
+                        let mut epi_ok = false;
+                        for _ in 0..4 {
+                            let ec = read(eip, &mut bytes).min(bytes.len());
+                            if ec == 0 {
+                                break;
+                            }
+                            let ei = Decoder::with_ip(64, &bytes[..ec], eip, DecoderOptions::NONE)
+                                .decode();
+                            if ei.is_invalid() || ei.has_lock_prefix() {
+                                break;
+                            }
+                            if fast_preflight(&ei).is_none() {
+                                probe.code.clear();
+                                if probe.lift(&ei).is_err() {
+                                    break;
+                                }
+                            }
+                            if ei.mnemonic() == Ret && ei.op_count() == 0 {
+                                epi.push(ei);
+                                epi_ok = true;
+                                break;
+                            }
+                            if leaf_touches_rsp(&ei)
+                                || leaf_writes_memory(&ei)
+                                || ei.flow_control() != iced_x86::FlowControl::Next
+                            {
+                                break;
+                            }
+                            if crate::liveness::may_fault(&ei) {
+                                has_may_fault_or_exit = true;
+                            }
+                            epi.push(ei);
+                            eip = ei.next_ip();
+                        }
+                        if epi_ok {
+                            leaf.extend(epi);
+                        }
+                    }
+                }
+                return Some((leaf, has_may_fault_or_exit || wrote_mem, wrote_mem, fast_taken_idx));
+            }
+            if let Some(d) = leaf_rsp_adjust(&i) {
+                rsp_delta = rsp_delta.checked_add(d)?;
+                has_may_fault_or_exit = true;
+                leaf.push(i);
+                ip = i.next_ip();
+                continue;
+            }
+            if allow_mem_write
+                && matches!(i.mnemonic(), Push | Pop)
+                && i.stack_pointer_increment().unsigned_abs() == 8
+                && i.op0_kind() == iced_x86::OpKind::Register
+                && i.op0_register() != iced_x86::Register::RSP
+            {
+                rsp_delta = rsp_delta.checked_add(i.stack_pointer_increment() as i64)?;
+                has_may_fault_or_exit = true;
+                wrote_mem = true;
+                leaf.push(i);
+                ip = i.next_ip();
+                continue;
+            }
+            let touches_rsp = leaf_touches_rsp(&i);
+            let writes_mem = leaf_writes_memory(&i);
+            if touches_rsp {
+                // In Tier 2, allow `[rsp + disp]` memory operands (non-stack-modifying), reject RSP writes.
+                let only_rsp_mem = allow_mem_write
+                    && !i.is_stack_instruction()
+                    && i.mnemonic() != Leave
+                    && !(i.op0_kind() == iced_x86::OpKind::Register
+                        && i.op0_register().full_register() == iced_x86::Register::RSP)
+                    && i.flow_control() == iced_x86::FlowControl::Next;
+                if !only_rsp_mem {
+                    return None;
+                }
+                has_may_fault_or_exit = true;
+            }
+            if writes_mem {
+                if !allow_mem_write || i.is_string_instruction() {
+                    return None;
+                }
+                wrote_mem = true;
+                has_may_fault_or_exit = true;
+            }
+            if conditional(&i) {
+                let tgt = i.near_branch_target();
+                if tgt >= callee_ip && tgt <= i.ip() {
+                    return None;
+                }
+                has_may_fault_or_exit = true;
+                let fwd = tgt.wrapping_sub(i.ip());
+                if fast_taken_idx.is_none() && i.is_jcc_short_or_near() && fwd > 0 && fwd <= 64 {
+                    let mut epi_ok = false;
+                    let mut eip = tgt;
+                    let mut erd = rsp_delta;
+                    for _ in 0..5 {
+                        let ec = read(eip, &mut bytes).min(bytes.len());
+                        if ec == 0 {
+                            break;
+                        }
+                        let ei = Decoder::with_ip(64, &bytes[..ec], eip, DecoderOptions::NONE).decode();
+                        if ei.is_invalid() || ei.has_lock_prefix() {
+                            break;
+                        }
+                        if ei.mnemonic() == Ret && ei.op_count() == 0 {
+                            epi_ok = erd == 0;
+                            break;
+                        }
+                        if let Some(d) = leaf_rsp_adjust(&ei) {
+                            erd += d;
+                            eip = ei.next_ip();
+                            continue;
+                        }
+                        if allow_mem_write
+                            && ei.mnemonic() == Pop
+                            && ei.stack_pointer_increment() == 8
+                            && ei.op0_kind() == iced_x86::OpKind::Register
+                            && ei.op0_register() != iced_x86::Register::RSP
+                        {
+                            erd += 8;
+                            eip = ei.next_ip();
+                            continue;
+                        }
+                        if leaf_touches_rsp(&ei)
+                            || leaf_writes_memory(&ei)
+                            || ei.flow_control() != iced_x86::FlowControl::Next
+                        {
+                            break;
+                        }
+                        eip = ei.next_ip();
+                    }
+                    if epi_ok {
+                        let mut fall_is_cold = false;
+                        let mut fip = i.next_ip();
+                        for _ in 0..4 {
+                            if fip == tgt {
+                                break;
+                            }
+                            let fc = read(fip, &mut bytes).min(bytes.len());
+                            if fc == 0 {
+                                fall_is_cold = true;
+                                break;
+                            }
+                            let fi = Decoder::with_ip(64, &bytes[..fc], fip, DecoderOptions::NONE).decode();
+                            if fi.is_invalid()
+                                || fi.mnemonic() == Call
+                                || leaf_touches_rsp(&fi)
+                                || leaf_writes_memory(&fi)
+                            {
+                                fall_is_cold = true;
+                                break;
+                            }
+                            fip = fi.next_ip();
+                        }
+                        if fall_is_cold {
+                            fast_taken_idx = Some(leaf.len());
+                            leaf.push(i);
+                            ip = tgt;
+                            continue;
+                        }
+                    }
+                }
+                leaf.push(i);
+                ip = i.next_ip();
+                continue;
+            }
+            if i.flow_control() != iced_x86::FlowControl::Next {
+                return None;
+            }
+            if crate::liveness::may_fault(&i) {
+                has_may_fault_or_exit = true;
+            }
+            leaf.push(i);
+            ip = i.next_ip();
+        }
+    }
+    None
+}
+
+/// Try to decode a tiny straight-line pre-EC wrapper (`<= 6` insns, e.g. `_Query_perf_counter`:
+/// `sub rsp, 0x28; lea rcx, [rsp+0x30]; call [ro_iat -> EC]`).
+/// Returns the instruction sequence ending in the indirect RO IAT `CALL` if it targets an EC function.
+fn try_decode_pre_ec_wrapper(
+    callee_ip: u64,
+    probe: &mut Asm,
+    read: &mut impl FnMut(u64, &mut [u8]) -> usize,
+    is_readonly: &mut impl FnMut(u64) -> bool,
+    is_ec: &mut impl FnMut(u64) -> bool,
+) -> Option<Vec<I>> {
+    let mut seq = Vec::new();
+    let mut ip = callee_ip;
+    let mut bytes = [0u8; 15];
+    let mut ptr_bytes = [0u8; 8];
+    for _ in 0..6 {
+        let count = read(ip, &mut bytes).min(bytes.len());
+        if count == 0 {
+            return None;
+        }
+        let i = Decoder::with_ip(64, &bytes[..count], ip, DecoderOptions::NONE).decode();
+        if i.is_invalid() || i.has_lock_prefix() {
+            return None;
+        }
+        if fast_preflight(&i).is_none() {
+            probe.code.clear();
+            if probe.lift(&i).is_err() {
+                return None;
+            }
+        }
+        if i.mnemonic() == Call
+            && i.op0_kind() == iced_x86::OpKind::Memory
+            && i.is_ip_rel_memory_operand()
+            && hex_spell::width(&i, 0) == 64
+        {
+            let iat = i.memory_displacement64();
+            if is_readonly(iat) && read(iat, &mut ptr_bytes) == 8 {
+                let mut tgt = u64::from_le_bytes(ptr_bytes);
+                if tgt != 0 {
+                    for _ in 0..3 {
+                        if is_ec(tgt) {
+                            break;
+                        }
+                        let n = read(tgt, &mut bytes);
+                        if n < 2 {
+                            break;
+                        }
+                        let ji = Decoder::with_ip(64, &bytes[..n], tgt, DecoderOptions::NONE).decode();
+                        if ji.mnemonic() == Jmp
+                            && ji.op0_kind() == iced_x86::OpKind::Memory
+                            && ji.is_ip_rel_memory_operand()
+                            && hex_spell::width(&ji, 0) == 64
+                        {
+                            let iat2 = ji.memory_displacement64();
+                            if is_readonly(iat2) && read(iat2, &mut ptr_bytes) == 8 {
+                                let nt = u64::from_le_bytes(ptr_bytes);
+                                if nt != 0 {
+                                    tgt = nt;
+                                    continue;
+                                }
+                            }
+                        } else if ji.is_jmp_short_or_near() {
+                            tgt = ji.near_branch_target();
+                            continue;
+                        }
+                        break;
+                    }
+                    if is_ec(tgt) {
+                        seq.push(i);
+                        return Some(seq);
+                    }
+                }
+            }
+            return None;
+        }
+        if i.flow_control() != iced_x86::FlowControl::Next || i.is_string_instruction() {
+            return None;
+        }
+        seq.push(i);
+        ip = i.next_ip();
+    }
+    None
 }
 
 impl Trace {
@@ -39,6 +719,7 @@ impl Trace {
                 break;
             }
             let i = Decoder::with_ip(64, &bytes[..count], ip, DecoderOptions::NONE).decode();
+            trace.has_flag_writer |= crate::liveness::writes(&i) != 0;
             trace.blocks += usize::from(new_block);
             trace.labels.insert(ip, trace.insns.len());
             trace.insns.push(i);
@@ -63,35 +744,685 @@ impl Trace {
         if !cfg.trace_fusion {
             trace.labels.clear();
         }
+        trace.build_edges_from_labels();
         trace
+    }
+
+    fn build_edges_from_labels(&mut self) {
+        let n = self.insns.len();
+        self.target_idx = alloc::vec![None; n];
+        self.fall_idx = alloc::vec![None; n];
+        self.leaf_entry_push = alloc::vec![None; n];
+        self.inlined_ret = alloc::vec![None; n];
+        for (k, i) in self.insns.iter().enumerate() {
+            if conditional(i) || i.is_jmp_short_or_near() {
+                self.target_idx[k] = self.labels.get(&i.near_branch_target()).copied();
+            }
+            if !i.is_jmp_short_or_near()
+                && (conditional(i) || i.flow_control() == iced_x86::FlowControl::Next)
+            {
+                let next_ip = i.next_ip();
+                self.fall_idx[k] = if k + 1 < n && self.insns[k + 1].ip() == next_ip {
+                    Some(k + 1)
+                } else {
+                    self.labels.get(&next_ip).copied()
+                };
+            }
+        }
+    }
+
+    /// Multi-block CFG region decoder for RUNE v2 with small read-only leaf CALL inlining
+    /// and tiny pre-EC wrapper inlining.
+    pub fn decode_region(
+        start_ip: u64,
+        cfg: CharmConfig,
+        mut read: impl FnMut(u64, &mut [u8]) -> usize,
+        mut is_readonly: impl FnMut(u64) -> bool,
+        mut is_ec: impl FnMut(u64) -> bool,
+        mut is_compiled: impl FnMut(u64) -> bool,
+    ) -> Self {
+        if !cfg.trace_fusion || cfg.max_trace_blocks <= 1 {
+            return Self::decode(start_ip, cfg, read);
+        }
+        let mut trace = Self {
+            insns: Vec::with_capacity(24),
+            labels: LabelMap::with_capacity(24),
+            leaf_entry_push: Vec::with_capacity(24),
+            inlined_ret: Vec::with_capacity(24),
+            ..Self::default()
+        };
+        let mut probe = Asm::default();
+        let mut queue = [0u64; 16];
+        let mut q_head = 0usize;
+        let mut q_tail = 1usize;
+        queue[0] = start_ip;
+        let max_insns = cfg.max_trace_insns.min(256);
+        let max_blocks = cfg.max_trace_blocks;
+        let mut bytes = [0u8; 15];
+        // Persistent 256-byte window across queue pops so forward targets hit the
+        // already-read buffer without re-reading or reconstructing Decoder!
+        let mut blk_buf = [0u8; 256];
+        let mut blk_base: u64;
+        let mut blk_len: usize;
+        let mut inlined_count = 0usize;
+        // Stack-backed temporary vectors (zero heap alloc for <= 64 insns).
+        let mut is_caller_insn = StackVec::<bool, 64>::new();
+        let mut leaf_internal_targets = StackVec::<u16, 64>::new();
+        let mut leaf_cold_fall = StackVec::<bool, 64>::new();
+        let mut i = I::default();
+
+        let mut ip: u64 = 0;
+        let mut new_block = true;
+        let mut need_pop = true;
+        'outer: loop {
+            if need_pop {
+                loop {
+                    if q_head >= q_tail {
+                        break 'outer;
+                    }
+                    let next_ip = queue[q_head & 15];
+                    q_head += 1;
+                    if trace.labels.contains_key(&next_ip)
+                        || (next_ip != start_ip && is_compiled(next_ip))
+                        || trace.blocks >= max_blocks
+                        || trace.insns.len() >= max_insns
+                    {
+                        continue;
+                    }
+                    ip = next_ip;
+                    new_block = true;
+                    need_pop = false;
+                    break;
+                }
+            }
+            blk_base = ip;
+            blk_len = read(ip, &mut blk_buf);
+            if blk_len == 0 {
+                need_pop = true;
+                continue;
+            }
+            let partial = blk_len < blk_buf.len();
+            let mut dec = Decoder::with_ip(64, &blk_buf[..blk_len], blk_base, DecoderOptions::NONE);
+            'win: loop {
+                if need_pop {
+                    loop {
+                        if q_head >= q_tail {
+                            break 'outer;
+                        }
+                        let next_ip = queue[q_head & 15];
+                        q_head += 1;
+                        if trace.labels.contains_key(&next_ip)
+                            || (next_ip != start_ip && is_compiled(next_ip))
+                            || trace.blocks >= max_blocks
+                            || trace.insns.len() >= max_insns
+                        {
+                            continue;
+                        }
+                        ip = next_ip;
+                        new_block = true;
+                        need_pop = false;
+                        break;
+                    }
+                }
+                if trace.insns.len() >= max_insns
+                    || trace.labels.contains_key(&ip)
+                    || (new_block && trace.blocks > max_blocks)
+                {
+                    need_pop = true;
+                    continue 'win;
+                }
+                if ip < blk_base || ip >= blk_base + blk_len as u64 {
+                    continue 'outer;
+                }
+                let off = (ip - blk_base) as usize;
+                if !partial && blk_len - off < 15 {
+                    continue 'outer;
+                }
+                if dec.ip() != ip {
+                    let _ = dec.set_position(off);
+                    dec.set_ip(ip);
+                }
+                dec.decode_out(&mut i);
+                // Allow +1 bonus block past `max_blocks` ONLY when `i` immediately consumes
+                // flags (keeps hardware NZCV live instead of lazy-store + hex_v2_flush_flags!).
+                if new_block
+                    && trace.blocks >= max_blocks
+                    && (i.rflags_read() & crate::liveness::ALL) == 0
+                {
+                    need_pop = true;
+                    continue 'win;
+                }
+                // Stop at already-compiled blocks EXCEPT when `i` immediately consumes flags.
+                if new_block
+                    && ip != start_ip
+                    && is_compiled(ip)
+                    && (i.rflags_read() & crate::liveness::ALL) == 0
+                {
+                    need_pop = true;
+                    continue 'win;
+                }
+                let ends_block = if let Some(eb) = fast_preflight(&i) {
+                    eb
+                } else {
+                    probe.code.clear();
+                    match probe.lift(&i) {
+                        Ok(end) => end.is_some(),
+                        Err(_) => {
+                            if trace.insns.is_empty() {
+                                trace.blocks = 1;
+                                trace.labels.insert_new(ip, 0);
+                                trace.insns.push(i);
+                                trace.leaf_entry_push.push(None);
+                                trace.inlined_ret.push(None);
+                                trace.unsupported = Some(ip);
+                                trace.build_edges_from_labels();
+                                return trace;
+                            }
+                            need_pop = true;
+                            continue 'win;
+                        }
+                    }
+                };
+
+                    // Try small read-only leaf CALL inlining!
+                    let max_inlines = 4;
+                    let inline_headroom = 14;
+                    if i.mnemonic() == Call
+                        && i.op0_kind() == iced_x86::OpKind::NearBranch64
+                        && inlined_count < max_inlines
+                        && trace.insns.len() + inline_headroom < max_insns
+                    {
+                        let callee = i.near_branch_target();
+                        let ret_ip = i.next_ip();
+                        if callee != start_ip
+                            && !trace.labels.contains_key(&callee)
+                            && let Some((leaf, needs_push, wrote_mem, fast_taken)) =
+                                try_decode_leaf(callee, false, &mut probe, &mut read)
+                        {
+                            inlined_count += 1;
+                            trace.blocks += usize::from(new_block);
+                            let leaf_start = trace.insns.len();
+                            trace.labels.insert_new(ip, leaf_start);
+                            let mut local_labels = [(0u64, 0u16); 24];
+                            let ll_len = leaf.len().min(local_labels.len());
+                            for (li, lins) in leaf.iter().take(ll_len).enumerate() {
+                                local_labels[li] = (lins.ip(), (leaf_start + li) as u16);
+                            }
+                            for (li, lins) in leaf.into_iter().enumerate() {
+                                let is_ret = lins.mnemonic() == Ret;
+                                let is_fast_taken = fast_taken == Some(li);
+                                let local_tgt = if is_fast_taken {
+                                    (leaf_start + li + 1) as u16
+                                } else if conditional(&lins) {
+                                    let t_ip = lins.near_branch_target();
+                                    local_labels[..ll_len]
+                                        .iter()
+                                        .find(|&&(rip, _)| rip == t_ip)
+                                        .map_or(u16::MAX, |&(_, idx)| idx)
+                                } else {
+                                    u16::MAX
+                                };
+                                trace.has_flag_writer |= crate::liveness::writes(&lins) != 0;
+                                trace.insns.push(lins);
+                                trace.leaf_entry_push.push(if li == 0 && needs_push {
+                                    Some((i.ip(), i.len() as u8, ret_ip))
+                                } else {
+                                    None
+                                });
+                                trace.inlined_ret.push(if is_ret {
+                                    Some(if wrote_mem {
+                                        InlinedRet::Checked { ret_ip }
+                                    } else {
+                                        InlinedRet::Unchecked {
+                                            ret_ip,
+                                            needs_pop: needs_push,
+                                        }
+                                    })
+                                } else {
+                                    None
+                                });
+                                is_caller_insn.push(false);
+                                leaf_internal_targets.push(local_tgt);
+                                leaf_cold_fall.push(is_fast_taken);
+                            }
+                            // Continue decoding seamlessly at the caller's return address!
+                            new_block = false;
+                            ip = ret_ip;
+                            continue;
+                        } else if callee != start_ip
+                            && !trace.labels.contains_key(&callee)
+                            && let Some(wrapper) = try_decode_pre_ec_wrapper(
+                                callee,
+                                &mut probe,
+                                &mut read,
+                                &mut is_readonly,
+                                &mut is_ec,
+                            )
+                        {
+                            inlined_count += 1;
+                            trace.blocks += usize::from(new_block);
+                            let w_start = trace.insns.len();
+                            trace.labels.insert_new(ip, w_start);
+                            for (wi, wins) in wrapper.into_iter().enumerate() {
+                                trace.has_flag_writer |= crate::liveness::writes(&wins) != 0;
+                                if wins.mnemonic() == Call
+                                    && wins.op0_kind() == iced_x86::OpKind::Memory
+                                    && wins.is_ip_rel_memory_operand()
+                                {
+                                    trace.has_ro_call = true;
+                                }
+                                trace.insns.push(wins);
+                                trace.leaf_entry_push.push(if wi == 0 {
+                                    Some((i.ip(), i.len() as u8, ret_ip))
+                                } else {
+                                    None
+                                });
+                                trace.inlined_ret.push(None);
+                                is_caller_insn.push(false);
+                                leaf_internal_targets.push(u16::MAX);
+                                leaf_cold_fall.push(false);
+                            }
+                            need_pop = true;
+                            continue 'win;
+                        }
+                    }
+
+                    // Tail-duplicate a 1-instruction Jcc at an unconditional JMP target
+                    // (e.g. `cmp $5, %al; jmp 0xb0a00a` where `0xb0a00a` is `jne 0xb0a019`).
+                    if i.is_jmp_short_or_near() {
+                        let tgt = i.near_branch_target();
+                        let ti_opt = if tgt >= blk_base
+                            && tgt < blk_base + blk_len as u64
+                            && (partial || blk_len - (tgt - blk_base) as usize >= 15)
+                        {
+                            let _ = dec.set_position((tgt - blk_base) as usize);
+                            dec.set_ip(tgt);
+                            let mut tmp = I::default();
+                            dec.decode_out(&mut tmp);
+                            Some(tmp)
+                        } else {
+                            let tcnt = read(tgt, &mut bytes).min(bytes.len());
+                            (tcnt > 0).then(|| {
+                                Decoder::with_ip(64, &bytes[..tcnt], tgt, DecoderOptions::NONE)
+                                    .decode()
+                            })
+                        };
+                        if let Some(ti) = ti_opt {
+                            if ti.is_jcc_short_or_near() {
+                                trace.blocks += usize::from(new_block);
+                                trace.labels.insert_new(ip, trace.insns.len());
+                                trace.peek_ranges.push((i.ip(), i.len()));
+                                trace.insns.push(ti);
+                                trace.leaf_entry_push.push(None);
+                                trace.inlined_ret.push(None);
+                                is_caller_insn.push(true);
+                                leaf_internal_targets.push(u16::MAX);
+                                leaf_cold_fall.push(false);
+                                new_block = true;
+                                let jtgt = ti.near_branch_target();
+                                let fwd = jtgt.wrapping_sub(ti.ip());
+                                if fwd > 0
+                                    && fwd <= 64
+                                    && !trace.labels.contains_key(&jtgt)
+                                    && q_tail - q_head < queue.len()
+                                {
+                                    queue[q_tail & 15] = jtgt;
+                                    q_tail += 1;
+                                }
+                                ip = ti.next_ip();
+                                continue 'win;
+                            }
+                        }
+                    }
+
+                    trace.has_flag_writer |= crate::liveness::writes(&i) != 0;
+                    if i.mnemonic() == Call
+                        && i.op0_kind() == iced_x86::OpKind::Memory
+                        && i.is_ip_rel_memory_operand()
+                    {
+                        trace.has_ro_call = true;
+                    }
+                    trace.blocks += usize::from(new_block);
+                    trace.labels.insert_new(ip, trace.insns.len());
+                    trace.insns.push(i);
+                    trace.leaf_entry_push.push(None);
+                    trace.inlined_ret.push(None);
+                    is_caller_insn.push(true);
+                    leaf_internal_targets.push(u16::MAX);
+                    leaf_cold_fall.push(false);
+
+                    new_block = ends_block;
+                    if conditional(&i) {
+                        let tgt = i.near_branch_target();
+                        let fwd = tgt.wrapping_sub(i.ip());
+                        let max_fwd = 64;
+                        if fwd > 0
+                            && fwd <= max_fwd
+                            && !trace.labels.contains_key(&tgt)
+                            && !is_compiled(tgt)
+                            && q_tail - q_head < queue.len()
+                        {
+                            queue[q_tail & 15] = tgt;
+                            q_tail += 1;
+                        }
+                        ip = i.next_ip();
+                    } else if i.is_jmp_short_or_near() {
+                        let tgt = i.near_branch_target();
+                        let dist = (tgt as i64).wrapping_sub(start_ip as i64).abs();
+                        if dist <= 4096 && !is_compiled(tgt) {
+                            ip = tgt;
+                        } else {
+                            need_pop = true;
+                            continue 'win;
+                        }
+                    } else if new_block {
+                        need_pop = true;
+                        continue 'win;
+                    } else {
+                        ip = i.next_ip();
+                    }
+            }
+        }
+
+        // Resolve intra-region CFG edges (`target_idx` and `fall_idx`).
+        let n = trace.insns.len();
+        trace.target_idx = alloc::vec![None; n];
+        trace.fall_idx = alloc::vec![None; n];
+        let mut linear = true;
+        for (k, i) in trace.insns.iter().enumerate() {
+            if let Some(iret) = trace.inlined_ret[k] {
+                let f = trace.labels.get(&iret.ret_ip()).copied();
+                trace.fall_idx[k] = f;
+                if f.is_some_and(|j| j != k + 1) {
+                    linear = false;
+                }
+                continue;
+            }
+            if !is_caller_insn[k] {
+                if i.mnemonic() == Call {
+                    continue;
+                }
+                if conditional(i) {
+                    let lt = leaf_internal_targets[k];
+                    if lt != u16::MAX {
+                        trace.target_idx[k] = Some(lt as usize);
+                        linear = false;
+                    }
+                }
+                if !leaf_cold_fall[k] && k + 1 < n {
+                    trace.fall_idx[k] = Some(k + 1);
+                }
+                continue;
+            }
+            if conditional(i) || i.is_jmp_short_or_near() {
+                let t = trace.labels.get(&i.near_branch_target()).copied();
+                trace.target_idx[k] = t;
+                if t.is_some() {
+                    linear = false;
+                }
+            }
+            if !i.is_jmp_short_or_near()
+                && (conditional(i) || i.flow_control() == iced_x86::FlowControl::Next)
+            {
+                let next_ip = i.next_ip();
+                let f = if k + 1 < n && trace.insns[k + 1].ip() == next_ip {
+                    Some(k + 1)
+                } else {
+                    trace.labels.get(&next_ip).copied()
+                };
+                trace.fall_idx[k] = f;
+                if f.is_some_and(|j| j != k + 1) {
+                    linear = false;
+                }
+            }
+        }
+        trace.is_linear = linear;
+        trace
+    }
+
+    /// Peek up to 10 straight-line instructions at each direct external exit target
+    /// to determine whether incoming arithmetic flags are killed before any read or fault.
+    pub fn peek_exits(
+        &mut self,
+        mut read: impl FnMut(u64, &mut [u8]) -> usize,
+        mut is_readonly: impl FnMut(u64) -> bool,
+        mut is_ec: impl FnMut(u64) -> bool,
+    ) {
+        let mut targets = StackVec::<u64, 16>::new();
+        let push_unique = |targets: &mut StackVec<u64, 16>, ip: u64| {
+            if !targets.as_slice().contains(&ip) {
+                targets.push(ip);
+            }
+        };
+        let mut ptr_bytes = [0u8; 8];
+        let mut jmp_buf = [0u8; 15];
+        for (k, i) in self.insns.iter().enumerate() {
+            if self.unsupported == Some(i.ip()) {
+                continue;
+            }
+            if let Some(iret) = self.inlined_ret[k] {
+                if self.fall_idx[k].is_none() {
+                    push_unique(&mut targets, iret.ret_ip());
+                }
+                continue;
+            }
+            if i.is_jmp_short_or_near() || conditional(i) {
+                if self.target_idx[k].is_none() {
+                    push_unique(&mut targets, i.near_branch_target());
+                }
+            } else if i.mnemonic() == Call && i.op0_kind() == iced_x86::OpKind::NearBranch64 {
+                push_unique(&mut targets, i.near_branch_target());
+            } else if i.mnemonic() == Call
+                && i.op0_kind() == iced_x86::OpKind::Memory
+                && i.is_ip_rel_memory_operand()
+                && hex_spell::width(i, 0) == 64
+            {
+                let iat = i.memory_displacement64();
+                if is_readonly(iat) && read(iat, &mut ptr_bytes) == 8 {
+                    let mut tgt = u64::from_le_bytes(ptr_bytes);
+                    if tgt != 0 {
+                        self.peek_ranges.push((iat, 8));
+                        for _ in 0..3 {
+                            if is_ec(tgt) {
+                                break;
+                            }
+                            let n = read(tgt, &mut jmp_buf);
+                            if n < 2 {
+                                break;
+                            }
+                            let ji = Decoder::with_ip(64, &jmp_buf[..n], tgt, DecoderOptions::NONE)
+                                .decode();
+                            if ji.mnemonic() == Jmp
+                                && ji.op0_kind() == iced_x86::OpKind::Memory
+                                && ji.is_ip_rel_memory_operand()
+                                && hex_spell::width(&ji, 0) == 64
+                            {
+                                let iat2 = ji.memory_displacement64();
+                                if is_readonly(iat2) && read(iat2, &mut ptr_bytes) == 8 {
+                                    let next_tgt = u64::from_le_bytes(ptr_bytes);
+                                    if next_tgt != 0 {
+                                        self.peek_ranges.push((tgt, ji.len()));
+                                        self.peek_ranges.push((iat2, 8));
+                                        tgt = next_tgt;
+                                        continue;
+                                    }
+                                }
+                            } else if ji.is_jmp_short_or_near() {
+                                self.peek_ranges.push((tgt, ji.len()));
+                                tgt = ji.near_branch_target();
+                                continue;
+                            }
+                            break;
+                        }
+                        self.ro_call_targets.push((i.ip(), tgt));
+                        push_unique(&mut targets, tgt);
+                    }
+                }
+            }
+            if !i.is_jmp_short_or_near()
+                && (conditional(i) || i.flow_control() == iced_x86::FlowControl::Next)
+                && self.fall_idx[k].is_none()
+            {
+                push_unique(&mut targets, i.next_ip());
+            }
+        }
+        let mut buf = [0u8; 64];
+        let mut p = I::default();
+        for &tgt in targets.as_slice() {
+            if is_ec(tgt) {
+                // Native ARM64EC functions never observe x86 RFLAGS (`compile_ec_stub` clears lazy_op).
+                self.exit_live.push((tgt, 0));
+                continue;
+            }
+            if !self.has_flag_writer {
+                continue;
+            }
+            let mut cur_ip = tgt;
+            let mut killed = 0u32;
+            let mut needed = 0u32;
+            let mut jumps_followed = 0u8;
+            let mut seg_ranges = [(0u64, 0usize); 2];
+            let mut seg_len = 0usize;
+            'outer: for _ in 0..2 {
+                let n = read(cur_ip, &mut buf);
+                if n == 0 {
+                    needed |= crate::liveness::ALL & !killed;
+                    break;
+                }
+                let mut dec = Decoder::with_ip(64, &buf[..n], cur_ip, DecoderOptions::NONE);
+                let mut consumed = 0usize;
+                for _ in 0..10 {
+                    if !dec.can_decode() {
+                        needed |= crate::liveness::ALL & !killed;
+                        break 'outer;
+                    }
+                    dec.decode_out(&mut p);
+                    if p.is_invalid() {
+                        needed |= crate::liveness::ALL & !killed;
+                        break 'outer;
+                    }
+                    consumed = dec.position();
+                    let r = p.rflags_read() & crate::liveness::ALL;
+                    needed |= r & !killed;
+                    let is_ro_ip_load = p.is_ip_rel_memory_operand()
+                        && (p.op0_kind() != iced_x86::OpKind::Memory
+                            || matches!(p.mnemonic(), Cmp | Test | Bt))
+                        && !p.is_string_instruction()
+                        && is_readonly(p.memory_displacement64());
+                    if crate::liveness::may_fault(&p) && !is_ro_ip_load {
+                        if consumed > 0 && seg_len < 2 {
+                            seg_ranges[seg_len] = (cur_ip, consumed);
+                            seg_len += 1;
+                        }
+                        needed |= crate::liveness::ALL & !killed;
+                        break 'outer;
+                    }
+                    killed |= crate::liveness::kills(&p);
+                    if killed == crate::liveness::ALL {
+                        if consumed > 0 && seg_len < 2 {
+                            seg_ranges[seg_len] = (cur_ip, consumed);
+                            seg_len += 1;
+                        }
+                        break 'outer;
+                    }
+                    if p.is_jmp_short_or_near() && jumps_followed == 0 {
+                        if consumed > 0 && seg_len < 2 {
+                            seg_ranges[seg_len] = (cur_ip, consumed);
+                            seg_len += 1;
+                        }
+                        jumps_followed = 1;
+                        cur_ip = p.near_branch_target();
+                        continue 'outer;
+                    }
+                    if p.flow_control() != iced_x86::FlowControl::Next {
+                        if consumed > 0 && seg_len < 2 {
+                            seg_ranges[seg_len] = (cur_ip, consumed);
+                            seg_len += 1;
+                        }
+                        needed |= crate::liveness::ALL & !killed;
+                        break 'outer;
+                    }
+                }
+                if consumed > 0 && seg_len < 2 {
+                    seg_ranges[seg_len] = (cur_ip, consumed);
+                    seg_len += 1;
+                }
+                needed |= crate::liveness::ALL & !killed;
+                break;
+            }
+            if needed != crate::liveness::ALL && seg_len > 0 {
+                self.exit_live.push((tgt, needed));
+                self.peek_ranges.extend_from_slice(&seg_ranges[..seg_len]);
+            }
+        }
     }
 
     pub fn target(&self, i: &I) -> Option<usize> {
         self.labels.get(&i.near_branch_target()).copied()
     }
 
-    pub fn next(&self, k: usize) -> Option<usize> {
-        if k + 1 < self.insns.len() {
-            Some(k + 1)
-        } else {
-            self.labels.get(&self.insns[k].next_ip()).copied()
-        }
+    pub fn target_of(&self, k: usize) -> Option<usize> {
+        self.target_idx[k]
     }
 
-    pub fn joins(&self) -> Vec<bool> {
-        let mut joins = alloc::vec![false; self.insns.len()];
-        for (k, i) in self.insns.iter().enumerate() {
-            if (conditional(i) || i.is_jmp_short_or_near())
-                && let Some(t) = self.target(i)
-            {
+    pub fn next(&self, k: usize) -> Option<usize> {
+        self.fall_idx[k]
+    }
+
+    pub fn joins(&self) -> SmallArr<bool, 64> {
+        let mut joins = SmallArr::<bool, 64>::filled(false, self.insns.len());
+        if self.is_linear {
+            return joins;
+        }
+        for k in 0..self.insns.len() {
+            if let Some(t) = self.target_idx[k] {
                 joins[t] = true;
             }
-            if k + 1 == self.insns.len()
-                && let Some(t) = self.next(k)
+            if let Some(t) = self.fall_idx[k]
+                && t != k + 1
             {
                 joins[t] = true;
             }
         }
         joins
+    }
+
+    /// Compute `unique_earlier_pred` for every instruction in the region (stack-backed, zero heap alloc).
+    /// `unique_earlier_pred[k] = Some((p, is_taken))` iff `k > 0`, `pred_count[k] == 1`, and `p < k`.
+    pub fn unique_preds(&self) -> SmallArr<Option<(u16, bool)>, 64> {
+        let n = self.insns.len();
+        let mut single = SmallArr::<Option<(u16, bool)>, 64>::filled(None, n);
+        if self.is_linear {
+            for k in 1..n {
+                if self.fall_idx[k - 1] == Some(k) {
+                    single[k] = Some(((k - 1) as u16, false));
+                }
+            }
+            return single;
+        }
+        let mut count = SmallArr::<u8, 64>::filled(0, n);
+        if n > 0 {
+            count[0] = 1; // Region entry itself is an implicit predecessor of insn 0.
+        }
+        for k in 0..n {
+            if let Some(t) = self.target_idx[k] {
+                count[t] = count[t].saturating_add(1);
+                single[t] = Some((k as u16, true));
+            }
+            if let Some(t) = self.fall_idx[k] {
+                count[t] = count[t].saturating_add(1);
+                single[t] = Some((k as u16, false));
+            }
+        }
+        for k in 0..n {
+            if count[k] != 1 {
+                single[k] = None;
+            } else if let Some((p, _)) = single[k]
+                && p as usize >= k
+            {
+                single[k] = None;
+            }
+        }
+        single
     }
 }
