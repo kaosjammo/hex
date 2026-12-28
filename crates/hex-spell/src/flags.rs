@@ -10,6 +10,10 @@ impl Asm {
         self.zero(2);
         self.set(5, EQ);
         self.insert(9, 5, 6, 1);
+        self.parity();
+    }
+    /// Merge parity of x2 into x9 without disturbing NZCV.
+    pub fn parity(&mut self) {
         self.shr(5, 2, 4);
         self.xor(5, 5, 2);
         for shift in [2, 1] {
@@ -20,6 +24,9 @@ impl Asm {
         self.insert(9, 5, 2, 1);
     }
     pub fn arithmetic(&mut self, w: u32, subtract: bool, preserve_cf: bool) {
+        if self.skip_flags {
+            return;
+        }
         self.read_flags(9);
         self.xor(3, 0, 1);
         self.xor(4, 3, 2);
@@ -43,6 +50,9 @@ impl Asm {
         self.write_flags(9)
     }
     pub fn logical(&mut self, w: u32) {
+        if self.skip_flags {
+            return;
+        }
         self.read_flags(9);
         for k in [0, 4, 11] {
             self.insert(9, ZR, k, 1)
@@ -52,6 +62,9 @@ impl Asm {
     }
     /// Return an A64 condition for the immediately following CSEL/CSET.
     pub fn condition(&mut self, c: ConditionCode) -> u32 {
+        if let Some(cond) = self.native_condition.take() {
+            return cond;
+        }
         let cc = c as u32 - 1;
         self.read_flags(9);
         match cc / 2 {

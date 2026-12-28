@@ -16,6 +16,12 @@ mod cpu;
 #[macro_use]
 mod runtime;
 #[cfg(target_arch = "arm64ec")]
+mod config;
+#[cfg(target_arch = "arm64ec")]
 mod dispatch;
+#[cfg(target_arch = "arm64ec")]
+mod pack;
+#[cfg(target_arch = "arm64ec")]
+mod profile;
 #[cfg(target_arch = "arm64ec")]
 mod wine;

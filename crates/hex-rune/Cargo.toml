@@ -19,3 +19,5 @@ hex-state.workspace = true
 hex-ward.workspace = true
 hex-curse.workspace = true
 hex-spell.workspace = true
+hex-charm = { path = "../hex-charm" }
+hex-magic = { path = "../hex-magic", default-features = false }

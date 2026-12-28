@@ -73,7 +73,9 @@ start:
     mov dword ptr [rip+remaining], 12
 again:
     xor eax, eax
-    mov ebx, 0x12345678
+    // Force RBX into a pin while preserving ZF across the fault.
+    mov ebx, 0x12345677
+    lea ebx, [rbx+1]
 fault:
     mov edx, [rax]
 resume:

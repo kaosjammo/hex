@@ -5,7 +5,18 @@ edition.workspace = true
 license.workspace = true
 description = "MAGIC: Machine-code AOT Generator & Install-time Compiler (.pdata AOT + PE analyzer)"
 
+[features]
+default = ["std"]
+std = ["dep:hex-charm", "dep:iced-x86", "dep:object"]
+
+[[bin]]
+name = "hex-magic"
+required-features = ["std"]
+
 [dependencies]
-hex-state = { workspace = true, features = ["std"] }
-iced-x86 = { workspace = true, features = ["instr_info"] }
-object.workspace = true
+hex-charm = { path = "../hex-charm", optional = true }
+iced-x86 = { workspace = true, features = ["instr_info"], optional = true }
+object = { workspace = true, optional = true }
+
+[dev-dependencies]
+hex-state.workspace = true

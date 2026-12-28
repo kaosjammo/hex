@@ -5,6 +5,7 @@ use hex_ward::{invalidate_all, invalidate_range};
 #[unsafe(no_mangle)]
 extern "system" fn ProcessInit() -> i32 {
     trace!("ProcessInit");
+    crate::config::init();
     0
 }
 #[unsafe(no_mangle)]
@@ -17,6 +18,7 @@ extern "system" fn ThreadInit() -> i32 {
     }
     unsafe {
         *((cpu + 0x30) as *mut usize) = 0;
+        crate::profile::init();
     }
     0
 }
@@ -29,6 +31,9 @@ extern "system" fn ProcessTerm(process: usize, post: i32, status: i32) {
 }
 #[unsafe(no_mangle)]
 extern "system" fn ThreadTerm(thread: usize, exit: i32) {
+    if thread == 0 || thread == usize::MAX - 1 {
+        crate::profile::finish();
+    }
     trace!("ThreadTerm thread={thread:#x} exit={exit:#x}");
 }
 #[unsafe(no_mangle)]
@@ -59,13 +64,23 @@ unsafe extern "system" fn ResetToConsistentState(rec: *mut u8, guest: *mut u8, h
             return;
         }
         let pc = host.add(0x108).cast::<usize>().read();
-        if let Some((rip, _)) = hex_curse::lookup_host_pc(pc) {
+        if let Some((rip, _, pins)) = hex_curse::lookup_fault(pc) {
             crate::runtime::log(format_args!(
                 "fault rip={rip:#x} exception={:#x} address={:#x}",
                 rec.cast::<u32>().read_unaligned(),
                 rec.add(0x28).cast::<u64>().read_unaligned()
             ));
             context::repair(rec, guest, active, rip);
+            for (g, h) in pins.into_iter().enumerate() {
+                if h != 0 {
+                    let x = host.add(8 + 8 * h as usize).cast::<u64>().read_unaligned();
+                    guest.add(0x78 + 8 * g).cast::<u64>().write_unaligned(x);
+                }
+            }
+            trace!("fault pins={pins:?}");
+            let local = &mut *crate::profile::local();
+            local.switch(crate::profile::Phase::Dispatch);
+            local.leave();
             // Mark this frame for reuse by the next BeginSimulation.
             *((active as usize + 0x308) as *mut usize) = 1;
             *(cpu as *mut u8) = 0;
@@ -82,19 +97,23 @@ fn invalidate(addr: usize, size: usize) {
 }
 #[unsafe(no_mangle)]
 extern "system" fn BTCpu64FlushInstructionCache(addr: usize, size: usize) {
+    crate::pack::dirty(addr, size);
     invalidate(addr, size)
 }
 #[unsafe(no_mangle)]
 extern "system" fn FlushInstructionCacheHeavy(addr: usize, size: usize) {
+    crate::pack::dirty(addr, size);
     invalidate(addr, size)
 }
 #[unsafe(no_mangle)]
 extern "system" fn BTCpu64NotifyMemoryDirty(addr: usize, size: usize) {
+    crate::pack::dirty(addr, size);
     invalidate(addr, size)
 }
 #[unsafe(no_mangle)]
 extern "system" fn BTCpu64NotifyReadFile(_: usize, buf: usize, len: usize, post: i32, status: i32) {
     if len != 0 && (post == 0 || status >= 0) {
+        crate::pack::dirty(buf, len);
         invalidate(buf, len);
     }
 }
@@ -108,11 +127,13 @@ extern "system" fn NotifyMapViewOfSection(
     _: u32,
 ) -> i32 {
     invalidate(base, size);
+    crate::pack::mapped(base);
     0
 }
 #[unsafe(no_mangle)]
-extern "system" fn NotifyUnmapViewOfSection(_: usize, post: i32, status: i32) {
+extern "system" fn NotifyUnmapViewOfSection(base: usize, post: i32, status: i32) {
     if post == 0 || status >= 0 {
+        crate::pack::dirty(base, 1);
         invalidate_all();
     }
 }

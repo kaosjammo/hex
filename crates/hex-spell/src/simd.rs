@@ -454,7 +454,7 @@ impl Asm {
                     } | ty,
                 );
                 self.vstore(0, STATE, o, w)
-            } else {
+            } else if !self.skip_flags {
                 self.set(0, EQ);
                 self.set(1, VS);
                 self.set(2, LO);

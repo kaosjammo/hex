@@ -1,5 +1,5 @@
-//! Decode one basic block. Every instruction starts and ends with guest state
-//! in memory. EA is computed before any writes, except for POP's destination.
+//! Decode one basic block. Tier 0 keeps guest state in memory. EA is computed
+//! before any writes, except for POP's destination.
 use crate::{CompiledSpell, arm64::*};
 use alloc::vec::Vec;
 use hex_state::{ExitKind, offsets as off, *};
@@ -8,7 +8,7 @@ use iced_x86::{
 };
 
 pub fn compile(ip: u64, bytes: &[u8], single: bool) -> CompiledSpell {
-    let mut a = Asm(Vec::new());
+    let mut a = Asm::default();
     a.begin();
     let mut decoder = Decoder::with_ip(64, bytes, ip, DecoderOptions::NONE);
     let mut map = Vec::new();
@@ -25,7 +25,7 @@ pub fn compile(ip: u64, bytes: &[u8], single: bool) -> CompiledSpell {
                 break;
             }
             Err(()) => {
-                a.0.truncate(at);
+                a.code.truncate(at);
                 unsupported = Some(i.ip());
                 a.imm(0, i.ip());
                 end = Some((ExitKind::Unimplemented, i.len() as u64));
@@ -44,7 +44,7 @@ pub fn compile(ip: u64, bytes: &[u8], single: bool) -> CompiledSpell {
     CompiledSpell {
         guest_rip: ip,
         guest_len: decoder.position(),
-        code: a.0,
+        code: a.code,
         exit_kind: kind,
         unimplemented_rip: unsupported,
         insn_map: map,
@@ -117,7 +117,7 @@ impl Asm {
         Ok(())
     }
     pub fn write_reg(&mut self, d: u32, o: usize, w: u32) {
-        if w == 32 {
+        if w == 32 && self.pin(o).is_none() {
             self.bits(10, d, 0, 32);
             self.put(10, o)
         } else {
@@ -148,7 +148,7 @@ impl Asm {
         self.add(3, 3, 4);
         self.put(3, off::gpr(RSP))
     }
-    fn lift(&mut self, i: &I) -> Supported<Option<(ExitKind, u64)>> {
+    pub fn lift(&mut self, i: &I) -> Supported<Option<(ExitKind, u64)>> {
         let m = i.mnemonic();
         let w = width(i, 0);
         if i.is_string_instruction() {
@@ -264,6 +264,7 @@ impl Asm {
                     self.write(i, 0, 0, size)?
                 }
             }
+            Clc | Stc | Cmc | Sahf if self.skip_flags => {}
             Clc | Stc | Cmc | Cld | Std | Lahf | Sahf => {
                 self.read_flags(0);
                 match m {
@@ -335,38 +336,8 @@ impl Asm {
                 );
                 return Ok(Some((ExitKind::Ret, 0)));
             }
-            Jrcxz | Jecxz | Loop | Loope | Loopne => {
-                let size = if matches!(
-                    i.code(),
-                    Code::Loop_rel8_64_ECX | Code::Loope_rel8_64_ECX | Code::Loopne_rel8_64_ECX
-                ) || m == Jecxz
-                {
-                    32
-                } else {
-                    64
-                };
-                self.load(2, STATE, off::gpr(RCX), size);
-                let cond = if matches!(m, Jrcxz | Jecxz) {
-                    EQ
-                } else {
-                    self.imm(3, 1);
-                    self.sub(2, 2, 3);
-                    self.bits(2, 2, 0, size);
-                    self.put(2, off::gpr(RCX));
-                    if m != Loop {
-                        self.read_flags(3);
-                        self.bit(3, 3, 6);
-                        self.zero(3);
-                        self.select(2, 2, ZR, if m == Loope { NE } else { EQ })
-                    }
-                    NE
-                };
-                self.zero(2);
-                self.choose_ip(i, cond);
-                return Ok(Some((ExitKind::Continue, 0)));
-            }
-            _ if i.is_jcc_short_or_near() => {
-                let cond = self.condition(i.condition_code());
+            _ if i.is_jcc_short_or_near() || matches!(m, Jrcxz | Jecxz | Loop | Loope | Loopne) => {
+                let cond = self.branch_condition(i);
                 self.choose_ip(i, cond);
                 return Ok(Some((ExitKind::Continue, 0)));
             }
@@ -397,6 +368,40 @@ impl Asm {
             _ => self.simd(i)?,
         }
         Ok(None)
+    }
+    /// Emit the condition (and any counter update), leaving NZCV live.
+    pub fn branch_condition(&mut self, i: &I) -> u32 {
+        if i.is_jcc_short_or_near() {
+            return self.condition(i.condition_code());
+        }
+        let m = i.mnemonic();
+        let size = if matches!(
+            i.code(),
+            Code::Loop_rel8_64_ECX | Code::Loope_rel8_64_ECX | Code::Loopne_rel8_64_ECX
+        ) || m == Jecxz
+        {
+            32
+        } else {
+            64
+        };
+        self.load(2, STATE, off::gpr(RCX), size);
+        let cond = if matches!(m, Jrcxz | Jecxz) {
+            EQ
+        } else {
+            self.imm(3, 1);
+            self.sub(2, 2, 3);
+            self.bits(2, 2, 0, size);
+            self.put(2, off::gpr(RCX));
+            if m != Loop {
+                self.read_flags(3);
+                self.bit(3, 3, 6);
+                self.zero(3);
+                self.select(2, 2, ZR, if m == Loope { NE } else { EQ })
+            }
+            NE
+        };
+        self.zero(2);
+        cond
     }
     fn choose_ip(&mut self, i: &I, cond: u32) {
         self.imm(0, i.near_branch_target());

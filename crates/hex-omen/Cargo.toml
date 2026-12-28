@@ -14,3 +14,4 @@ iced-x86.workspace = true
 [target.'cfg(target_arch = "aarch64")'.dependencies]
 hex-ward = { workspace = true, features = ["std"] }
 hex-spell = { workspace = true, features = ["std"] }
+hex-charm = { path = "../hex-charm", features = ["std"] }

@@ -16,6 +16,10 @@ for test in bridge fault; do
     grep -Fm1 '[HEX] EC continuation' "$out/$test.log"
 done
 test "$(grep -Fc '[HEX] BeginSimulation' "$out/fault.log")" -eq 12
+if [[ ${HEX_CHARM_REGPIN:-1} == 1 && ${HEX_CHARM_TRACE:-1} == 1 ]]; then
+    test "$(grep -Ec '^\[HEX\] fault pins=\[([0-9]+, ){3}(20|21|22|25|26|27),' "$out/fault.log")" -eq 12
+    echo 'PASS: all 12 faults recovered pinned RBX'
+fi
 echo 'PASS: 12 consecutive translated faults, guest handler and BeginSimulation resumes'
 
 WINEDEBUG=+loaddll timeout -k 5 90 scripts/run-hex-wine.sh .cache/smoke/hello.exe \

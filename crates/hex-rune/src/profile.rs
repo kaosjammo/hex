@@ -1,0 +1,131 @@
+//! EmulatorData[1] is owned by RUNE. Keep the epoch pin here as SEH can
+//! abandon the Rust dispatch stack without running its destructors.
+use crate::{
+    config,
+    runtime::{area, log},
+};
+use alloc::boxed::Box;
+use core::sync::atomic::{AtomicU64, Ordering::Relaxed};
+
+#[derive(Clone, Copy)]
+pub enum Phase {
+    Exec,
+    Dispatch,
+    Compile,
+    Ec,
+}
+use Phase::*;
+
+pub struct Local {
+    pub cache: Option<hex_ward::ThreadCache>,
+    pub guard: Option<hex_ward::JitGuard>,
+    pub turns: u64,
+    pub hits: u64,
+    pub misses: u64,
+    pub insns: u64,
+    pub returns: u64,
+    last: u64,
+    phase: Phase,
+    times: [u64; 4],
+    profile: bool,
+}
+
+static TOTAL: [AtomicU64; 8] = [const { AtomicU64::new(0) }; 8];
+
+fn counter() -> u64 {
+    let ticks: u64;
+    unsafe {
+        core::arch::asm!("isb","mrs {}, cntvct_el0",out(reg)ticks,options(nostack,preserves_flags));
+    }
+    ticks
+}
+
+impl Local {
+    pub fn switch(&mut self, next: Phase) {
+        if self.profile {
+            let now = counter();
+            if self.last != 0 {
+                self.times[self.phase as usize] += now.wrapping_sub(self.last);
+            }
+            self.last = now;
+            self.phase = next;
+        }
+    }
+    pub fn flush(&mut self) {
+        let [a, b, c, d] = self.times;
+        for (dst, n) in
+            TOTAL
+                .iter()
+                .zip([a, b, c, d, self.hits, self.misses, self.insns, self.returns])
+        {
+            if n != 0 {
+                dst.fetch_add(n, Relaxed);
+            }
+        }
+        self.times = [0; 4];
+        self.hits = 0;
+        self.misses = 0;
+        self.insns = 0;
+        self.returns = 0;
+    }
+    pub fn leave(&mut self) {
+        drop(self.guard.take());
+    }
+}
+
+fn slot() -> *mut *mut Local {
+    (area() + 0x38) as *mut *mut Local
+}
+pub fn init() {
+    let cfg = config::get();
+    let local = Box::new(Local {
+        cache: cfg.ibc.then(hex_ward::ThreadCache::new),
+        guard: None,
+        turns: 0,
+        hits: 0,
+        misses: 0,
+        insns: 0,
+        returns: 0,
+        last: 0,
+        phase: Dispatch,
+        times: [0; 4],
+        profile: cfg.profile,
+    });
+    unsafe {
+        slot().write(Box::into_raw(local));
+    }
+}
+pub fn local() -> *mut Local {
+    unsafe { slot().read() }
+}
+pub fn finish() {
+    if area() != 0 && !local().is_null() {
+        let mut t = unsafe { Box::from_raw(slot().replace(core::ptr::null_mut())) };
+        t.switch(Dispatch);
+        t.flush();
+    }
+}
+pub fn report(global_returns: u64) -> (u64, u64) {
+    if area() != 0
+        && let Some(t) = unsafe { local().as_mut() }
+    {
+        t.switch(Dispatch);
+        t.flush();
+    }
+    let [exec, dispatch, compile, ec, hits, misses, insns, returns] =
+        TOTAL.each_ref().map(|n| n.load(Relaxed));
+    if config::get().profile {
+        let hz: u64;
+        unsafe {
+            core::arch::asm!("mrs {}, cntfrq_el0",out(reg)hz,options(nostack,preserves_flags));
+        }
+        log(format_args!(
+            "cntfrq={hz} t_exec={exec} t_dispatch={dispatch} t_compile={compile} t_ec={ec}"
+        ));
+    }
+    log(format_args!(
+        "dispatcher_returns={} l1_hits={hits} l1_misses={misses}",
+        returns + global_returns
+    ));
+    (insns, returns)
+}

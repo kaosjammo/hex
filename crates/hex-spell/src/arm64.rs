@@ -1,5 +1,5 @@
 //! A64 word encoder. Guest register numbers are never host register numbers.
-//! The only non-volatile register is the state pointer, saved on a 16-byte frame.
+//! Tier 0 saves only the state pointer. Tier 1 can opt into additional pins.
 use alloc::vec::Vec;
 use hex_state::{ExitKind, offsets as off};
 
@@ -14,18 +14,87 @@ pub const VS: u32 = 6;
 pub const HI: u32 = 8;
 pub const LT: u32 = 11;
 pub const DMB: u32 = 0xd5033bbf;
-pub struct Asm(pub Vec<u32>);
+/// A fixed-width MOVZ/MOVK sequence, relative to the start of this emission.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct VaReloc {
+    pub word_offset: u32,
+    pub rva: u32,
+    pub reg: u8,
+}
+
+/// Zero in the guest-to-host table means a memory-resident guest GPR.
+#[derive(Default)]
+pub struct Asm {
+    pub code: Vec<u32>,
+    /// AOT only. Preferred image base and SizeOfImage in bytes.
+    pub reloc_range: Option<(u64, u32)>,
+    pub relocs: Vec<VaReloc>,
+    pub pins: [u8; 16],
+    /// Guest writes seen so far, including conditional writes.
+    pub dirty: u16,
+    pub skip_flags: bool,
+    /// Use the preceding producer's NZCV for the next condition consumer.
+    pub native_condition: Option<u32>,
+    /// Order guest memory accesses only. Exclusive loops use their own fences.
+    pub order_memory: bool,
+}
 
 impl Asm {
     pub fn emit(&mut self, word: u32) {
-        self.0.push(word)
+        self.code.push(word)
     }
     pub fn pos(&self) -> usize {
-        self.0.len()
+        self.code.len()
     }
     pub fn begin(&mut self) {
-        self.emit(0xf81f0ff3); // str x19,[sp,#-16]!
+        if self.pins == [0; 16] {
+            self.emit(0xf81f0ff3); // str x19,[sp,#-16]!
+        } else {
+            for pair in self.saved().chunks_exact(2) {
+                self.emit(0xa9bf03e0 | pair[1] << 10 | pair[0]); // stp [sp,#-16]!
+            }
+        }
         self.mov(STATE, 0);
+        for (g, h) in self.pins.into_iter().enumerate() {
+            if h != 0 {
+                self.mem(0xf9400000, h.into(), STATE, off::gpr(g), 64)
+            }
+        }
+    }
+    fn saved(&self) -> Vec<u32> {
+        let mut regs = alloc::vec![STATE];
+        regs.extend(self.pins.iter().copied().filter(|&h| h != 0).map(u32::from));
+        if regs.len() % 2 != 0 {
+            regs.push(ZR)
+        }
+        regs
+    }
+    pub fn pin(&self, offset: usize) -> Option<u32> {
+        self.pins
+            .get(offset / 8)
+            .copied()
+            .filter(|&h| h != 0)
+            .map(u32::from)
+    }
+    /// Restore the entry ABI. A chainable RET may be replaced with B to a
+    /// complete BlockFn entry, preserving the original caller's LR.
+    pub fn finish(&mut self, chainable: bool) {
+        for (g, h) in self.pins.into_iter().enumerate() {
+            if h != 0 && self.dirty & (1 << g) != 0 {
+                self.mem(0xf9000000, h.into(), STATE, off::gpr(g), 64)
+            }
+        }
+        if chainable {
+            self.mov(0, STATE);
+        }
+        if self.pins == [0; 16] {
+            self.emit(0xf84107f3); // ldr x19,[sp],#16
+        } else {
+            for pair in self.saved().rchunks_exact(2) {
+                self.emit(0xa8c103e0 | pair[1] << 10 | pair[0]); // ldp [sp],#16
+            }
+        }
+        self.emit(0xd65f03c0);
     }
     pub fn exit(&mut self, kind: ExitKind, aux: u64) {
         self.store(0, STATE, off::RIP, 64);
@@ -33,8 +102,7 @@ impl Asm {
         self.store(1, STATE, off::EXIT_KIND, 32);
         self.imm(1, aux);
         self.store(1, STATE, off::EXIT_AUX, 64);
-        self.emit(0xf84107f3); // ldr x19,[sp],#16
-        self.emit(0xd65f03c0);
+        self.finish(false);
     }
     pub fn branch(&mut self, cond: u32) -> usize {
         let at = self.pos();
@@ -47,23 +115,39 @@ impl Asm {
     pub fn target(&mut self, at: usize, to: usize) {
         let delta = to as i64 - at as i64;
         assert!((-262144..262144).contains(&delta));
-        self.0[at] |= ((delta as u32) & 0x7ffff) << 5;
+        self.code[at] |= ((delta as u32) & 0x7ffff) << 5;
     }
     pub fn back(&mut self, cond: u32, to: usize) {
         let at = self.branch(cond);
         self.target(at, to)
     }
     pub fn imm(&mut self, d: u32, v: u64) {
+        let mut fixed = false;
+        if let Some((base, size)) = self.reloc_range
+            && let Some(rva) = v.checked_sub(base)
+            && rva < u64::from(size)
+        {
+            self.relocs.push(VaReloc {
+                word_offset: self.pos() as u32,
+                rva: rva as u32,
+                reg: d as u8,
+            });
+            fixed = true;
+        }
         self.emit(0xd2800000 | ((v as u32 & 65535) << 5) | d);
         for i in 1..4 {
             let p = (v >> (16 * i)) as u32 & 65535;
-            if p != 0 {
+            if fixed || p != 0 {
                 self.emit(0xf2800000 | (i << 21) | (p << 5) | d)
             }
         }
     }
     pub fn op(&mut self, base: u32, d: u32, n: u32, m: u32) {
-        debug_assert!([d, n, m].iter().all(|r| matches!(r,0..=12|15..=17|19|31)));
+        debug_assert!(
+            [d, n, m]
+                .iter()
+                .all(|r| matches!(r,0..=12|15..=17|19..=22|25..=27|31))
+        );
         self.emit(base | m << 16 | n << 5 | d)
     }
     pub fn mov(&mut self, d: u32, n: u32) {
@@ -140,12 +224,42 @@ impl Asm {
         self.emit(opcode | ((offset as u32 * 8 / w) << 10) | n << 5 | d)
     }
     pub fn load(&mut self, d: u32, n: u32, o: usize, w: u32) {
-        self.mem(0x39400000 | Self::size(w), d, n, o, w)
+        if n == STATE
+            && let Some(h) = self.pin(o)
+        {
+            self.bits(d, h, (o % 8 * 8) as u32, w);
+            return;
+        }
+        self.mem(0x39400000 | Self::size(w), d, n, o, w);
+        if self.order_memory && n != STATE {
+            self.emit(DMB)
+        }
     }
     pub fn store(&mut self, d: u32, n: u32, o: usize, w: u32) {
+        if n == STATE && o < off::RIP {
+            self.dirty |= 1 << (o / 8);
+            if let Some(h) = self.pin(o) {
+                if w < 32 {
+                    self.insert(h, d, (o % 8 * 8) as u32, w)
+                } else {
+                    self.bits(h, d, 0, w)
+                }
+                return;
+            }
+        }
+        if self.order_memory && n != STATE {
+            self.emit(DMB)
+        }
         self.mem(0x39000000 | Self::size(w), d, n, o, w)
     }
     pub fn vload(&mut self, v: u32, n: u32, o: usize, w: u32) {
+        if n == STATE
+            && let Some(h) = self.pin(o)
+        {
+            // MOVD/MOVQ clear the rest of the vector.
+            self.emit((if w == 32 { 0x1e270000 } else { 0x9e670000 }) | h << 5 | v);
+            return;
+        }
         self.mem(
             if w == 128 {
                 0x3dc00000
@@ -156,9 +270,22 @@ impl Asm {
             n,
             o,
             w,
-        )
+        );
+        if self.order_memory && n != STATE {
+            self.emit(DMB)
+        }
     }
     pub fn vstore(&mut self, v: u32, n: u32, o: usize, w: u32) {
+        if n == STATE && o < off::RIP {
+            self.dirty |= 1 << (o / 8);
+            if let Some(h) = self.pin(o) {
+                self.emit(0x9e660000 | v << 5 | h); // fmov Xh,Dv
+                return;
+            }
+        }
+        if self.order_memory && n != STATE {
+            self.emit(DMB)
+        }
         self.mem(
             if w == 128 {
                 0x3d800000

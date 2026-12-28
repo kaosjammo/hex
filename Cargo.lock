@@ -6,7 +6,9 @@ version = 4
 name = "hex-charm"
 version = "0.1.0"
 dependencies = [
+ "hex-spell",
  "hex-state",
+ "iced-x86",
 ]
 
 [[package]]
@@ -20,6 +22,7 @@ dependencies = [
 name = "hex-magic"
 version = "0.1.0"
 dependencies = [
+ "hex-charm",
  "hex-state",
  "iced-x86",
  "object",
@@ -29,6 +32,7 @@ dependencies = [
 name = "hex-omen"
 version = "0.1.0"
 dependencies = [
+ "hex-charm",
  "hex-spell",
  "hex-state",
  "hex-ward",
@@ -39,7 +43,9 @@ dependencies = [
 name = "hex-rune"
 version = "0.1.0"
 dependencies = [
+ "hex-charm",
  "hex-curse",
+ "hex-magic",
  "hex-spell",
  "hex-state",
  "hex-ward",

@@ -11,3 +11,5 @@ std = ["hex-state/std"]
 
 [dependencies]
 hex-state.workspace = true
+hex-spell.workspace = true
+iced-x86 = { workspace = true, features = ["instr_info"] }

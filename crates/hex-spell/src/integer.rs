@@ -172,24 +172,29 @@ impl Asm {
             self.sext(1, 1, w)
         }
         self.op(0x9b007c00, 2, 0, 1); // MUL low
+        if self.skip_flags && i.op_count() != 1 {
+            return self.write(i, 0, 2, w);
+        }
         if w == 64 {
             self.op(if signed { 0x9b407c00 } else { 0x9bc07c00 }, 3, 0, 1)
         } else {
             self.bits(3, 2, w, w)
         }
-        if signed {
-            self.bit(4, 2, w - 1);
-            self.sub(4, ZR, 4);
-            self.bits(4, 4, 0, w);
-            self.cmp(4, 3)
-        } else {
-            self.zero(3)
+        if !self.skip_flags {
+            if signed {
+                self.bit(4, 2, w - 1);
+                self.sub(4, ZR, 4);
+                self.bits(4, 4, 0, w);
+                self.cmp(4, 3)
+            } else {
+                self.zero(3)
+            }
+            self.set(5, NE);
+            self.read_flags(9);
+            self.insert(9, 5, 0, 1);
+            self.insert(9, 5, 11, 1);
+            self.write_flags(9);
         }
-        self.set(5, NE);
-        self.read_flags(9);
-        self.insert(9, 5, 0, 1);
-        self.insert(9, 5, 11, 1);
-        self.write_flags(9);
         if i.op_count() == 1 {
             self.write_reg(2, 0, w);
             self.write_reg(3, if w == 8 { 1 } else { off::gpr(RDX) }, w)
@@ -275,10 +280,31 @@ impl Asm {
         }
         self.read(i, i.op_count() - 1, 3, 8)?;
         self.bits(3, 3, 0, if w == 64 { 6 } else { 5 });
+        if self.skip_flags && matches!(m, Shl | Sal | Shr | Sar) {
+            if m == Sar {
+                self.sext(2, 2, w);
+            }
+            let op = match m {
+                Sar => 0x9ac02800,
+                Shr => 0x9ac02400,
+                _ => 0x9ac02000,
+            };
+            self.op(op, 2, 2, 3);
+            return self.write(i, 0, 2, w);
+        }
+        if self.skip_flags && w >= 32 && matches!(m, Rol | Ror) {
+            if m == Rol {
+                self.sub(3, ZR, 3);
+            }
+            self.op(if w == 64 { 0x9ac02c00 } else { 0x1ac02c00 }, 2, 2, 3);
+            return self.write(i, 0, 2, w);
+        }
         self.zero(3);
         let skip = self.branch(EQ);
         self.imm(4, 1);
-        self.read_flags(9);
+        if !self.skip_flags {
+            self.read_flags(9);
+        }
         // Iterate the masked count. This also handles narrow rotates by a multiple
         // of the width (result unchanged, CF updated) and keeps the last bit out.
         let start = self.pos();
@@ -311,20 +337,24 @@ impl Asm {
         self.sub(3, 3, 4);
         self.zero(3);
         self.back(NE, start);
-        self.insert(9, 5, 0, 1);
-        self.bit(7, 2, w - 1);
-        self.xor(6, 6, 7);
-        self.insert(9, 6, 11, 1);
-        if !matches!(m, Rol | Ror) {
-            self.szp(w)
+        if !self.skip_flags {
+            self.insert(9, 5, 0, 1);
+            self.bit(7, 2, w - 1);
+            self.xor(6, 6, 7);
+            self.insert(9, 6, 11, 1);
+            if !matches!(m, Rol | Ror) {
+                self.szp(w)
+            }
+            self.write_flags(9);
         }
-        self.write_flags(9);
         self.patch(skip);
         self.write(i, 0, 2, w)
     }
     pub fn bit_op(&mut self, i: &I, w: u32) -> Supported {
         let m = i.mnemonic();
-        self.read_flags(9);
+        if !self.skip_flags {
+            self.read_flags(9);
+        }
         if matches!(m, Bt | Bts | Btr | Btc) {
             if i.has_lock_prefix() {
                 return Err(());
@@ -340,10 +370,12 @@ impl Asm {
             self.bits(1, 1, 0, w.trailing_zeros());
             self.imm(3, 1);
             self.op(0x9ac02000, 3, 3, 1);
-            self.and(4, 0, 3);
-            self.zero(4);
-            self.set(5, NE);
-            self.insert(9, 5, 0, 1);
+            if !self.skip_flags {
+                self.and(4, 0, 3);
+                self.zero(4);
+                self.set(5, NE);
+                self.insert(9, 5, 0, 1);
+            }
             match m {
                 Bts => self.or(2, 0, 3),
                 Btr => self.op(0x8a200000, 2, 0, 3),
@@ -355,17 +387,21 @@ impl Asm {
             }
         } else {
             self.read(i, 1, 0, w)?;
-            self.zero(0);
-            self.set(4, EQ);
+            if !self.skip_flags {
+                self.zero(0);
+                self.set(4, EQ);
+            }
             if m == Popcnt {
                 self.emit(0x9e670000); // fmov d0,x0
                 self.emit(0x0e205800); // cnt v0.8b,v0.8b
                 self.emit(0x0e31b800); // addv b0,v0.8b
                 self.emit(0x0e013c02); // umov w2,v0.b[0]
-                for k in [0, 2, 4, 7, 11] {
-                    self.insert(9, ZR, k, 1)
+                if !self.skip_flags {
+                    for k in [0, 2, 4, 7, 11] {
+                        self.insert(9, ZR, k, 1)
+                    }
+                    self.insert(9, 4, 6, 1)
                 }
-                self.insert(9, 4, 6, 1)
             } else {
                 if matches!(m, Tzcnt | Bsf) {
                     self.emit(0xdac00002);
@@ -386,8 +422,10 @@ impl Asm {
                     self.read(i, 0, 3, w)?;
                     self.zero(0);
                     self.select(2, 3, 2, EQ);
-                    self.insert(9, 4, 6, 1)
-                } else {
+                    if !self.skip_flags {
+                        self.insert(9, 4, 6, 1)
+                    }
+                } else if !self.skip_flags {
                     self.insert(9, 4, 0, 1);
                     self.zero(2);
                     self.set(3, EQ);
@@ -396,7 +434,9 @@ impl Asm {
             }
             self.write(i, 0, 2, w)?
         }
-        self.write_flags(9);
+        if !self.skip_flags {
+            self.write_flags(9);
+        }
         Ok(())
     }
 }

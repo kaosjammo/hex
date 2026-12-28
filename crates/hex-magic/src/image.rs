@@ -37,6 +37,20 @@ fn invalid(message: impl ToString) -> io::Error {
 /// Read the AMD64 exception directory independently of instruction profiling.
 /// Its size, rather than the section's raw size, excludes alignment padding.
 pub fn runtime_functions(file: &PeFile64<'_>) -> io::Result<Vec<RuntimeFunction>> {
+    let functions = exception_records(file)?;
+    for f in &functions {
+        if f.begin_address >= f.end_address {
+            return Err(invalid(format!(
+                "invalid function range at RVA {:#x}",
+                f.begin_address
+            )));
+        }
+    }
+    Ok(functions)
+}
+
+// AOT may skip an unusable range without losing later records.
+pub(crate) fn exception_records(file: &PeFile64<'_>) -> io::Result<Vec<RuntimeFunction>> {
     if file.nt_headers().file_header.machine.get(LE) != pe::IMAGE_FILE_MACHINE_AMD64 {
         return Err(invalid("expected an AMD64 PE32+ image"));
     }
@@ -61,12 +75,6 @@ pub fn runtime_functions(file: &PeFile64<'_>) -> io::Result<Vec<RuntimeFunction>
             end_address: entry.end_address.get(LE),
             unwind_info_address: entry.unwind_info_address_or_data.get(LE),
         };
-        if f.begin_address >= f.end_address {
-            return Err(invalid(format!(
-                "invalid function range at RVA {:#x}",
-                f.begin_address
-            )));
-        }
         functions.push(f);
     }
     Ok(functions)

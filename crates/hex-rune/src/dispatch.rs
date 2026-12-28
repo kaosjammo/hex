@@ -1,5 +1,6 @@
 use crate::{
-    context, cpu,
+    config, context, cpu,
+    profile::{self, Phase::*},
     runtime::{area, fatal, teb},
 };
 use alloc::vec::Vec;
@@ -9,16 +10,40 @@ use hex_ward::CompiledEntry;
 
 static BLOCKS: AtomicU64 = AtomicU64::new(0);
 static INSNS: AtomicU64 = AtomicU64::new(0);
+static GUEST: AtomicU64 = AtomicU64::new(0);
+static AOT: AtomicU64 = AtomicU64::new(0);
 static CALLS: AtomicU64 = AtomicU64::new(0);
 static COMPILED: AtomicU64 = AtomicU64::new(0);
 static BYTES: AtomicU64 = AtomicU64::new(0);
 pub static THREADS: AtomicU64 = AtomicU64::new(0);
 
 pub fn report() {
+    let (insns, returns) = profile::report(BLOCKS.load(Relaxed));
+    let stats = hex_ward::stats();
+    let cfg = config::get();
+    crate::runtime::log(format_args!(
+        "chain={} ibc={} regpin={} deadflags={} trace={} cache_mb={} profile={}",
+        cfg.chain as u8,
+        cfg.ibc as u8,
+        cfg.charm.reg_pinning as u8,
+        cfg.charm.dead_flags as u8,
+        cfg.charm.trace_fusion as u8,
+        cfg.mb,
+        cfg.profile as u8
+    ));
+    crate::runtime::log(format_args!(
+        "guest_bytes={} host_bytes={} chains_patched={} grimoire_hits={} ward_reclaimed_slabs={} curse_reclaimed_blocks={}",
+        GUEST.load(Relaxed),
+        BYTES.load(Relaxed),
+        stats.chains_patched,
+        AOT.load(Relaxed),
+        stats.reclaimed_slabs,
+        hex_curse::stats().reclaimed_blocks
+    ));
     crate::runtime::log(format_args!(
         "blocks={} instructions={} ec_calls={} compiled={} code_bytes={} threads={}",
-        BLOCKS.load(Relaxed),
-        INSNS.load(Relaxed),
+        returns + BLOCKS.load(Relaxed),
+        insns + INSNS.load(Relaxed),
         CALLS.load(Relaxed),
         COMPILED.load(Relaxed),
         BYTES.load(Relaxed),
@@ -42,7 +67,7 @@ unsafe extern "system" {
 
 // Never take a Rust slice directly over arbitrary (possibly mutable or
 // inaccessible) guest memory. Split at page boundaries for partial reads.
-fn read(mut addr: u64, mut buf: &mut [u8]) -> usize {
+pub fn read(mut addr: u64, mut buf: &mut [u8]) -> usize {
     let mut total = 0;
     while !buf.is_empty() {
         let n = buf.len().min(4096 - (addr as usize & 4095));
@@ -83,7 +108,10 @@ fn transfer(state: &mut GuestState) -> ! {
             fail_at("unaligned continuation", f, 15)
         }
         trace!("EC continuation rip={f:#x} rsp={:#x}", state.gpr[RSP]);
-        unsafe { hex_rune_call_ec(state, 0, f) }
+        unsafe {
+            (*profile::local()).switch(Ec);
+            hex_rune_call_ec(state, 0, f)
+        }
     }
     let entry = f.wrapping_add_signed((word & !3) as i32 as i64);
     let mut ret = [0; 8];
@@ -101,12 +129,16 @@ fn transfer(state: &mut GuestState) -> ! {
         "EC call rip={f:#x} thunk={entry:#x} lr={lr:#x} rsp={:#x}",
         state.gpr[RSP]
     );
-    unsafe { hex_rune_call_ec(state, entry, lr) }
+    unsafe {
+        (*profile::local()).switch(Ec);
+        hex_rune_call_ec(state, entry, lr)
+    }
 }
 
 const DECODE_WINDOW: usize = 256;
 
-fn block(rip: u64) -> CompiledEntry {
+// Keep the all-off SPELL lookup, emission and publication sequence.
+fn stage2_block(rip: u64) -> CompiledEntry {
     loop {
         let ticket = match hex_ward::lookup(rip) {
             Ok(entry) => return entry,
@@ -136,6 +168,7 @@ fn block(rip: u64) -> CompiledEntry {
             "invalid instruction map"
         );
         COMPILED.fetch_add(1, Relaxed);
+        GUEST.fetch_add(spell.guest_len as u64, Relaxed);
         BYTES.fetch_add(host_len as u64, Relaxed);
         let entry = CompiledEntry {
             instructions: spell.insn_map.len(),
@@ -150,8 +183,147 @@ fn block(rip: u64) -> CompiledEntry {
     }
 }
 
+#[derive(Default)]
+struct Translation {
+    code: Vec<u32>,
+    len: usize,
+    map: Vec<(u32, u64, u8)>,
+    links: Vec<(u32, u64)>,
+    ranges: Vec<(u64, usize)>,
+    pins: [u8; 16],
+    aot: bool,
+}
+
+fn translate(rip: u64, cfg: config::Config) -> Translation {
+    if let Some((base, pack)) = crate::pack::lookup(rip) {
+        let b = pack.blocks[0];
+        return Translation {
+            code: pack.code,
+            len: b.guest_len as usize,
+            map: pack
+                .unwind
+                .iter()
+                .map(|u| (u.host_offset, base + u.guest_rva as u64, u.guest_len))
+                .collect(),
+            links: pack
+                .links
+                .iter()
+                .map(|l| (l.host_offset, base + l.target_rva as u64))
+                .collect(),
+            pins: b.pins,
+            aot: true,
+            ..Default::default()
+        };
+    }
+    let mut bytes = [0; DECODE_WINDOW];
+    let mut start = rip;
+    let mut n = read(rip, &mut bytes);
+    if n == 0 {
+        fail_at("unreadable guest code", rip, 15);
+    }
+    if cfg.spell() {
+        let b = hex_spell::compile_block(rip, &bytes[..n]);
+        return Translation {
+            code: b.code,
+            len: b.guest_len,
+            map: b.insn_map,
+            ..Default::default()
+        };
+    }
+    // Refill at trace jumps and window boundaries, never decode a truncated
+    // instruction simply because it spans the end of our scratch buffer.
+    let b = hex_charm::compile_trace(rip, cfg.charm, |ip, out| {
+        let mut pos = ip.wrapping_sub(start) as usize;
+        if n.saturating_sub(pos) < out.len() {
+            if ip != rip && ec(ip) {
+                return 0;
+            }
+            start = ip;
+            n = read(ip, &mut bytes);
+            pos = 0;
+        }
+        let count = out.len().min(n - pos);
+        out[..count].copy_from_slice(&bytes[pos..pos + count]);
+        count
+    });
+    Translation {
+        code: b.code,
+        len: b.guest_len,
+        map: b.insn_map,
+        links: b
+            .link_sites
+            .iter()
+            .map(|l| (l.host_offset, l.target_rip))
+            .collect(),
+        ranges: b.guest_ranges,
+        pins: b.pins,
+        aot: false,
+    }
+}
+
+fn compile(rip: u64, ticket: u64, epoch: u64, cfg: config::Config) -> Option<CompiledEntry> {
+    let mut t = translate(rip, cfg);
+    if cfg.ibc {
+        // WARD can revoke an L1 entry without modifying another thread's
+        // slots. Internal PC-relative branches move together with the body.
+        t.code.insert(0, 0xd503201f);
+        for point in &mut t.map {
+            point.0 += 4;
+        }
+        for link in &mut t.links {
+            link.0 += 4;
+        }
+    }
+    let host_start = match hex_ward::try_emit(&t.code) {
+        Ok(addr) => addr,
+        Err(hex_ward::EmitError::Retry) => return None,
+        Err(reason) => fatal(format_args!("JIT allocation failed {reason:?}")),
+    };
+    let host_len = t.code.len() * 4;
+    let map: Vec<_> = t
+        .map
+        .into_iter()
+        .map(
+            |(host_offset, guest_rip, guest_len)| hex_curse::UnwindEntry {
+                host_offset,
+                guest_rip,
+                guest_len,
+            },
+        )
+        .collect();
+    assert!(
+        hex_curse::register_trace(host_start, host_len, epoch, &map, t.pins),
+        "invalid instruction map"
+    );
+    let entry = CompiledEntry {
+        instructions: map.len(),
+        guest_rip: rip,
+        guest_len: t.len,
+        host_start,
+        host_len,
+    };
+    let links = if cfg.chain { t.links.as_slice() } else { &[] };
+    // Fresh chainable sites supplied by CHARM or the validated pack.
+    if !unsafe { hex_ward::publish_trace(entry, ticket, t.ranges, links, cfg.ibc) } {
+        return None;
+    }
+    if t.aot {
+        AOT.fetch_add(1, Relaxed);
+    } else {
+        COMPILED.fetch_add(1, Relaxed);
+    }
+    BYTES.fetch_add(host_len as u64, Relaxed);
+    GUEST.fetch_add(t.len as u64, Relaxed);
+    Some(entry)
+}
+
 #[unsafe(no_mangle)]
 unsafe extern "C" fn hex_rune_dispatch(raw: *mut GuestState, source: u64) -> ! {
+    let local = profile::local();
+    unsafe {
+        (*local).switch(Dispatch);
+    }
+    let cfg = config::get();
     unsafe {
         if source == 3 {
             let ctx = *((area() + 0x18) as *const *const u8);
@@ -183,24 +355,94 @@ unsafe extern "C" fn hex_rune_dispatch(raw: *mut GuestState, source: u64) -> ! {
         state.rip, state.gpr[RSP], state.gpr[RAX]
     );
     loop {
-        unsafe {
-            ProcessPendingCrossProcessEmulatorWork();
+        // A native transfer abandons this stack. Never hold a pin or a
+        // borrowed thread cache across it. A fault releases the same pin
+        // from ResetToConsistentState.
+        let t = unsafe { &mut *local };
+        if !cfg.ibc || t.turns & 4095 == 0 {
+            if t.turns & 4095 == 0 {
+                t.leave();
+                t.flush();
+            }
+            unsafe {
+                ProcessPendingCrossProcessEmulatorWork();
+            }
+            if !cfg.ibc && ec(state.rip) {
+                t.leave();
+                transfer(state);
+            }
         }
-        if ec(state.rip) {
-            transfer(state)
+        t.turns = t.turns.wrapping_add(1);
+        if t.guard.is_none() && !cfg.legacy() {
+            t.guard = Some(hex_ward::enter_jit());
         }
-        let compiled = block(state.rip);
+        let rip = state.rip;
+        let stamp = t.guard.as_ref().map_or(1, |g| g.epoch());
+        let compiled = if cfg.legacy() && !cfg.profile {
+            stage2_block(rip)
+        } else if let Some(hit) = t.cache.as_ref().and_then(|c| c.probe(rip, stamp)) {
+            t.hits += 1;
+            hit
+        } else {
+            t.misses += cfg.ibc as u64;
+            let entry = match hex_ward::lookup(rip) {
+                Ok(entry) => entry,
+                Err(ticket) => {
+                    if cfg.ibc && ec(rip) {
+                        t.leave();
+                        unsafe {
+                            ProcessPendingCrossProcessEmulatorWork();
+                        }
+                        transfer(state);
+                    }
+                    t.switch(Compile);
+                    let result =
+                        compile(rip, ticket, t.guard.as_ref().map_or(1, |g| g.epoch()), cfg);
+                    t.switch(Dispatch);
+                    let Some(entry) = result else {
+                        t.leave();
+                        continue;
+                    };
+                    entry
+                }
+            };
+            if let Some(cache) = t.cache.as_mut() {
+                cache.fill(entry, stamp);
+            }
+            entry
+        };
+        if cfg.ibc {
+            state.exit_kind = u32::MAX;
+        }
+        t.switch(Exec);
         unsafe {
             hex_run_block(state, compiled.host_start);
         }
-        // Count guest instructions in blocks that returned normally. A
-        // truncated decode is retried at its own RIP and did not execute.
+        let t = unsafe { &mut *local };
+        t.switch(Dispatch);
+        if cfg.ibc {
+            t.returns += 1;
+        } else {
+            BLOCKS.fetch_add(1, Relaxed);
+        }
+        if cfg.ibc && state.exit_kind == u32::MAX {
+            // Invalidated since fill. The gate returned before touching
+            // guest state. Force a fresh lookup even within this epoch.
+            t.cache.as_mut().unwrap().evict(rip);
+            t.leave();
+            continue;
+        }
+        // These are static entry counts. A chain or fused trace can execute
+        // more or fewer guest instructions than the initial entry contains.
         let incomplete = usize::from(state.exit_kind == ExitKind::Unimplemented as u32);
-        INSNS.fetch_add((compiled.instructions - incomplete) as u64, Relaxed);
-        let count = BLOCKS.fetch_add(1, Relaxed) + 1;
-        if cfg!(feature = "progress") && count % 10000000 == 0 {
-            report();
-            crate::runtime::log(format_args!("rip={:#x}", state.rip));
+        let count = compiled.instructions.saturating_sub(incomplete) as u64;
+        if cfg.ibc {
+            t.insns += count;
+        } else {
+            INSNS.fetch_add(count, Relaxed);
+        }
+        if cfg!(feature = "progress") && t.turns % 10000000 == 0 {
+            crate::runtime::log(format_args!("turns={} rip={:#x}", t.turns, state.rip));
         }
         match state.exit_kind {
             0..=3 => {} // Continue, Call, Ret and IndirectJump all reclassify the target.
@@ -235,7 +477,7 @@ unsafe extern "C" fn hex_rune_dispatch(raw: *mut GuestState, source: u64) -> ! {
                 // FNINIT resets the x87 environment without changing MXCSR.
                 let mut op = [0; 2];
                 if state.exit_aux == 2 && read(state.rip, &mut op) == 2 && op == [0xdb, 0xe3] {
-                    INSNS.fetch_add(1, Relaxed);
+                    t.insns += 1;
                     state.fpu_cw = 0x37f;
                     state.fpu_sw = 0;
                     state.fpu_tw = 0xffff;

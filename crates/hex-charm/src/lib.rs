@@ -1,5 +1,227 @@
 #![cfg_attr(not(feature = "std"), no_std)]
 //! CHARM — Cross-block Hot-trace Adaptive Recompiler & Memory-elider.
-//! Tier 1 profile-guided hot-trace optimizer and escape-aware TSO elider.
+//! Tier 1 x86-64 to AArch64. All entries use hex_state::BlockFn.
 
 extern crate alloc;
+use alloc::vec::Vec;
+pub use hex_spell::arm64::VaReloc;
+use hex_spell::arm64::{Asm, STATE, ZR};
+use hex_state::{ExitKind, offsets as off};
+use iced_x86::{Mnemonic, OpKind};
+use trace::{Trace, conditional};
+
+mod alu;
+pub mod liveness;
+pub mod regalloc;
+mod trace;
+pub mod tso;
+
+#[derive(Copy, Clone, Debug)]
+pub struct CharmConfig {
+    pub dead_flags: bool,
+    pub reg_pinning: bool,
+    pub trace_fusion: bool,
+    /// Enable only for guest code known to use unshared RSP/RBP frames.
+    /// Otherwise order all guest loads and stores, including stack references.
+    pub escape_tso: bool,
+    pub max_trace_blocks: usize,
+    pub max_trace_insns: usize,
+    /// AOT only. Preferred image base and SizeOfImage in bytes.
+    pub reloc_range: Option<(u64, u32)>,
+}
+impl Default for CharmConfig {
+    fn default() -> Self {
+        Self {
+            dead_flags: true,
+            reg_pinning: true,
+            trace_fusion: true,
+            escape_tso: false,
+            max_trace_blocks: 8,
+            max_trace_insns: 128,
+            reloc_range: None,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct LinkSite {
+    /// Byte offset of a RET with x0 = GuestState*, SP and LR restored.
+    /// Replace with a range-checked B to BlockFn or a nearby trampoline.
+    pub host_offset: u32,
+    pub target_rip: u64,
+    pub is_call: bool,
+}
+
+#[derive(Clone, Debug)]
+pub struct CompiledCharm {
+    pub guest_rip: u64,
+    /// Sum of decoded lengths. Use guest_ranges for non-contiguous invalidation.
+    pub guest_len: usize,
+    pub guest_ranges: Vec<(u64, usize)>,
+    pub code: Vec<u32>,
+    pub relocs: Vec<VaReloc>,
+    /// Static final exit. Side exits and early traps report through GuestState.
+    pub exit_kind: ExitKind,
+    pub unimplemented_rip: Option<u64>,
+    /// Sorted byte offsets for instructions with host code. Elided jumps and
+    /// other zero-word instructions still contribute to guest_ranges.
+    pub insn_map: Vec<(u32, u64, u8)>,
+    pub link_sites: Vec<LinkSite>,
+    /// For a fault in guest code, copy X[pins[g]] into gpr[g] for non-zero
+    /// entries before recovery. This map is invariant across all trace joins.
+    pub pins: [u8; 16],
+    pub block_count: usize,
+}
+
+/// Compile from a bounded byte window. Branches outside it become link sites.
+pub fn compile_block(guest_rip: u64, bytes: &[u8], cfg: CharmConfig) -> CompiledCharm {
+    compile_trace(guest_rip, cfg, |ip, out| {
+        let Some(rest) = bytes.get(ip.wrapping_sub(guest_rip) as usize..) else {
+            return 0;
+        };
+        let n = rest.len().min(out.len());
+        out[..n].copy_from_slice(&rest[..n]);
+        n
+    })
+}
+
+/// Read up to 15 contiguous bytes starting at each requested address. Return
+/// zero at an unmapped boundary. The trace is capped at 512 instructions.
+pub fn compile_trace(
+    guest_rip: u64,
+    cfg: CharmConfig,
+    read_guest: impl FnMut(u64, &mut [u8]) -> usize,
+) -> CompiledCharm {
+    let t = Trace::decode(guest_rip, cfg, read_guest);
+    let pins = if cfg.reg_pinning {
+        regalloc::allocate(&t)
+    } else {
+        [0; 16]
+    };
+    let mut a = Asm {
+        reloc_range: cfg.reloc_range,
+        pins,
+        ..Default::default()
+    };
+    let mut result = CompiledCharm {
+        guest_rip,
+        guest_len: 0,
+        guest_ranges: Vec::new(),
+        code: Vec::new(),
+        relocs: Vec::new(),
+        exit_kind: ExitKind::Continue,
+        unimplemented_rip: t.unsupported,
+        insn_map: Vec::new(),
+        link_sites: Vec::new(),
+        pins,
+        block_count: t.blocks,
+    };
+    let live = cfg.dead_flags.then(|| liveness::analyse(&t));
+    let joins = t.joins();
+    let private_frame = cfg.escape_tso && !t.insns.iter().any(tso::frame_escapes);
+    let mut offsets = Vec::new();
+    let mut internal = Vec::new();
+    let mut exits = Vec::new();
+    let mut pending: Option<alu::Flags> = None;
+    a.begin();
+    // A back edge can carry a dirty register to a trap before its first
+    // textual write. Only pins written somewhere in this trace need saving.
+    a.dirty = t.written;
+    let mut fallthrough = Some(guest_rip);
+    for (k, i) in t.insns.iter().enumerate() {
+        let start = a.pos();
+        offsets.push(start);
+        result.guest_len += i.len();
+        match result.guest_ranges.last_mut() {
+            Some((ip, n)) if ip.wrapping_add(*n as u64) == i.ip() => *n += i.len(),
+            _ => result.guest_ranges.push((i.ip(), i.len())),
+        }
+        a.order_memory = !(private_frame && tso::is_thread_private(i));
+        a.skip_flags = live
+            .as_ref()
+            .is_some_and(|l| !i.is_string_instruction() && l.out[k] & liveness::writes(i) == 0);
+        fallthrough = Some(i.next_ip());
+        if t.unsupported == Some(i.ip()) {
+            result.exit_kind = ExitKind::Unimplemented;
+            a.imm(0, i.ip());
+            a.exit(result.exit_kind, i.len() as u64);
+            fallthrough = None;
+        } else if i.is_jmp_short_or_near() {
+            if let Some(target) = t.target(i) {
+                if target != k + 1 {
+                    internal.push((a.branch(14), target));
+                }
+            } else {
+                link(&mut a, &mut result, i.near_branch_target(), false);
+            }
+            fallthrough = None;
+        } else if conditional(i) {
+            let cond = a.branch_condition(i);
+            let at = a.branch(cond);
+            if let Some(target) = t.target(i) {
+                internal.push((at, target));
+            } else {
+                exits.push((at, i.near_branch_target()));
+            }
+            if let Some(flags) = pending.take() {
+                flags.publish(&mut a);
+            }
+        } else if !live
+            .as_ref()
+            .is_some_and(|l| alu::emit(&mut a, &t, k, l, &joins, &mut pending))
+            && let Some((kind, aux)) = a.lift(i).expect("preflighted SPELL instruction")
+        {
+            result.exit_kind = kind;
+            if i.mnemonic() == Mnemonic::Call && i.op0_kind() == OpKind::NearBranch64 {
+                link(&mut a, &mut result, i.near_branch_target(), true)
+            } else {
+                a.exit(kind, aux);
+            }
+            fallthrough = None;
+        }
+        if a.pos() != start {
+            result
+                .insn_map
+                .push(((start * 4) as u32, i.ip(), i.len() as u8));
+        }
+    }
+    if let Some(ip) = fallthrough {
+        if let Some(&target) = t.labels.get(&ip) {
+            internal.push((a.branch(14), target));
+        } else {
+            link(&mut a, &mut result, ip, false);
+        }
+    }
+    for (at, target) in internal {
+        a.target(at, offsets[target]);
+    }
+    for (at, ip) in exits {
+        a.patch(at);
+        link(&mut a, &mut result, ip, false);
+    }
+    result.code = a.code;
+    result.relocs = a.relocs;
+    result
+}
+
+fn link(a: &mut Asm, result: &mut CompiledCharm, target_rip: u64, is_call: bool) {
+    // Direct CALL already materialised its target while pushing next_ip.
+    if !is_call {
+        a.imm(0, target_rip);
+    }
+    a.put(0, off::RIP);
+    if is_call {
+        a.imm(1, ExitKind::Call as u64);
+    }
+    a.store(if is_call { 1 } else { ZR }, STATE, off::EXIT_KIND, 32);
+    a.put(ZR, off::EXIT_AUX);
+    a.finish(true);
+    result.link_sites.push(LinkSite {
+        host_offset: ((a.pos() - 1) * 4) as u32,
+        target_rip,
+        is_call,
+    });
+}
+
+#[cfg(test)]
+mod tests;

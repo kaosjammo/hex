@@ -23,7 +23,9 @@ pub struct CompiledSpell {
     pub insn_map: Vec<(u32, u64, u8)>,
 }
 
-mod arm64;
+/// Shared low-level encoder for tiers that supply their own control flow.
+pub mod arm64;
+pub use lift::{reg_off, width};
 mod flags;
 mod integer;
 mod lift;

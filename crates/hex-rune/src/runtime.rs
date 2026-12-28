@@ -26,7 +26,7 @@ unsafe extern "system" {
 pub fn teb() -> usize {
     unsafe { hex_teb() }
 }
-fn peb() -> usize {
+pub fn peb() -> usize {
     unsafe { *((teb() + 0x60) as *const usize) }
 }
 pub fn area() -> usize {

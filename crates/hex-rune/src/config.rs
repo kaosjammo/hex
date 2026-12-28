@@ -1,0 +1,91 @@
+use crate::runtime::peb;
+use alloc::{string::String, vec::Vec};
+
+#[derive(Clone, Copy)]
+pub struct Config {
+    pub chain: bool,
+    pub ibc: bool,
+    pub profile: bool,
+    pub charm: hex_charm::CharmConfig,
+    pub mb: usize,
+}
+
+impl Config {
+    pub fn spell(self) -> bool {
+        !self.chain && !self.charm.dead_flags && !self.charm.reg_pinning && !self.charm.trace_fusion
+    }
+    pub fn legacy(self) -> bool {
+        self.spell() && !self.ibc && self.mb == 0
+    }
+}
+
+// ProcessInit precedes all guest threads. Immutable from that point.
+use core::sync::atomic::{AtomicPtr, Ordering};
+static CONFIG: AtomicPtr<Config> = AtomicPtr::new(core::ptr::null_mut());
+pub fn get() -> Config {
+    unsafe { *CONFIG.load(Ordering::Acquire) }
+}
+
+pub fn init() {
+    let mut cfg = Config {
+        chain: true,
+        ibc: true,
+        profile: false,
+        charm: Default::default(),
+        mb: 64,
+    };
+    let mut path = Vec::new();
+    let mut explicit_budget = false;
+    unsafe {
+        let params = *((peb() + 0x20) as *const usize);
+        let mut p = *((params + 0x80) as *const *const u16);
+        while !p.is_null() && *p != 0 {
+            let start = p;
+            while *p != 0 {
+                p = p.add(1);
+            }
+            let line = core::slice::from_raw_parts(start, p.offset_from(start) as usize);
+            p = p.add(1);
+            let Some(eq) = line.iter().position(|&c| c == 61) else {
+                continue;
+            };
+            let key = String::from_utf16_lossy(&line[..eq]);
+            let val = &line[eq + 1..];
+            let flag = val == [49];
+            match key.as_str() {
+                "HEX_GRIMOIRE" => path.extend_from_slice(val),
+                "HEX_CODE_CACHE_MB" => {
+                    if let Ok(mb) = String::from_utf16_lossy(val).parse::<usize>() {
+                        explicit_budget = true;
+                        cfg.mb = mb.min(usize::MAX >> 20);
+                    }
+                }
+                _ if !flag && val != [48] => continue,
+                "HEX_CHARM_CHAIN" => cfg.chain = flag,
+                "HEX_CHARM_IBC" => cfg.ibc = flag,
+                "HEX_CHARM_REGPIN" => cfg.charm.reg_pinning = flag,
+                "HEX_CHARM_DEADFLAGS" => cfg.charm.dead_flags = flag,
+                "HEX_CHARM_TRACE" => cfg.charm.trace_fusion = flag,
+                "HEX_PROFILE" => cfg.profile = flag,
+                _ => {}
+            }
+        }
+    }
+    if cfg.spell() && !cfg.ibc && path.is_empty() && !explicit_budget {
+        cfg.mb = 0;
+    }
+    if !cfg.legacy() {
+        if cfg.mb == 0 {
+            cfg.mb = 64;
+        }
+        hex_ward::on_epoch_reset(hex_curse::reclaim_before_epoch);
+        hex_ward::set_budget_bytes(cfg.mb.max(1) << 20);
+    }
+    CONFIG.store(
+        alloc::boxed::Box::into_raw(alloc::boxed::Box::new(cfg)),
+        Ordering::Release,
+    );
+    if !path.is_empty() {
+        crate::pack::init(&path);
+    }
+}

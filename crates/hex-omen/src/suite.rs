@@ -69,6 +69,8 @@ impl Case {
 }
 struct Oracle {
     child: Child,
+    tier: u8,
+    words: u64,
     coverage: std::collections::BTreeSet<iced_x86::Mnemonic>,
     total: usize,
     failed: usize,
@@ -83,8 +85,17 @@ impl Oracle {
         }
         let tx = self.child.stdin.as_mut().unwrap();
         tx.write_all(&(bytes.len() as u16).to_le_bytes()).unwrap();
+        tx.write_all(&[self.tier]).unwrap();
         tx.write_all(bytes).unwrap();
         write_state(tx, &c.state, &c.mem).unwrap();
+        let mut words = [0; 4];
+        self.child
+            .stdout
+            .as_mut()
+            .unwrap()
+            .read_exact(&mut words)
+            .unwrap_or_else(|e| panic!("worker error {e} for {bytes:02x?}"));
+        self.words += u32::from_le_bytes(words) as u64;
         read_state(self.child.stdout.as_mut().unwrap())
             .unwrap_or_else(|e| panic!("worker error {e} for {bytes:02x?}"))
     }
@@ -101,7 +112,10 @@ impl Oracle {
         if got != want || mem != actual {
             self.failed += 1;
             if self.failed <= 20 {
-                eprintln!("case {} {bytes:02x?}, native -> SPELL", self.total);
+                eprintln!(
+                    "case {} {bytes:02x?}, native -> {}",
+                    self.total, TIERS[self.tier as usize]
+                );
                 for k in 0..16 {
                     if want.gpr[k] != got.gpr[k] {
                         eprintln!("gpr{k}: {:016x} -> {:016x}", want.gpr[k], got.gpr[k])
@@ -135,11 +149,16 @@ impl Oracle {
         self.contracts += 1
     }
 }
+const TIERS: [&str; 2] = ["SPELL", "CHARM"];
 pub fn verify() -> io::Result<()> {
-    if env::args().nth(1).as_deref() != Some("--verify-all") {
-        eprintln!("Usage: hex-omen --verify-all");
-        std::process::exit(2)
-    }
+    let tiers = match env::args().nth(1).as_deref() {
+        Some("--verify-all") => 0..=1,
+        Some("--charm") => 1..=1,
+        _ => {
+            eprintln!("Usage: hex-omen --verify-all | --charm");
+            std::process::exit(2)
+        }
+    };
     let profile = if cfg!(debug_assertions) {
         "debug"
     } else {
@@ -161,39 +180,66 @@ pub fn verify() -> io::Result<()> {
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .spawn()?;
+    let mut sizes = [0; 2];
+    let mut mismatches = 0;
     let mut oracle = Oracle {
         child,
+        tier: 0,
+        words: 0,
         coverage: Default::default(),
         total: 0,
         failed: 0,
         contracts: 0,
     };
-    deterministic(&mut oracle);
-    let count = oracle.total;
-    let failed = oracle.failed;
-    println!("Deterministic: {}/{count} passed", count - failed);
-    fuzz(&mut oracle);
-    let total = oracle.total - count;
-    println!(
-        "Random multi-instruction: {}/{total} passed",
-        total - (oracle.failed - failed)
-    );
-    contracts(&mut oracle);
-    println!(
-        "Additional ARM64 contract checks: {} passed",
-        oracle.contracts
-    );
-    println!("Decoded mnemonics covered: {}", oracle.coverage.len());
-    if env::var_os("OMEN_COVERAGE").is_some() {
-        println!("{:?}", oracle.coverage)
+    for tier in tiers {
+        oracle.tier = tier;
+        oracle.words = 0;
+        oracle.total = 0;
+        oracle.failed = 0;
+        oracle.contracts = 0;
+        oracle.coverage.clear();
+        let name = TIERS[tier as usize];
+        println!("Verifying {name}");
+        traces(&mut oracle);
+        deterministic(&mut oracle);
+        let count = oracle.total;
+        let failed = oracle.failed;
+        println!("Deterministic: {}/{count} passed", count - failed);
+        fuzz(&mut oracle);
+        let total = oracle.total - count;
+        println!(
+            "Random multi-instruction: {}/{total} passed",
+            total - (oracle.failed - failed)
+        );
+        contracts(&mut oracle);
+        println!(
+            "Additional ARM64 contract checks: {} passed",
+            oracle.contracts
+        );
+        println!("Decoded mnemonics covered: {}", oracle.coverage.len());
+        if env::var_os("OMEN_COVERAGE").is_some() {
+            println!("{:?}", oracle.coverage)
+        }
+        println!(
+            "Native vs {name}: {} cases, {} mismatches",
+            oracle.total, oracle.failed
+        );
+        sizes[tier as usize] = oracle.words;
+        mismatches += oracle.failed;
     }
     drop(oracle.child.stdin.take());
     assert!(oracle.child.wait()?.success());
-    println!(
-        "Native vs SPELL: {} cases, {} mismatches",
-        oracle.total, oracle.failed
-    );
-    if oracle.failed != 0 {
+    if sizes[0] != 0 {
+        println!(
+            "Generated code including contracts: SPELL {} words vs CHARM {} words ({:.2}% reduction)",
+            sizes[0],
+            sizes[1],
+            100.0 * (1.0 - sizes[1] as f64 / sizes[0] as f64)
+        );
+    } else {
+        println!("CHARM {} words", sizes[1]);
+    }
+    if mismatches != 0 {
         std::process::exit(1)
     }
     Ok(())
@@ -713,6 +759,25 @@ fn fuzz(o: &mut Oracle) {
 }
 fn contracts(o: &mut Oracle) {
     let c = Case::new();
+    // Two writes to pinned RAX followed by a divide trap or a rejected
+    // instruction must commit the earlier values and precise incoming flags.
+    for (suffix, kind, aux) in [
+        (&[0x48, 0xf7, 0xf3][..], ExitKind::Trap, 0),
+        (&[0xf4], ExitKind::Unimplemented, 1),
+    ] {
+        let mut t = c.clone();
+        t.state.gpr[RAX] = 1;
+        t.state.gpr[RBX] = 0;
+        let mut s = t.state.clone();
+        s.rip += 6;
+        s.gpr[RAX] = 3;
+        s.rflags = DEFAULT | CF | PF;
+        s.exit_kind = kind as u32;
+        s.exit_aux = aux;
+        let mut bytes = vec![0x48, 0xff, 0xc0, 0x48, 0xff, 0xc0];
+        bytes.extend(suffix);
+        o.contract(&t, &bytes, s);
+    }
     let mut misaligned = c.clone();
     misaligned.state.gpr[RSI] += 15;
     let mut s = misaligned.state.clone();
@@ -903,6 +968,109 @@ fn edges(o: &mut Oracle, c: &Case) {
                     o.check(&t, &[0xf2, 0x48, 0x0f, op, 0xc1])
                 }
             }
+        }
+    }
+}
+
+fn traces(o: &mut Oracle) {
+    let c = Case::new();
+    // Seven iterations. DEC preserves the carry from ADD.
+    o.check(&c, &[0x48, 0x01, 0xd8, 0x48, 0xff, 0xc9, 0x75, 0xf8]);
+    // Skip the padding byte, increment EAX until CMP sees seven.
+    o.check(
+        &c,
+        &[
+            0x31, 0xc0, 0xeb, 1, 0x90, 0xff, 0xc0, 0x83, 0xf8, 7, 0x75, 0xf9,
+        ],
+    );
+    // LOOP updates the implicit counter and preserves arithmetic flags.
+    o.check(&c, &[0x48, 0x01, 0xd8, 0xe2, 0xfb]);
+    // Six hot registers, including the high byte and SIMD/GPR transfers.
+    let mut code = Vec::new();
+    for _ in 0..4 {
+        code.extend([
+            0x48, 0x01, 0xd8, 0x48, 0x01, 0xca, 0x49, 0x01, 0xf8, 0x80, 0xc4, 1, 0x66, 0x48, 0x0f,
+            0x6e, 0xc0, 0x66, 0x48, 0x0f, 0x7e, 0xc3,
+        ]);
+    }
+    o.check(&c, &code);
+    // Live carry across the loop back edge, high-byte aliases and variable
+    // shift counts (including zero after masking).
+    o.check(&c, &[0x48, 0x11, 0xd8, 0x48, 0xff, 0xc9, 0x75, 0xf8]);
+    for count in [0, 1, 5, 31, 32, 63, 64, 255] {
+        let mut t = c.clone();
+        t.state.gpr[RCX] = count;
+        for m in [0xe0, 0xe8, 0xf8] {
+            o.check(&t, &[0x48, 0xd3, m, 0x48, 0x01, 0xd8]);
+            o.check(&t, &[0x66, 0xd3, m, 0x48, 0x01, 0xd8]);
+        }
+    }
+    o.check(&c, &[0x48, 0x0f, 0xaf, 0xc3, 0x48, 0x01, 0xd8]);
+    o.check(
+        &c,
+        &[
+            0x48, 0x01, 0xd8, 0x48, 0x89, 4, 0x24, 0x48, 0x8b, 0x14, 0x24,
+        ],
+    );
+    for op in [
+        &[0x48, 0xd3, 0xc0][..],
+        &[0xd3, 0xc8],
+        &[0x66, 0xd3, 0xc0],
+        &[0x48, 0x0f, 0xad, 0xd8],
+        &[0x48, 0x0f, 0xbc, 0xc3],
+        &[0x48, 0x0f, 0xbd, 0xc3],
+        &[0x48, 0x0f, 0xab, 0xd8],
+        &[0xf3, 0x48, 0x0f, 0xb8, 0xc3],
+        &[0x66, 0x0f, 0x2e, 0xc1],
+        &[0xf9, 0x9e],
+    ] {
+        let mut code = op.to_vec();
+        code.extend([0x48, 0x01, 0xd8]);
+        o.check(&c, &code);
+    }
+    // A branch directly into SETcc must not reuse the skipped CMP's NZCV.
+    o.check(&c, &[0x74, 3, 0x48, 0x39, 0xc8, 0x0f, 0x94, 0xc0]);
+    for cc in 0..16 {
+        for value in [0, 7, 8, u64::MAX, 1 << 63] {
+            let mut t = c.clone();
+            t.state.gpr[RAX] = value;
+            // Both internal join and external taken edge, all predicates.
+            o.check(
+                &t,
+                &[
+                    0x48,
+                    0x39,
+                    0xc8,
+                    0x70 + cc,
+                    3,
+                    0x48,
+                    0xff,
+                    0xc2,
+                    0x48,
+                    0x01,
+                    0xd8,
+                ],
+            );
+            o.check(&t, &[0x48, 0x39, 0xc8, 0x70 + cc, 91]);
+            o.check(
+                &t,
+                &[0x48, 0x39, 0xc8, 0x0f, 0x90 + cc, 0xc4, 0x48, 0x01, 0xd8],
+            );
+            o.check(
+                &t,
+                &[
+                    0x48,
+                    0x39,
+                    0xc8,
+                    0x48,
+                    0x0f,
+                    0x40 + cc,
+                    0xc3,
+                    0x48,
+                    0x01,
+                    0xd8,
+                ],
+            );
         }
     }
 }
