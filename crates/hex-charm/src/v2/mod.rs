@@ -9,7 +9,9 @@ use hex_spell::arm64::{Asm, DMB, DMB_LD, DMB_ST, ZR};
 use hex_state::{ExitKind, FlagOp, V2_GPRS};
 use iced_x86::{Mnemonic::*, OpKind};
 mod emit;
+mod isa;
 mod lower;
+pub(crate) use isa::supports as supports_ext;
 
 #[cfg(target_arch = "aarch64")]
 core::arch::global_asm!(
@@ -163,6 +165,12 @@ fn update_zext(zext: &mut [u8; 16], i: &iced_x86::Instruction) {
     }
     if i.op0_kind() == OpKind::Register && i.op0_register().is_gpr() {
         let d = i.op0_register().full_register().number();
+        if m == Mulx && i.op1_kind() == OpKind::Register && i.op1_register().is_gpr() {
+            let d1 = i.op1_register().full_register().number();
+            zext[d] = if hex_spell::width(i, 0) == 32 { 32 } else { 0 };
+            zext[d1] = zext[d];
+            return;
+        }
         let w0 = hex_spell::width(i, 0);
         match m {
             Movzx if w0 >= 32 => {
@@ -644,6 +652,8 @@ impl MemValCache {
             self.kill_reg(hex_state::RAX as u8);
         } else if matches!(m, Loop | Loope | Loopne) {
             self.kill_reg(hex_state::RCX as u8);
+        } else if m == Mulx && i.op1_kind() == OpKind::Register && i.op1_register().is_gpr() {
+            self.kill_reg(i.op1_register().full_register().number() as u8);
         }
     }
 }

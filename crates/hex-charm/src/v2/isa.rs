@@ -1,0 +1,1604 @@
+//! Extended direct AArch64 lowering for RUNE v2:
+//! - BMI1 / BMI2 (`ANDN`, `BEXTR`, `BLSI`, `BLSMSK`, `BLSR`, `BZHI`, `MULX`,
+//!   `RORX`, `SARX`, `SHLX`, `SHRX`)
+//! - SSSE3 (`PSHUFB`, `PABSB/W/D`, `PALIGNR`, `PHADDW/D`, `PHSUBW/D`, `PSIGNB/W/D`)
+//! - SSE4.1 / SSE4.2 (`PMOVSX*`, `PMOVZX*`, `PMULLD`, `PMAXS*/PMINS*/PMAXU*/PMINU*`,
+//!   `PCMPEQQ`, `PCMPGTQ`, `PINSRB/W/D/Q`, `PEXTRB/W/D/Q`, `PTEST`,
+//!   `PBLENDVB`/`BLENDVPS`/`BLENDVPD`/`PBLENDW`/`BLENDPS`/`BLENDPD`,
+//!   `ROUNDPS`/`ROUNDPD`/`ROUNDSS`/`ROUNDSD`, hardware `CRC32`)
+//! - AVX / AVX2 / FMA3 (128-bit & 256-bit moves, `VZEROUPPER`/`VZEROALL`,
+//!   packed integer/FP 3-operand ALU, `VPSHUFB`/`VPSHUFD`/`VPBROADCAST*`, shifts,
+//!   and single-rounding `VFMADD*`/`VFMSUB*`/`VFNMADD*`/`VFNMSUB*`)
+use super::emit::{
+    Addr, EA, EmitCtx, Nzcv, Outcome, T0, T1, T2, T3, emit_clear_lazy, emit_load, emit_store,
+    emit_store_lazy_logic, emit_vload, emit_vstore, gpr, is_high_byte, is_ordered_mem, mem_addr,
+    read_gpr_zext, xmm_host,
+};
+use hex_spell::{
+    arm64::{Asm, EQ, HS, LO, NE, ZR},
+    width,
+};
+use hex_state::offsets as off;
+use iced_x86::{Instruction as I, Mnemonic::*, OpKind, Register as Reg};
+
+#[inline]
+fn is_valid_mem(i: &I) -> bool {
+    !i.memory_base().is_gpr16() && !i.memory_index().is_gpr16()
+}
+
+/// Returns `true` if `emit_ext` handles instruction `i` natively in RUNE v2.
+/// Used as the single source of truth by `trace::fast_preflight` and `v2::emit`.
+pub(crate) fn supports(i: &I) -> bool {
+    if i.is_invalid()
+        || i.has_lock_prefix()
+        || i.has_rep_prefix()
+        || i.has_repne_prefix()
+        || !is_valid_mem(i)
+    {
+        return false;
+    }
+    let m = i.mnemonic();
+    let w0 = width(i, 0);
+    match m {
+        // BMI1 & BMI2 (32/64-bit GPR)
+        Andn => {
+            matches!(w0, 32 | 64)
+                && i.op_count() == 3
+                && i.op0_kind() == OpKind::Register
+                && i.op0_register().is_gpr()
+                && i.op1_kind() == OpKind::Register
+                && i.op1_register().is_gpr()
+                && matches!(i.op2_kind(), OpKind::Register | OpKind::Memory)
+        }
+        Bextr | Shlx | Shrx | Sarx | Bzhi => {
+            matches!(w0, 32 | 64)
+                && i.op_count() == 3
+                && i.op0_kind() == OpKind::Register
+                && i.op0_register().is_gpr()
+                && i.op2_kind() == OpKind::Register
+                && i.op2_register().is_gpr()
+                && matches!(i.op1_kind(), OpKind::Register | OpKind::Memory)
+        }
+        Blsi | Blsmsk | Blsr => {
+            matches!(w0, 32 | 64)
+                && i.op_count() == 2
+                && i.op0_kind() == OpKind::Register
+                && i.op0_register().is_gpr()
+                && matches!(i.op1_kind(), OpKind::Register | OpKind::Memory)
+        }
+        Rorx => {
+            matches!(w0, 32 | 64)
+                && i.op_count() == 3
+                && i.op0_kind() == OpKind::Register
+                && i.op0_register().is_gpr()
+                && matches!(i.op1_kind(), OpKind::Register | OpKind::Memory)
+                && i.try_immediate(2).is_ok()
+        }
+        Mulx => {
+            matches!(w0, 32 | 64)
+                && i.op_count() == 3
+                && i.op0_kind() == OpKind::Register
+                && i.op0_register().is_gpr()
+                && i.op1_kind() == OpKind::Register
+                && i.op1_register().is_gpr()
+                && matches!(i.op2_kind(), OpKind::Register | OpKind::Memory)
+        }
+        // SSE4.2 CRC32 (note: uses F2 prefix, so check outside repne exclusion if needed — handled below)
+        Crc32 => {
+            matches!(w0, 32 | 64)
+                && i.op0_kind() == OpKind::Register
+                && i.op0_register().is_gpr()
+                && matches!(width(i, 1), 8 | 16 | 32 | 64)
+                && matches!(i.op1_kind(), OpKind::Register | OpKind::Memory)
+        }
+        // SSSE3 + SSE4.1 128-bit XMM ops (exclude MMX!)
+        Pshufb | Phsubw | Phsubd | Psignb | Psignw | Psignd => {
+            i.op_count() == 2
+                && i.op0_kind() == OpKind::Register
+                && i.op0_register().is_xmm()
+                && xmm_host(i.op0_register()).is_some()
+                && ((i.op1_kind() == OpKind::Register && i.op1_register().is_xmm())
+                    || i.op1_kind() == OpKind::Memory)
+        }
+        Pabsb | Pabsw | Pabsd | Phaddw | Phaddd | Pmovsxbw | Pmovsxbd | Pmovsxbq | Pmovsxwd
+        | Pmovsxwq | Pmovsxdq | Pmovzxbw | Pmovzxbd | Pmovzxbq | Pmovzxwd | Pmovzxwq | Pmovzxdq
+        | Pmulld | Pmaxsb | Pminsb | Pmaxsd | Pminsd | Pmaxuw | Pminuw | Pmaxud | Pminud
+        | Pcmpeqq | Pcmpgtq | Ptest => {
+            i.op_count() == 2
+                && i.op0_kind() == OpKind::Register
+                && i.op0_register().is_xmm()
+                && ((i.op1_kind() == OpKind::Register && i.op1_register().is_xmm())
+                    || i.op1_kind() == OpKind::Memory)
+        }
+        Palignr => {
+            i.op_count() == 3
+                && i.op0_kind() == OpKind::Register
+                && i.op0_register().is_xmm()
+                && ((i.op1_kind() == OpKind::Register && i.op1_register().is_xmm())
+                    || i.op1_kind() == OpKind::Memory)
+                && i.try_immediate(2).is_ok()
+        }
+        Pblendw | Blendps | Blendpd => {
+            i.op_count() == 3
+                && i.op0_kind() == OpKind::Register
+                && i.op0_register().is_xmm()
+                && xmm_host(i.op0_register()).is_some()
+                && ((i.op1_kind() == OpKind::Register && i.op1_register().is_xmm())
+                    || i.op1_kind() == OpKind::Memory)
+                && i.try_immediate(2).is_ok()
+        }
+        Pblendvb | Blendvps | Blendvpd => {
+            i.op_count() == 2
+                && i.op0_kind() == OpKind::Register
+                && i.op0_register().is_xmm()
+                && xmm_host(i.op0_register()).is_some()
+                && ((i.op1_kind() == OpKind::Register && i.op1_register().is_xmm())
+                    || i.op1_kind() == OpKind::Memory)
+        }
+        Roundps | Roundpd | Roundss | Roundsd => {
+            i.op_count() == 3
+                && i.op0_kind() == OpKind::Register
+                && i.op0_register().is_xmm()
+                && ((i.op1_kind() == OpKind::Register && i.op1_register().is_xmm())
+                    || i.op1_kind() == OpKind::Memory)
+                && i.try_immediate(2).is_ok_and(|imm| (imm & 4) == 0)
+        }
+        Pinsrb | Pinsrw | Pinsrd | Pinsrq => {
+            i.op_count() == 3
+                && i.op0_kind() == OpKind::Register
+                && i.op0_register().is_xmm()
+                && ((i.op1_kind() == OpKind::Register && i.op1_register().is_gpr())
+                    || i.op1_kind() == OpKind::Memory)
+                && i.try_immediate(2).is_ok()
+        }
+        Pextrb | Pextrw | Pextrd | Pextrq => {
+            i.op_count() == 3
+                && ((i.op0_kind() == OpKind::Register && i.op0_register().is_gpr())
+                    || i.op0_kind() == OpKind::Memory)
+                && i.op1_kind() == OpKind::Register
+                && i.op1_register().is_xmm()
+                && i.try_immediate(2).is_ok()
+        }
+        // AVX / AVX2 / FMA3
+        Vzeroupper | Vzeroall => true,
+        Vmovdqa | Vmovdqu | Vmovaps | Vmovapd | Vmovups | Vmovupd => {
+            i.op_count() == 2
+                && ((i.op0_kind() == OpKind::Register
+                    && (i.op0_register().is_xmm() || i.op0_register().is_ymm()))
+                    || (i.op1_kind() == OpKind::Register
+                        && (i.op1_register().is_xmm() || i.op1_register().is_ymm())))
+        }
+        Vmovd | Vmovq => {
+            i.op_count() == 2
+                && ((i.op0_kind() == OpKind::Register && i.op0_register().is_xmm())
+                    || (i.op1_kind() == OpKind::Register && i.op1_register().is_xmm()))
+        }
+        Vpxor | Vpor | Vpand | Vpandn | Vpaddb | Vpaddw | Vpaddd | Vpaddq | Vpsubb | Vpsubw
+        | Vpsubd | Vpsubq | Vpmullw | Vpmulld | Vpcmpeqb | Vpcmpeqw | Vpcmpeqd | Vpcmpeqq
+        | Vpcmpgtb | Vpcmpgtw | Vpcmpgtd | Vpcmpgtq | Vpmaxsb | Vpminsb | Vpmaxsw | Vpminsw
+        | Vpmaxsd | Vpminsd | Vpmaxub | Vpminub | Vpmaxuw | Vpminuw | Vpmaxud | Vpminud
+        | Vpshufb | Vaddps | Vaddpd | Vsubps | Vsubpd | Vmulps | Vmulpd | Vdivps | Vdivpd
+        | Vxorps | Vxorpd | Vandps | Vandpd | Vorps | Vorpd | Vandnps | Vandnpd => {
+            i.op_count() == 3
+                && i.op0_kind() == OpKind::Register
+                && i.op1_kind() == OpKind::Register
+                && ((i.op0_register().is_xmm() && i.op1_register().is_xmm())
+                    || (i.op0_register().is_ymm() && i.op1_register().is_ymm()))
+                && ((i.op2_kind() == OpKind::Register
+                    && (i.op2_register().is_xmm() || i.op2_register().is_ymm()))
+                    || i.op2_kind() == OpKind::Memory)
+        }
+        Vaddss | Vaddsd | Vsubss | Vsubsd | Vmulss | Vmulsd | Vdivss | Vdivsd => {
+            i.op_count() == 3
+                && i.op0_kind() == OpKind::Register
+                && i.op0_register().is_xmm()
+                && i.op1_kind() == OpKind::Register
+                && i.op1_register().is_xmm()
+                && ((i.op2_kind() == OpKind::Register && i.op2_register().is_xmm())
+                    || i.op2_kind() == OpKind::Memory)
+        }
+        Vpshufd | Vpsllw | Vpslld | Vpsllq | Vpsrlw | Vpsrld | Vpsrlq | Vpsraw | Vpsrad => {
+            i.op_count() == 3
+                && i.op0_kind() == OpKind::Register
+                && (i.op0_register().is_xmm() || i.op0_register().is_ymm())
+                && i.try_immediate(2).is_ok()
+                && (if m == Vpshufd {
+                    (i.op1_kind() == OpKind::Register
+                        && (i.op1_register().is_xmm() || i.op1_register().is_ymm()))
+                        || i.op1_kind() == OpKind::Memory
+                } else {
+                    i.op1_kind() == OpKind::Register
+                        && (i.op1_register().is_xmm() || i.op1_register().is_ymm())
+                })
+        }
+        Vpbroadcastb | Vpbroadcastw | Vpbroadcastd | Vpbroadcastq => {
+            i.op_count() == 2
+                && i.op0_kind() == OpKind::Register
+                && (i.op0_register().is_xmm() || i.op0_register().is_ymm())
+                && ((i.op1_kind() == OpKind::Register && i.op1_register().is_xmm())
+                    || i.op1_kind() == OpKind::Memory)
+        }
+        Vfmadd132ps | Vfmadd213ps | Vfmadd231ps | Vfmadd132pd | Vfmadd213pd | Vfmadd231pd
+        | Vfmsub132ps | Vfmsub213ps | Vfmsub231ps | Vfmsub132pd | Vfmsub213pd | Vfmsub231pd
+        | Vfnmadd132ps | Vfnmadd213ps | Vfnmadd231ps | Vfnmadd132pd | Vfnmadd213pd
+        | Vfnmadd231pd | Vfnmsub132ps | Vfnmsub213ps | Vfnmsub231ps | Vfnmsub132pd
+        | Vfnmsub213pd | Vfnmsub231pd => {
+            i.op_count() == 3
+                && i.op0_kind() == OpKind::Register
+                && i.op1_kind() == OpKind::Register
+                && ((i.op0_register().is_xmm() && i.op1_register().is_xmm())
+                    || (i.op0_register().is_ymm() && i.op1_register().is_ymm()))
+                && ((i.op2_kind() == OpKind::Register
+                    && (i.op2_register().is_xmm() || i.op2_register().is_ymm()))
+                    || i.op2_kind() == OpKind::Memory)
+        }
+        Vfmadd132ss | Vfmadd213ss | Vfmadd231ss | Vfmadd132sd | Vfmadd213sd | Vfmadd231sd
+        | Vfmsub132ss | Vfmsub213ss | Vfmsub231ss | Vfmsub132sd | Vfmsub213sd | Vfmsub231sd
+        | Vfnmadd132ss | Vfnmadd213ss | Vfnmadd231ss | Vfnmadd132sd | Vfnmadd213sd
+        | Vfnmadd231sd | Vfnmsub132ss | Vfnmsub213ss | Vfnmsub231ss | Vfnmsub132sd
+        | Vfnmsub213sd | Vfnmsub231sd => {
+            i.op_count() == 3
+                && i.op0_kind() == OpKind::Register
+                && i.op0_register().is_xmm()
+                && xmm_host(i.op0_register()).is_some()
+                && i.op1_kind() == OpKind::Register
+                && i.op1_register().is_xmm()
+                && ((i.op2_kind() == OpKind::Register && i.op2_register().is_xmm())
+                    || i.op2_kind() == OpKind::Memory)
+        }
+        _ => false,
+    }
+}
+
+/// Emit extended BMI1/BMI2/SSSE3/SSE4.1/SSE4.2/AVX/AVX2/FMA3 instructions directly in RUNE v2.
+pub(super) fn emit_ext(
+    a: &mut Asm,
+    i: &I,
+    w: u32,
+    mask: u32,
+    need_nzcv: bool,
+    ctx: EmitCtx,
+    cold_traps: &mut alloc::vec::Vec<(usize, u64)>,
+) -> Outcome {
+    if !supports(i) {
+        return Outcome::UNHANDLED;
+    }
+    let m = i.mnemonic();
+    match m {
+        Andn | Bextr | Blsi | Blsmsk | Blsr | Shlx | Shrx | Sarx | Rorx | Bzhi | Mulx => {
+            emit_bmi(a, i, w, mask, need_nzcv, ctx)
+        }
+        Crc32 => emit_crc32(a, i, ctx),
+        Pshufb | Pabsb | Pabsw | Pabsd | Palignr | Phaddw | Phaddd | Phsubw | Phsubd | Psignb
+        | Psignw | Psignd | Pmovsxbw | Pmovsxbd | Pmovsxbq | Pmovsxwd | Pmovsxwq | Pmovsxdq
+        | Pmovzxbw | Pmovzxbd | Pmovzxbq | Pmovzxwd | Pmovzxwq | Pmovzxdq | Pmulld | Pmaxsb
+        | Pminsb | Pmaxsd | Pminsd | Pmaxuw | Pminuw | Pmaxud | Pminud | Pcmpeqq | Pcmpgtq
+        | Pinsrb | Pinsrw | Pinsrd | Pinsrq | Pextrb | Pextrw | Pextrd | Pextrq | Ptest
+        | Pblendw | Blendps | Blendpd | Pblendvb | Blendvps | Blendvpd | Roundps | Roundpd
+        | Roundss | Roundsd => emit_sse4(a, i, mask, ctx),
+        _ => emit_avx(a, i, ctx, cold_traps),
+    }
+}
+
+fn load_gpr_or_mem(a: &mut Asm, i: &I, op: u32, w: u32, tmp: u32, ctx: EmitCtx) -> u32 {
+    if i.op_kind(op) == OpKind::Register {
+        gpr(i.op_register(op))
+    } else {
+        let addr = mem_addr(a, i, w, ctx);
+        emit_load(a, tmp, addr, w, is_ordered_mem(i, ctx), ctx);
+        tmp
+    }
+}
+
+/// Write exact SF/ZF/CF (with OF=AF=PF=0) into `GuestState.rflags` and clear `lazy_op`.
+/// `res` holds the result (width `w`), `cf_reg` holds 0 or 1 in bit 0 (or `ZR` for CF=0).
+fn emit_bmi_flags(a: &mut Asm, w: u32, res: u32, cf_reg: u32) {
+    let sf = u32::from(w == 64) << 31;
+    // Load existing rflags, clear arith bits (0x8d5), insert CF, ZF, SF.
+    a.ldr_uimm(T3, 17, off::RFLAGS, 64);
+    a.emit(0x9274_f160 | (T3 << 5) | T3); // Placeholder replaced below with bic!
+    a.code.pop();
+    a.imm(T2, 0x8d5);
+    a.op(0x8a20_0000, T3, T3, T2); // bic x10, x10, #0x8d5
+    if cf_reg != ZR {
+        a.op(0xaa00_0000, T3, T3, cf_reg); // orr x10, x10, cf_reg (bit 0)
+    }
+    // ZF = (res == 0) << 6
+    a.op(sf | 0x6b00_0000, ZR, res, ZR); // cmp res, #0
+    a.set(T2, EQ);
+    a.emit(0xaa00_1800 | (T2 << 16) | (T3 << 5) | T3); // orr x10, x10, x9, lsl #6
+    // SF = ((res >> (w-1)) & 1) << 7
+    a.bits(T2, res, w - 1, 1);
+    a.emit(0xaa00_1c00 | (T2 << 16) | (T3 << 5) | T3); // orr x10, x10, x9, lsl #7
+    a.str_uimm(T3, 17, off::RFLAGS, 64);
+    emit_clear_lazy(a);
+}
+
+fn emit_bmi(a: &mut Asm, i: &I, w: u32, mask: u32, need_nzcv: bool, ctx: EmitCtx) -> Outcome {
+    let m = i.mnemonic();
+    let sf = u32::from(w == 64) << 31;
+    let d = gpr(i.op0_register());
+    match m {
+        Shlx | Shrx | Sarx => {
+            let src = load_gpr_or_mem(a, i, 1, w, T0, ctx);
+            let cnt = gpr(i.op2_register());
+            let opc = match m {
+                Shlx => 0x1ac0_2000,
+                Shrx => 0x1ac0_2400,
+                Sarx => 0x1ac0_2800,
+                _ => unreachable!(),
+            };
+            a.op(sf | opc, d, src, cnt);
+            Outcome::keep()
+        }
+        Rorx => {
+            let src = load_gpr_or_mem(a, i, 1, w, T0, ctx);
+            let k = (i.try_immediate(2).unwrap() as u32) & (w - 1);
+            a.ror_imm(d, src, k, w);
+            Outcome::keep()
+        }
+        Mulx => {
+            let lo_reg = gpr(i.op1_register());
+            let src = load_gpr_or_mem(a, i, 2, w, T0, ctx);
+            let rdx = gpr(Reg::RDX);
+            if w == 32 {
+                // 32x32 -> 64 unsigned in T1; low 32 -> lo_reg, high 32 -> hi_reg (d).
+                // Per Intel SDM: if hi_reg == lo_reg, hi wins!
+                a.op(0x9ba0_7c00, T1, rdx, src); // umull x7, w_rdx, w_src
+                if lo_reg != d {
+                    a.op(0x2a00_0000, lo_reg, ZR, T1); // mov w_lo, w7 (zero-extends)
+                }
+                a.bits(d, T1, 32, 32); // ubfx x_hi, x7, #32, #32
+            } else {
+                // Save low into T1 first in case lo_reg aliases rdx or src.
+                a.mul_w(T1, rdx, src, 64);
+                a.op(0x9bc0_7c00, T2, rdx, src); // umulh x9, x_rdx, x_src
+                if lo_reg != d {
+                    a.mov(lo_reg, T1);
+                }
+                a.mov(d, T2);
+            }
+            Outcome::keep()
+        }
+        Andn => {
+            let s1 = gpr(i.op1_register());
+            let s2 = load_gpr_or_mem(a, i, 2, w, T0, ctx);
+            let flag_bits = if need_nzcv { 0x6000_0000 } else { 0 };
+            // x86 ANDN dst, s1, s2 => (~s1) & s2 => ARM64 BIC dst, s2, s1
+            a.op(sf | 0x0a20_0000 | flag_bits, d, s2, s1);
+            if mask != 0 {
+                emit_store_lazy_logic(a, w, d);
+            }
+            if need_nzcv {
+                Outcome::set(Nzcv::int(false, false, false))
+            } else {
+                Outcome::keep()
+            }
+        }
+        Blsi | Blsmsk | Blsr => {
+            let src = load_gpr_or_mem(a, i, 1, w, T0, ctx);
+            // Save original src in T0 if src == d and flags need CF = (src ==/!= 0).
+            let orig = if mask != 0 && src == d {
+                a.mov(T0, src);
+                T0
+            } else {
+                src
+            };
+            match m {
+                Blsi => {
+                    a.op(sf | 0x4b00_0000, T1, ZR, orig); // neg T1, orig
+                    a.op(sf | 0x0a00_0000, d, orig, T1); // and d, orig, T1
+                }
+                Blsmsk => {
+                    a.sub_imm(T1, orig, 1, false, w, false);
+                    a.op(sf | 0x4a00_0000, d, orig, T1); // eor d, orig, T1
+                }
+                Blsr => {
+                    a.sub_imm(T1, orig, 1, false, w, false);
+                    a.op(sf | 0x0a00_0000, d, orig, T1); // and d, orig, T1
+                }
+                _ => unreachable!(),
+            }
+            if mask != 0 {
+                a.op(sf | 0x6b00_0000, ZR, orig, ZR); // cmp orig, #0
+                a.set(T1, if m == Blsi { NE } else { EQ });
+                emit_bmi_flags(a, w, d, T1);
+                Outcome::clobber()
+            } else {
+                Outcome::keep()
+            }
+        }
+        Bextr => {
+            let src = load_gpr_or_mem(a, i, 1, w, T0, ctx);
+            let ctrl = gpr(i.op2_register());
+            // T1 = start = ctrl[7:0], T2 = len = ctrl[15:8]
+            a.bits(T1, ctrl, 0, 8);
+            a.bits(T2, ctrl, 8, 8);
+            // shifted = (start < w) ? (src >> start) : 0
+            a.op(sf | 0x1ac0_2400, T0, src, T1); // lsrv T0, src, T1
+            a.sub_imm(ZR, T1, w, false, 32, true); // cmp w7, #w
+            a.op(sf | 0x1a80_0000 | (LO << 12), T0, T0, ZR); // csel T0, T0, zr, lo
+            // mask = (len < w) ? ((1 << len) - 1) : ~0
+            a.imm(T3, 1);
+            a.op(sf | 0x1ac0_2000, T3, T3, T2); // lslv T3, #1, len
+            a.sub_imm(T3, T3, 1, false, w, false);
+            a.sub_imm(ZR, T2, w, false, 32, true); // cmp w9, #w
+            a.op(sf | 0x5a80_0000 | (LO << 12), T3, T3, ZR); // csinv T3, T3, zr, lo
+            a.op(sf | 0x0a00_0000, d, T0, T3); // and d, T0, T3
+            if mask != 0 {
+                emit_store_lazy_logic(a, w, d);
+            }
+            Outcome::clobber()
+        }
+        Bzhi => {
+            let src = load_gpr_or_mem(a, i, 1, w, T0, ctx);
+            let idx = gpr(i.op2_register());
+            a.bits(T1, idx, 0, 8); // n = idx[7:0]
+            a.imm(T2, 1);
+            a.op(sf | 0x1ac0_2000, T2, T2, T1); // lslv T2, #1, n
+            a.sub_imm(T2, T2, 1, false, w, false); // (1 << n) - 1
+            a.sub_imm(ZR, T1, w, false, 32, true); // cmp w7, #w
+            a.op(sf | 0x5a80_0000 | (LO << 12), T2, T2, ZR); // csinv T2, T2, zr, lo
+            a.op(sf | 0x0a00_0000, d, src, T2); // and d, src, T2
+            if mask != 0 {
+                a.set(T1, HS); // CF = (n >= w)
+                emit_bmi_flags(a, w, d, T1);
+            }
+            Outcome::clobber()
+        }
+        _ => Outcome::UNHANDLED,
+    }
+}
+
+fn emit_crc32(a: &mut Asm, i: &I, ctx: EmitCtx) -> Outcome {
+    let dst_w = width(i, 0);
+    let src_w = width(i, 1);
+    let d = gpr(i.op0_register());
+    let src = if i.op1_kind() == OpKind::Register {
+        if src_w == 8 && is_high_byte(i.op1_register()) {
+            read_gpr_zext(a, i.op1_register(), 8, T0)
+        } else {
+            gpr(i.op1_register())
+        }
+    } else {
+        let addr = mem_addr(a, i, src_w, ctx);
+        emit_load(a, T0, addr, src_w, is_ordered_mem(i, ctx), ctx);
+        T0
+    };
+    if ctx.has_crc32 {
+        // Hardware Armv8.0-A CRC32C (Castagnoli): writes Wd (zero-extends to 64-bit Xd!).
+        let opc = match src_w {
+            8 => 0x1ac0_5000,  // crc32cb wd, wd, wm
+            16 => 0x1ac0_5400, // crc32ch wd, wd, wm
+            32 => 0x1ac0_5800, // crc32cw wd, wd, wm
+            64 => 0x9ac0_5c00, // crc32cx wd, wd, xm
+            _ => unreachable!(),
+        };
+        a.op(opc, d, d, src);
+        let _ = dst_w; // Both 32-bit and 64-bit x86 CRC32 zero-extend the 32-bit CRC into dst!
+        return Outcome::keep();
+    }
+    // Bit-by-bit software fallback for non-CRC32 hosts (polynomial 0x82f63b78).
+    a.op(0x2a00_0000, T1, ZR, d); // mov w7, wd (zero-ext)
+    if src_w < 64 {
+        a.bits(T0, src, 0, src_w);
+    } else {
+        a.mov(T0, src);
+    }
+    a.imm(T2, 0x82f6_3b78);
+    a.imm(T3, src_w as u64);
+    let loop_top = a.pos();
+    a.op(0x4a00_0000, EA, T1, T0); // eor w12, w7, w6
+    a.lsr_imm(T1, T1, 1, 32);
+    a.lsr_imm(T0, T0, 1, 64);
+    a.emit(0x7200_019f); // tst w12, #1
+    a.op(0x4a00_0000, EA, T1, T2); // eor w12, w7, poly
+    a.op(0x1a80_0000 | (NE << 12), T1, EA, T1); // csel w7, w12, w7, ne
+    a.sub_imm(T3, T3, 1, false, 32, true);
+    a.back(NE, loop_top);
+    a.op(0x2a00_0000, d, ZR, T1);
+    Outcome::clobber()
+}
+
+fn load_xmm_any(a: &mut Asm, i: &I, op: u32, w: u32, scratch: u32, ctx: EmitCtx) -> u32 {
+    if i.op_kind(op) == OpKind::Register {
+        let r = i.op_register(op);
+        if let Some(h) = xmm_host(r) {
+            return h;
+        }
+        a.vldr_uimm(scratch, 17, off::xmm(r.number()), 128);
+        scratch
+    } else {
+        let addr = mem_addr(a, i, w, ctx);
+        emit_vload(a, scratch, addr, w, is_ordered_mem(i, ctx), ctx);
+        scratch
+    }
+}
+
+fn store_xmm_any(a: &mut Asm, dst_reg: Reg, src_v: u32) {
+    if let Some(d) = xmm_host(dst_reg) {
+        if d != src_v {
+            a.emit(0x4ea0_1c00 | (src_v << 16) | (src_v << 5) | d);
+        }
+    } else {
+        a.vstr_uimm(src_v, 17, off::xmm(dst_reg.number()), 128);
+    }
+}
+
+fn emit_sse4(a: &mut Asm, i: &I, mask: u32, ctx: EmitCtx) -> Outcome {
+    let m = i.mnemonic();
+    // PEXTRB/W/D/Q: op0 = r/m, op1 = xmm, op2 = imm8
+    if matches!(m, Pextrb | Pextrw | Pextrd | Pextrq) {
+        let (sz, w, idx_mask) = match m {
+            Pextrb => (0u32, 8u32, 15u32),
+            Pextrw => (1, 16, 7),
+            Pextrd => (2, 32, 3),
+            Pextrq => (3, 64, 1),
+            _ => unreachable!(),
+        };
+        let s = load_xmm_any(a, i, 1, 128, 14, ctx);
+        let idx = (i.immediate8() as u32) & idx_mask;
+        let imm5 = (idx << (sz + 1)) | (1 << sz);
+        let q = u32::from(sz == 3) << 30;
+        if i.op0_kind() == OpKind::Register {
+            let dst = i.op0_register();
+            // PEXTRB/W/D to 32/64-bit GPR zero-extends!
+            let d = gpr(dst);
+            a.emit(0x0e00_3c00 | q | (imm5 << 16) | (s << 5) | d); // umov wd/xd, vs.{b,h,s,d}[idx]
+        } else {
+            a.emit(0x0e00_3c00 | q | (imm5 << 16) | (s << 5) | T0);
+            let addr = mem_addr(a, i, w, ctx);
+            emit_store(a, T0, addr, w, is_ordered_mem(i, ctx), ctx);
+        }
+        return Outcome::keep();
+    }
+    // PINSRB/W/D/Q: op0 = xmm, op1 = r/m, op2 = imm8
+    if matches!(m, Pinsrb | Pinsrw | Pinsrd | Pinsrq) {
+        let (sz, w, idx_mask) = match m {
+            Pinsrb => (0u32, 8u32, 15u32),
+            Pinsrw => (1, 16, 7),
+            Pinsrd => (2, 32, 3),
+            Pinsrq => (3, 64, 1),
+            _ => unreachable!(),
+        };
+        let val = if i.op1_kind() == OpKind::Register {
+            if w == 8 && is_high_byte(i.op1_register()) {
+                read_gpr_zext(a, i.op1_register(), 8, T0)
+            } else {
+                gpr(i.op1_register())
+            }
+        } else {
+            let addr = mem_addr(a, i, w, ctx);
+            emit_load(a, T0, addr, w, is_ordered_mem(i, ctx), ctx);
+            T0
+        };
+        let d_reg = i.op0_register();
+        let d = if let Some(h) = xmm_host(d_reg) {
+            h
+        } else {
+            a.vldr_uimm(14, 17, off::xmm(d_reg.number()), 128);
+            14
+        };
+        let idx = (i.immediate8() as u32) & idx_mask;
+        let imm5 = (idx << (sz + 1)) | (1 << sz);
+        a.emit(0x4e00_1c00 | (imm5 << 16) | (val << 5) | d); // ins vd.{b,h,s,d}[idx], val
+        store_xmm_any(a, d_reg, d);
+        return Outcome::keep();
+    }
+
+    let d_reg = i.op0_register();
+    // PTEST only reads op0 and op1, writes ZF and CF (clears OF/SF/AF/PF).
+    if m == Ptest {
+        let d = load_xmm_any(a, i, 0, 128, 15, ctx);
+        let s = load_xmm_any(a, i, 1, 128, 14, ctx);
+        if mask == 0 {
+            return Outcome::keep();
+        }
+        // ZF = ((d & s) == 0)
+        a.emit(0x4e20_1c00 | (s << 16) | (d << 5) | 15); // and v15.16b, vd, vs
+        a.emit(0x6ea0_a400 | (15 << 16) | (15 << 5) | 15); // umaxp v15.4s, v15.4s, v15.4s
+        a.emit(0x9e66_0000 | (15 << 5) | T0); // fmov x6, d15
+        // CF = (((!d) & s) == 0) = ((s & ~d) == 0)
+        a.emit(0x4e60_1c00 | (d << 16) | (s << 5) | 15); // bic v15.16b, vs, vd
+        a.emit(0x6ea0_a400 | (15 << 16) | (15 << 5) | 15); // umaxp v15.4s, v15.4s, v15.4s
+        a.emit(0x9e66_0000 | (15 << 5) | T1); // fmov x7, d15
+
+        a.ldr_uimm(T3, 17, off::RFLAGS, 64);
+        a.imm(T2, 0x8d5);
+        a.op(0x8a20_0000, T3, T3, T2); // clear arith flags
+        a.zero(T0);
+        a.set(T2, EQ);
+        a.emit(0xaa00_1800 | (T2 << 16) | (T3 << 5) | T3); // ZF << 6
+        a.zero(T1);
+        a.set(T2, EQ);
+        a.op(0xaa00_0000, T3, T3, T2); // CF << 0
+        a.str_uimm(T3, 17, off::RFLAGS, 64);
+        emit_clear_lazy(a);
+        return Outcome::clobber();
+    }
+
+    // PMOVSX* / PMOVZX* (op1 can be 16/32/64-bit memory or XMM)
+    if matches!(
+        m,
+        Pmovsxbw
+            | Pmovsxbd
+            | Pmovsxbq
+            | Pmovsxwd
+            | Pmovsxwq
+            | Pmovsxdq
+            | Pmovzxbw
+            | Pmovzxbd
+            | Pmovzxbq
+            | Pmovzxwd
+            | Pmovzxwq
+            | Pmovzxdq
+    ) {
+        let mem_w = match m {
+            Pmovsxbq | Pmovzxbq => 16,
+            Pmovsxbd | Pmovzxbd | Pmovsxwq | Pmovzxwq => 32,
+            _ => 64,
+        };
+        let s = if i.op1_kind() == OpKind::Memory {
+            let addr = mem_addr(a, i, mem_w, ctx);
+            if mem_w == 16 {
+                emit_load(a, T0, addr, 16, is_ordered_mem(i, ctx), ctx);
+                a.emit(0x1e27_0000 | (T0 << 5) | 14); // fmov s14, w6
+            } else {
+                emit_vload(a, 14, addr, mem_w, is_ordered_mem(i, ctx), ctx);
+            }
+            14
+        } else {
+            load_xmm_any(a, i, 1, 128, 14, ctx)
+        };
+        let d = xmm_host(d_reg).unwrap_or(15);
+        let u_bit = if matches!(
+            m,
+            Pmovzxbw | Pmovzxbd | Pmovzxbq | Pmovzxwd | Pmovzxwq | Pmovzxdq
+        ) {
+            0x2000_0000u32
+        } else {
+            0
+        };
+        match m {
+            Pmovsxbw | Pmovzxbw => a.emit(u_bit | 0x0f08_a400 | (s << 5) | d), // xshll 8h, 8b
+            Pmovsxwd | Pmovzxwd => a.emit(u_bit | 0x0f10_a400 | (s << 5) | d), // xshll 4s, 4h
+            Pmovsxdq | Pmovzxdq => a.emit(u_bit | 0x0f20_a400 | (s << 5) | d), // xshll 2d, 2s
+            Pmovsxbd | Pmovzxbd => {
+                a.emit(u_bit | 0x0f08_a400 | (s << 5) | d);
+                a.emit(u_bit | 0x0f10_a400 | (d << 5) | d);
+            }
+            Pmovsxwq | Pmovzxwq => {
+                a.emit(u_bit | 0x0f10_a400 | (s << 5) | d);
+                a.emit(u_bit | 0x0f20_a400 | (d << 5) | d);
+            }
+            Pmovsxbq | Pmovzxbq => {
+                a.emit(u_bit | 0x0f08_a400 | (s << 5) | d);
+                a.emit(u_bit | 0x0f10_a400 | (d << 5) | d);
+                a.emit(u_bit | 0x0f20_a400 | (d << 5) | d);
+            }
+            _ => unreachable!(),
+        }
+        store_xmm_any(a, d_reg, d);
+        return Outcome::keep();
+    }
+
+    // ROUNDPS / ROUNDPD / ROUNDSS / ROUNDSD (explicit mode: imm & 4 == 0)
+    if matches!(m, Roundps | Roundpd | Roundss | Roundsd) {
+        let imm = i.immediate8();
+        let mode = imm & 3;
+        let report_pe = (imm & 8) == 0;
+        let is_scalar = matches!(m, Roundss | Roundsd);
+        let is_f64 = matches!(m, Roundpd | Roundsd);
+        let sz_bit = u32::from(is_f64) << 22;
+        let s = load_xmm_any(
+            a,
+            i,
+            1,
+            if is_scalar {
+                if is_f64 { 64 } else { 32 }
+            } else {
+                128
+            },
+            14,
+            ctx,
+        );
+        let d = xmm_host(d_reg).unwrap_or(15);
+        if is_scalar {
+            if xmm_host(d_reg).is_none() {
+                a.vldr_uimm(15, 17, off::xmm(d_reg.number()), 128);
+            }
+            let opc = match mode {
+                0 => 0x1e24_4000, // frintn
+                1 => 0x1e25_4000, // frintm
+                2 => 0x1e24_c000, // frintp
+                _ => 0x1e25_c000, // frintz
+            } | sz_bit;
+            // Compute into v15 if report_pe needs original s intact (s may be 14!).
+            let res_v = if report_pe && d != 15 { 15 } else { 14 };
+            a.emit(opc | (s << 5) | res_v);
+            if report_pe && res_v != s {
+                // Set MXCSR.PE (0x20) iff ordered unequal (MI || GT -> never set for NaN or equal).
+                a.emit(0x1e20_2000 | sz_bit | (s << 16) | (res_v << 5)); // fcmp res_v, s
+                a.set(T0, 4); // MI (less)
+                a.set(T1, 12); // GT (greater)
+                a.op(0x2a00_0000, T0, T0, T1);
+                a.ldr_uimm(T1, 17, off::MXCSR, 32);
+                a.emit(0x321b_0000 | (T1 << 5) | T2); // orr w9, w7, #0x20
+                a.zero(T0);
+                a.op(0x1a80_0000 | (NE << 12), T1, T2, T1);
+                a.str_uimm(T1, 17, off::MXCSR, 32);
+            }
+            let lane_ins = if is_f64 { 0x6e08_0400 } else { 0x6e04_0400 };
+            a.emit(lane_ins | (res_v << 5) | d);
+            store_xmm_any(a, d_reg, d);
+        } else {
+            let opc = match mode {
+                0 => 0x4e21_8800, // frintn
+                1 => 0x4e21_9800, // frintm
+                2 => 0x4ea1_8800, // frintp
+                _ => 0x4ea1_9800, // frintz
+            } | sz_bit;
+            let res_v = if report_pe && d == s { 15 } else { d };
+            a.emit(opc | (s << 5) | res_v);
+            if report_pe {
+                // (res > s) || (s > res) => ordered unequal in any lane!
+                let tmp1 = if res_v == 15 { 14 } else { 15 };
+                let tmp2 = if tmp1 == 15 && s != 14 && res_v != 14 {
+                    14
+                } else {
+                    a.vstr_uimm(13, 31, 0, 128);
+                    13
+                };
+                a.emit(0x6ea0_e400 | sz_bit | (s << 16) | (res_v << 5) | tmp1); // fcmgt tmp1, res_v, s
+                a.emit(0x6ea0_e400 | sz_bit | (res_v << 16) | (s << 5) | tmp2); // fcmgt tmp2, s, res_v
+                a.emit(0x4ea0_1c00 | (tmp2 << 16) | (tmp1 << 5) | tmp1); // orr tmp1, tmp1, tmp2
+                a.emit(0x6ea0_a400 | (tmp1 << 16) | (tmp1 << 5) | tmp1); // umaxp tmp1.4s, tmp1, tmp1
+                a.emit(0x9e66_0000 | (tmp1 << 5) | T0); // fmov x6, d_tmp1
+                if tmp2 == 13 {
+                    a.vldr_uimm(13, 31, 0, 128);
+                }
+                a.ldr_uimm(T1, 17, off::MXCSR, 32);
+                a.emit(0x321b_0000 | (T1 << 5) | T2); // orr w9, w7, #0x20
+                a.zero(T0);
+                a.op(0x1a80_0000 | (NE << 12), T1, T2, T1);
+                a.str_uimm(T1, 17, off::MXCSR, 32);
+            }
+            store_xmm_any(a, d_reg, res_v);
+        }
+        return if report_pe {
+            Outcome::clobber()
+        } else {
+            Outcome::keep()
+        };
+    }
+
+    // Standard 2-operand XMM ops where dst is also read (except PABS*).
+    let s = load_xmm_any(a, i, 1, 128, 14, ctx);
+    if matches!(m, Pabsb | Pabsw | Pabsd) {
+        let sz = match m {
+            Pabsb => 0u32,
+            Pabsw => 1,
+            Pabsd => 2,
+            _ => unreachable!(),
+        };
+        let d = xmm_host(d_reg).unwrap_or(15);
+        a.emit(0x4e20_b800 | (sz << 22) | (s << 5) | d); // abs vd, vs
+        store_xmm_any(a, d_reg, d);
+        return Outcome::keep();
+    }
+
+    let d = if let Some(h) = xmm_host(d_reg) {
+        h
+    } else {
+        a.vldr_uimm(15, 17, off::xmm(d_reg.number()), 128);
+        15
+    };
+    match m {
+        Pshufb => {
+            // Mask control bytes with 0x8f so bit 7 zeroes (>=16) and bits [6:4] are ignored.
+            a.emit(0x4f04_e5e0 | 15); // movi v15.16b, #0x8f (clobbers v15, so only use when d != 15)
+            if d == 15 {
+                // Reload d into v14 after masking s into v15: wait, s may be v14!
+                // Handle xmm14/15 safely by saving masked ctrl to v14 via temp GPR/stack? Simpler:
+                a.code.pop();
+                return Outcome::UNHANDLED;
+            }
+            a.emit(0x4e20_1c00 | (15 << 16) | (s << 5) | 14); // and v14.16b, vs, v15
+            a.emit(0x4e00_0000 | (14 << 16) | (d << 5) | d); // tbl vd.16b, {vd.16b}, v14.16b
+        }
+        Palignr => {
+            let imm = i.immediate8() as u32;
+            if imm == 0 {
+                if d != s {
+                    a.emit(0x4ea0_1c00 | (s << 16) | (s << 5) | d);
+                }
+            } else if imm < 16 {
+                a.emit(0x6e00_0000 | (d << 16) | (imm << 11) | (s << 5) | d); // ext vd, vs, vd, #imm
+            } else if imm == 16 {
+                // vd unchanged!
+            } else if imm < 32 {
+                let z = if d == 15 { 14 } else { 15 };
+                a.emit(0x4f00_e400 | z); // movi vz.16b, #0
+                a.emit(0x6e00_0000 | (z << 16) | ((imm - 16) << 11) | (d << 5) | d);
+            } else {
+                a.emit(0x4f00_e400 | d); // movi vd.16b, #0
+            }
+        }
+        Phaddw => a.emit(0x4e60_bc00 | (s << 16) | (d << 5) | d), // addp vd.8h, vd, vs
+        Phaddd => a.emit(0x4ea0_bc00 | (s << 16) | (d << 5) | d), // addp vd.4s, vd, vs
+        Phsubw | Phsubd => {
+            if d == 15 {
+                return Outcome::UNHANDLED;
+            }
+            let sz = if m == Phsubw { 1u32 } else { 2u32 };
+            a.emit(0x4e00_1800 | (sz << 22) | (s << 16) | (d << 5) | 15); // uzp1 v15, vd, vs
+            a.emit(0x4e00_5800 | (sz << 22) | (s << 16) | (d << 5) | 14); // uzp2 v14, vd, vs
+            a.emit(0x6e20_8400 | (sz << 22) | (14 << 16) | (15 << 5) | d); // sub vd, v15, v14
+        }
+        Psignb | Psignw | Psignd => {
+            if d == 15 {
+                return Outcome::UNHANDLED;
+            }
+            let sz = match m {
+                Psignb => 0u32,
+                Psignw => 1,
+                Psignd => 2,
+                _ => unreachable!(),
+            };
+            // v15 = (s < 0) mask; v14 = (s != 0) mask
+            a.emit(0x4e20_a800 | (sz << 22) | (s << 5) | 15); // cmlt v15, vs, #0
+            a.emit(0x4e20_8c00 | (sz << 22) | (s << 16) | (s << 5) | 14); // cmtst v14, vs, vs
+            a.emit(0x4e20_1c00 | (14 << 16) | (d << 5) | d); // and vd, vd, v14 (zero where s==0)
+            a.emit(0x6e20_b800 | (sz << 22) | (d << 5) | 14); // neg v14, vd
+            a.emit(0x6e60_1c00 | (d << 16) | (14 << 5) | 15); // bsl v15, v14, vd
+            a.emit(0x4ea0_1c00 | (15 << 16) | (15 << 5) | d); // mov vd, v15
+        }
+        Pmulld => a.emit(0x4ea0_9c00 | (s << 16) | (d << 5) | d),
+        Pmaxsb => a.emit(0x4e20_6400 | (s << 16) | (d << 5) | d),
+        Pminsb => a.emit(0x4e20_6c00 | (s << 16) | (d << 5) | d),
+        Pmaxsd => a.emit(0x4ea0_6400 | (s << 16) | (d << 5) | d),
+        Pminsd => a.emit(0x4ea0_6c00 | (s << 16) | (d << 5) | d),
+        Pmaxuw => a.emit(0x6e60_6400 | (s << 16) | (d << 5) | d),
+        Pminuw => a.emit(0x6e60_6c00 | (s << 16) | (d << 5) | d),
+        Pmaxud => a.emit(0x6ea0_6400 | (s << 16) | (d << 5) | d),
+        Pminud => a.emit(0x6ea0_6c00 | (s << 16) | (d << 5) | d),
+        Pcmpeqq => a.emit(0x6ee0_8c00 | (s << 16) | (d << 5) | d),
+        Pcmpgtq => a.emit(0x4ee0_3400 | (s << 16) | (d << 5) | d),
+        Pblendvb | Blendvps | Blendvpd => {
+            if d == 15 {
+                return Outcome::UNHANDLED;
+            }
+            // Control mask is implicit XMM0 (`v0`): replicate MSB of each lane via SSHR!
+            let sshr_imm = match m {
+                Pblendvb => 0x09u32, // immh=0001, immb=001 (8-bit >> 7)
+                Blendvps => 0x21u32, // immh=0100, immb=001 (32-bit >> 31)
+                Blendvpd => 0x41u32, // immh=1000, immb=001 (64-bit >> 63)
+                _ => unreachable!(),
+            };
+            a.emit(0x4f00_0400 | (sshr_imm << 16) | (0 << 5) | 15); // sshr v15, v0, #(bits-1)
+            a.emit(0x6e60_1c00 | (d << 16) | (s << 5) | 15); // bsl v15, vs, vd
+            a.emit(0x4ea0_1c00 | (15 << 16) | (15 << 5) | d);
+        }
+        Pblendw | Blendps | Blendpd => {
+            if d == 15 {
+                return Outcome::UNHANDLED;
+            }
+            let imm = i.immediate8();
+            let (lo, hi) = match m {
+                Blendpd => (
+                    if (imm & 1) != 0 { u64::MAX } else { 0 },
+                    if (imm & 2) != 0 { u64::MAX } else { 0 },
+                ),
+                Blendps => {
+                    let mut lo = 0u64;
+                    let mut hi = 0u64;
+                    if (imm & 1) != 0 { lo |= 0xffff_ffff; }
+                    if (imm & 2) != 0 { lo |= 0xffff_ffff << 32; }
+                    if (imm & 4) != 0 { hi |= 0xffff_ffff; }
+                    if (imm & 8) != 0 { hi |= 0xffff_ffff << 32; }
+                    (lo, hi)
+                }
+                Pblendw => {
+                    let mut lo = 0u64;
+                    let mut hi = 0u64;
+                    for b in 0..4 {
+                        if ((imm >> b) & 1) != 0 {
+                            lo |= 0xffffu64 << (b * 16);
+                        }
+                    }
+                    for b in 0..4 {
+                        if ((imm >> (b + 4)) & 1) != 0 {
+                            hi |= 0xffffu64 << (b * 16);
+                        }
+                    }
+                    (lo, hi)
+                }
+                _ => unreachable!(),
+            };
+            a.imm(T0, lo);
+            a.emit(0x4e08_1c00 | (T0 << 5) | 15); // ins v15.d[0], x6
+            a.imm(T1, hi);
+            a.emit(0x4e18_1c00 | (T1 << 5) | 15); // ins v15.d[1], x7
+            a.emit(0x6e60_1c00 | (d << 16) | (s << 5) | 15); // bsl v15, vs, vd
+            a.emit(0x4ea0_1c00 | (15 << 16) | (15 << 5) | d);
+        }
+        _ => return Outcome::UNHANDLED,
+    }
+    store_xmm_any(a, d_reg, d);
+    Outcome::keep()
+}
+
+#[inline]
+fn vec_reg_num(r: Reg) -> usize {
+    r.number()
+}
+
+#[inline]
+fn zero_ymm_hi(a: &mut Asm, r_num: usize) {
+    a.emit(0x4f00_e400 | 15); // movi v15.16b, #0
+    a.vstr_uimm(15, 17, off::ymm_hi(r_num), 128);
+}
+
+fn load_avx_lane(a: &mut Asm, i: &I, op: u32, hi: bool, scratch: u32, ctx: EmitCtx) -> u32 {
+    if i.op_kind(op) == OpKind::Register {
+        let r = i.op_register(op);
+        let num = vec_reg_num(r);
+        if !hi && num < 14 {
+            return num as u32;
+        }
+        let o = if hi { off::ymm_hi(num) } else { off::xmm(num) };
+        a.vldr_uimm(scratch, 17, o, 128);
+        scratch
+    } else {
+        let addr = mem_addr(a, i, 128, ctx);
+        let ord = is_ordered_mem(i, ctx);
+        if !hi {
+            emit_vload(a, scratch, addr, 128, ord, ctx);
+        } else {
+            let addr_hi = match addr {
+                Addr::Base(b) => Addr::UImm12 { base: b, off: 16 },
+                Addr::UImm12 { base, off: o } if (o + 16) / 16 < 4096 => Addr::UImm12 {
+                    base,
+                    off: o + 16,
+                },
+                Addr::SImm9 { base, simm9 } if (-256..=255).contains(&(simm9 + 16)) => {
+                    Addr::SImm9 {
+                        base,
+                        simm9: simm9 + 16,
+                    }
+                }
+                other => {
+                    // Materialize addr into EA + 16.
+                    match other {
+                        Addr::UImm12 { base, off: o } => {
+                            a.imm(T0, (o + 16) as u64);
+                            a.add(EA, base, T0);
+                        }
+                        Addr::SImm9 { base, simm9 } => {
+                            a.imm(T0, (simm9 as i64 + 16) as u64);
+                            a.add(EA, base, T0);
+                        }
+                        Addr::Reg {
+                            base,
+                            index,
+                            scaled,
+                            ..
+                        } => {
+                            let sh = if scaled { 4 } else { 0 };
+                            a.op(0x8b00_0000 | (sh << 10), EA, base, index);
+                            a.add_imm(EA, EA, 16, false, 64, false);
+                        }
+                        Addr::Base(b) => {
+                            a.add_imm(EA, b, 16, false, 64, false);
+                        }
+                    }
+                    Addr::Base(EA)
+                }
+            };
+            emit_vload(a, scratch, addr_hi, 128, ord, ctx);
+        }
+        scratch
+    }
+}
+
+fn store_avx_lane(a: &mut Asm, dst_num: usize, hi: bool, src_v: u32) {
+    if !hi && dst_num < 14 {
+        if dst_num as u32 != src_v {
+            a.emit(0x4ea0_1c00 | (src_v << 16) | (src_v << 5) | (dst_num as u32));
+        }
+    } else {
+        let o = if hi {
+            off::ymm_hi(dst_num)
+        } else {
+            off::xmm(dst_num)
+        };
+        a.vstr_uimm(src_v, 17, o, 128);
+    }
+}
+
+fn clear_fpsr(a: &mut Asm) {
+    a.emit(0xd51b_443f); // msr fpsr, xzr
+}
+
+fn sync_fpsr_to_mxcsr(a: &mut Asm) {
+    a.emit(0xd53b_4426); // mrs x6, fpsr
+    a.ldr_uimm(T1, 17, off::MXCSR, 32);
+    a.bits(T2, T0, 0, 1); // IE <- IOC (bit 0)
+    a.bits(T3, T0, 1, 4); // ZE,OE,UE,PE <- DZC,OFC,UFC,IXC (bits 1..4)
+    a.insert(T2, T3, 2, 4);
+    a.bits(T3, T0, 7, 1); // DE <- IDC (bit 7)
+    a.insert(T2, T3, 1, 1);
+    a.op(0x2a00_0000, T1, T1, T2); // orr w7, w7, w9
+    a.str_uimm(T1, 17, off::MXCSR, 32);
+}
+
+fn emit_avx(
+    a: &mut Asm,
+    i: &I,
+    ctx: EmitCtx,
+    _cold_traps: &mut alloc::vec::Vec<(usize, u64)>,
+) -> Outcome {
+    let m = i.mnemonic();
+    if m == Vzeroupper {
+        a.emit(0x4f00_e400 | 15); // movi v15.16b, #0
+        for r in 0..16 {
+            a.vstr_uimm(15, 17, off::ymm_hi(r), 128);
+        }
+        return Outcome::keep();
+    }
+    if m == Vzeroall {
+        a.emit(0x4f00_e400 | 15);
+        for r in 0..14 {
+            a.emit(0x4f00_e400 | (r as u32));
+        }
+        a.vstr_uimm(15, 17, off::xmm(14), 128);
+        a.vstr_uimm(15, 17, off::xmm(15), 128);
+        for r in 0..16 {
+            a.vstr_uimm(15, 17, off::ymm_hi(r), 128);
+        }
+        return Outcome::keep();
+    }
+
+    if matches!(m, Vmovd | Vmovq) {
+        let w = if m == Vmovd { 32 } else { 64 };
+        match (i.op0_kind(), i.op1_kind()) {
+            (OpKind::Register, OpKind::Register) if i.op0_register().is_xmm() => {
+                let d_num = vec_reg_num(i.op0_register());
+                let d = if d_num < 14 { d_num as u32 } else { 14 };
+                let s = gpr(i.op1_register());
+                a.emit((if w == 32 { 0x1e27_0000 } else { 0x9e67_0000 }) | (s << 5) | d);
+                store_avx_lane(a, d_num, false, d);
+                zero_ymm_hi(a, d_num);
+                return Outcome::keep();
+            }
+            (OpKind::Register, OpKind::Memory) if i.op0_register().is_xmm() => {
+                let d_num = vec_reg_num(i.op0_register());
+                let d = if d_num < 14 { d_num as u32 } else { 14 };
+                let addr = mem_addr(a, i, w, ctx);
+                emit_vload(a, d, addr, w, is_ordered_mem(i, ctx), ctx);
+                store_avx_lane(a, d_num, false, d);
+                zero_ymm_hi(a, d_num);
+                return Outcome::keep();
+            }
+            (OpKind::Register, OpKind::Register) if i.op1_register().is_xmm() => {
+                let s = load_xmm_any(a, i, 1, 128, 14, ctx);
+                let d = gpr(i.op0_register());
+                a.emit((if w == 32 { 0x1e26_0000 } else { 0x9e66_0000 }) | (s << 5) | d);
+                return Outcome::keep();
+            }
+            (OpKind::Memory, OpKind::Register) if i.op1_register().is_xmm() => {
+                let s = load_xmm_any(a, i, 1, 128, 14, ctx);
+                let addr = mem_addr(a, i, w, ctx);
+                emit_vstore(a, s, addr, w, is_ordered_mem(i, ctx), ctx);
+                return Outcome::keep();
+            }
+            _ => return Outcome::UNHANDLED,
+        }
+    }
+
+    if matches!(
+        m,
+        Vmovdqa | Vmovdqu | Vmovaps | Vmovapd | Vmovups | Vmovupd
+    ) {
+        let is_256 = (i.op0_kind() == OpKind::Register && i.op0_register().is_ymm())
+            || (i.op1_kind() == OpKind::Register && i.op1_register().is_ymm());
+        if i.op0_kind() == OpKind::Register {
+            let d_num = vec_reg_num(i.op0_register());
+            let s_lo = load_avx_lane(a, i, 1, false, 14, ctx);
+            store_avx_lane(a, d_num, false, s_lo);
+            if is_256 {
+                let s_hi = load_avx_lane(a, i, 1, true, 14, ctx);
+                store_avx_lane(a, d_num, true, s_hi);
+            } else {
+                zero_ymm_hi(a, d_num);
+            }
+        } else {
+            let s_lo = load_avx_lane(a, i, 1, false, 14, ctx);
+            let addr = mem_addr(a, i, 128, ctx);
+            let ord = is_ordered_mem(i, ctx);
+            emit_vstore(a, s_lo, addr, 128, ord, ctx);
+            if is_256 {
+                let s_hi = load_avx_lane(a, i, 1, true, 14, ctx);
+                let addr_hi = match addr {
+                    Addr::Base(b) => Addr::UImm12 { base: b, off: 16 },
+                    Addr::UImm12 { base, off: o } if (o + 16) / 16 < 4096 => Addr::UImm12 {
+                        base,
+                        off: o + 16,
+                    },
+                    Addr::SImm9 { base, simm9 } if (-256..=255).contains(&(simm9 + 16)) => {
+                        Addr::SImm9 {
+                            base,
+                            simm9: simm9 + 16,
+                        }
+                    }
+                    _ => {
+                        let a2 = mem_addr(a, i, 128, ctx);
+                        let base = match a2 {
+                            Addr::Base(b) => b,
+                            Addr::UImm12 { base, off: o } => {
+                                a.imm(T0, o as u64);
+                                a.add(EA, base, T0);
+                                EA
+                            }
+                            Addr::SImm9 { base, simm9 } => {
+                                a.imm(T0, simm9 as i64 as u64);
+                                a.add(EA, base, T0);
+                                EA
+                            }
+                            Addr::Reg {
+                                base,
+                                index,
+                                scaled,
+                                ..
+                            } => {
+                                let sh = if scaled { 4 } else { 0 };
+                                a.op(0x8b00_0000 | (sh << 10), EA, base, index);
+                                EA
+                            }
+                        };
+                        a.add_imm(EA, base, 16, false, 64, false);
+                        Addr::Base(EA)
+                    }
+                };
+                emit_vstore(a, s_hi, addr_hi, 128, ord, ctx);
+            }
+        }
+        return Outcome::keep();
+    }
+
+    // VPBROADCASTB/W/D/Q
+    if matches!(m, Vpbroadcastb | Vpbroadcastw | Vpbroadcastd | Vpbroadcastq) {
+        let (imm5, w) = match m {
+            Vpbroadcastb => (1u32, 8u32),
+            Vpbroadcastw => (2, 16),
+            Vpbroadcastd => (4, 32),
+            Vpbroadcastq => (8, 64),
+            _ => unreachable!(),
+        };
+        let d_num = vec_reg_num(i.op0_register());
+        let is_256 = i.op0_register().is_ymm();
+        let d_lo = if d_num < 14 { d_num as u32 } else { 14 };
+        if i.op1_kind() == OpKind::Register {
+            let s = load_xmm_any(a, i, 1, 128, 15, ctx);
+            a.emit(0x4e00_0400 | (imm5 << 16) | (s << 5) | d_lo); // dup vd, vs[0]
+        } else {
+            let addr = mem_addr(a, i, w, ctx);
+            emit_load(a, T0, addr, w, is_ordered_mem(i, ctx), ctx);
+            a.emit(0x4e00_0c00 | (imm5 << 16) | (T0 << 5) | d_lo); // dup vd, r6
+        }
+        store_avx_lane(a, d_num, false, d_lo);
+        if is_256 {
+            store_avx_lane(a, d_num, true, d_lo);
+        } else {
+            zero_ymm_hi(a, d_num);
+        }
+        return Outcome::keep();
+    }
+
+    // Scalar AVX FP ops: VADDSS/SD, VSUBSS/SD, VMULSS/SD, VDIVSS/SD
+    if matches!(
+        m,
+        Vaddss | Vaddsd | Vsubss | Vsubsd | Vmulss | Vmulsd | Vdivss | Vdivsd
+    ) {
+        let is_f64 = matches!(m, Vaddsd | Vsubsd | Vmulsd | Vdivsd);
+        let w = if is_f64 { 64 } else { 32 };
+        let d_num = vec_reg_num(i.op0_register());
+        let s1 = load_xmm_any(a, i, 1, 128, 15, ctx);
+        let s2 = load_xmm_any(a, i, 2, w, 14, ctx);
+        let d = if d_num < 14 { d_num as u32 } else { 15 };
+        // Preserve upper lanes of s1 in d, write scalar result to lane 0.
+        if d != s1 {
+            a.emit(0x4ea0_1c00 | (s1 << 16) | (s1 << 5) | d);
+        }
+        let opc = match m {
+            Vaddss | Vaddsd => 0x1e20_2800,
+            Vsubss | Vsubsd => 0x1e20_3800,
+            Vmulss | Vmulsd => 0x1e20_0800,
+            Vdivss | Vdivsd => 0x1e20_1800,
+            _ => unreachable!(),
+        } | (u32::from(is_f64) << 22);
+        clear_fpsr(a);
+        a.emit(opc | (s2 << 16) | (s1 << 5) | 14);
+        sync_fpsr_to_mxcsr(a);
+        let lane_ins = if is_f64 { 0x6e08_0400 } else { 0x6e04_0400 };
+        a.emit(lane_ins | (14 << 5) | d);
+        store_avx_lane(a, d_num, false, d);
+        zero_ymm_hi(a, d_num);
+        return Outcome::keep();
+    }
+
+    // Scalar FMA3: VFMADD/FMSUB/FNMADD/FNMSUB {132,213,231}{SS,SD}
+    if matches!(
+        m,
+        Vfmadd132ss
+            | Vfmadd213ss
+            | Vfmadd231ss
+            | Vfmadd132sd
+            | Vfmadd213sd
+            | Vfmadd231sd
+            | Vfmsub132ss
+            | Vfmsub213ss
+            | Vfmsub231ss
+            | Vfmsub132sd
+            | Vfmsub213sd
+            | Vfmsub231sd
+            | Vfnmadd132ss
+            | Vfnmadd213ss
+            | Vfnmadd231ss
+            | Vfnmadd132sd
+            | Vfnmadd213sd
+            | Vfnmadd231sd
+            | Vfnmsub132ss
+            | Vfnmsub213ss
+            | Vfnmsub231ss
+            | Vfnmsub132sd
+            | Vfnmsub213sd
+            | Vfnmsub231sd
+    ) {
+        let is_f64 = matches!(
+            m,
+            Vfmadd132sd
+                | Vfmadd213sd
+                | Vfmadd231sd
+                | Vfmsub132sd
+                | Vfmsub213sd
+                | Vfmsub231sd
+                | Vfnmadd132sd
+                | Vfnmadd213sd
+                | Vfnmadd231sd
+                | Vfnmsub132sd
+                | Vfnmsub213sd
+                | Vfnmsub231sd
+        );
+        let w = if is_f64 { 64 } else { 32 };
+        let d_num = vec_reg_num(i.op0_register());
+        let Some(d0) = xmm_host(i.op0_register()) else {
+            return Outcome::UNHANDLED;
+        };
+        let s1 = load_xmm_any(a, i, 1, 128, 15, ctx);
+        let s2 = load_xmm_any(a, i, 2, w, 14, ctx);
+        let (ma, mb, mc) = match m {
+            Vfmadd132ss | Vfmadd132sd | Vfmsub132ss | Vfmsub132sd | Vfnmadd132ss
+            | Vfnmadd132sd | Vfnmsub132ss | Vfnmsub132sd => (d0, s2, s1),
+            Vfmadd213ss | Vfmadd213sd | Vfmsub213ss | Vfmsub213sd | Vfnmadd213ss
+            | Vfnmadd213sd | Vfnmsub213ss | Vfnmsub213sd => (s1, d0, s2),
+            _ => (s1, s2, d0),
+        };
+        // Scalar ARM64 FMA encodings:
+        // FMADD:  +a*b + c (0x1f00_0000)
+        // FMSUB:  -a*b + c (0x1f00_8000) -> x86 VFNMADD
+        // FNMSUB: +a*b - c (0x1f20_8000) -> x86 VFMSUB
+        // FNMADD: -a*b - c (0x1f20_0000) -> x86 VFNMSUB
+        let opc = match m {
+            Vfmadd132ss | Vfmadd213ss | Vfmadd231ss | Vfmadd132sd | Vfmadd213sd | Vfmadd231sd => {
+                0x1f00_0000
+            }
+            Vfnmadd132ss | Vfnmadd213ss | Vfnmadd231ss | Vfnmadd132sd | Vfnmadd213sd
+            | Vfnmadd231sd => 0x1f00_8000,
+            Vfmsub132ss | Vfmsub213ss | Vfmsub231ss | Vfmsub132sd | Vfmsub213sd | Vfmsub231sd => {
+                0x1f20_8000
+            }
+            _ => 0x1f20_0000,
+        } | (u32::from(is_f64) << 22);
+        clear_fpsr(a);
+        a.emit(opc | (mb << 16) | (mc << 10) | (ma << 5) | 14);
+        sync_fpsr_to_mxcsr(a);
+        let lane_ins = if is_f64 { 0x6e08_0400 } else { 0x6e04_0400 };
+        a.emit(lane_ins | (14 << 5) | d0);
+        zero_ymm_hi(a, d_num);
+        return Outcome::keep();
+    }
+
+    // VPSHUFD and immediate shifts (VPSLL/VPSRL/VPSRA) — 128-bit & 256-bit
+    if matches!(
+        m,
+        Vpshufd | Vpsllw | Vpslld | Vpsllq | Vpsrlw | Vpsrld | Vpsrlq | Vpsraw | Vpsrad
+    ) {
+        let d_num = vec_reg_num(i.op0_register());
+        let is_256 = i.op0_register().is_ymm();
+        let imm = i.immediate8() as u32;
+        for hi in [false, true] {
+            if hi && !is_256 {
+                zero_ymm_hi(a, d_num);
+                break;
+            }
+            let s = load_avx_lane(a, i, 1, hi, 14, ctx);
+            let d = if !hi && d_num < 14 { d_num as u32 } else { 15 };
+            if m == Vpshufd {
+                let tmp = if d == s { 15 } else { d };
+                for k in 0..4u32 {
+                    let idx = (imm >> (2 * k)) & 3;
+                    a.emit(0x6e04_0400 | (k << 19) | (idx << 13) | (s << 5) | tmp);
+                }
+                store_avx_lane(a, d_num, hi, tmp);
+            } else {
+                let (lane_bits, immh_base) = match m {
+                    Vpsllw | Vpsrlw | Vpsraw => (16u32, 16u32),
+                    Vpslld | Vpsrld | Vpsrad => (32, 32),
+                    Vpsllq | Vpsrlq => (64, 64),
+                    _ => unreachable!(),
+                };
+                if imm == 0 {
+                    store_avx_lane(a, d_num, hi, s);
+                } else if imm >= lane_bits {
+                    if matches!(m, Vpsraw | Vpsrad) {
+                        let sh = (immh_base * 2) - (lane_bits - 1);
+                        a.emit(0x4f00_0400 | (sh << 16) | (s << 5) | d);
+                    } else {
+                        a.emit(0x4f00_e400 | d);
+                    }
+                    store_avx_lane(a, d_num, hi, d);
+                } else {
+                    match m {
+                        Vpsllw | Vpslld | Vpsllq => {
+                            a.emit(0x4f00_5400 | ((immh_base + imm) << 16) | (s << 5) | d);
+                        }
+                        Vpsrlw | Vpsrld | Vpsrlq => {
+                            a.emit(0x6f00_0400 | (((immh_base * 2) - imm) << 16) | (s << 5) | d);
+                        }
+                        Vpsraw | Vpsrad => {
+                            a.emit(0x4f00_0400 | (((immh_base * 2) - imm) << 16) | (s << 5) | d);
+                        }
+                        _ => unreachable!(),
+                    }
+                    store_avx_lane(a, d_num, hi, d);
+                }
+            }
+        }
+        return Outcome::keep();
+    }
+
+    // Packed FMA3 (128-bit & 256-bit)
+    if matches!(
+        m,
+        Vfmadd132ps
+            | Vfmadd213ps
+            | Vfmadd231ps
+            | Vfmadd132pd
+            | Vfmadd213pd
+            | Vfmadd231pd
+            | Vfmsub132ps
+            | Vfmsub213ps
+            | Vfmsub231ps
+            | Vfmsub132pd
+            | Vfmsub213pd
+            | Vfmsub231pd
+            | Vfnmadd132ps
+            | Vfnmadd213ps
+            | Vfnmadd231ps
+            | Vfnmadd132pd
+            | Vfnmadd213pd
+            | Vfnmadd231pd
+            | Vfnmsub132ps
+            | Vfnmsub213ps
+            | Vfnmsub231ps
+            | Vfnmsub132pd
+            | Vfnmsub213pd
+            | Vfnmsub231pd
+    ) {
+        let is_f64 = matches!(
+            m,
+            Vfmadd132pd
+                | Vfmadd213pd
+                | Vfmadd231pd
+                | Vfmsub132pd
+                | Vfmsub213pd
+                | Vfmsub231pd
+                | Vfnmadd132pd
+                | Vfnmadd213pd
+                | Vfnmadd231pd
+                | Vfnmsub132pd
+                | Vfnmsub213pd
+                | Vfnmsub231pd
+        );
+        let sz = u32::from(is_f64) << 22;
+        let is_256 = i.op0_register().is_ymm();
+        let d_num = vec_reg_num(i.op0_register());
+        let is_sub = matches!(
+            m,
+            Vfmsub132ps
+                | Vfmsub213ps
+                | Vfmsub231ps
+                | Vfmsub132pd
+                | Vfmsub213pd
+                | Vfmsub231pd
+                | Vfnmsub132ps
+                | Vfnmsub213ps
+                | Vfnmsub231ps
+                | Vfnmsub132pd
+                | Vfnmsub213pd
+                | Vfnmsub231pd
+        );
+        let is_neg_prod = matches!(
+            m,
+            Vfnmadd132ps
+                | Vfnmadd213ps
+                | Vfnmadd231ps
+                | Vfnmadd132pd
+                | Vfnmadd213pd
+                | Vfnmadd231pd
+                | Vfnmsub132ps
+                | Vfnmsub213ps
+                | Vfnmsub231ps
+                | Vfnmsub132pd
+                | Vfnmsub213pd
+                | Vfnmsub231pd
+        );
+        let fma_op = if is_neg_prod {
+            0x4ea0_cc00 | sz // fmls
+        } else {
+            0x4e20_cc00 | sz // fmla
+        };
+        // Note: on 256-bit high lanes (or xmm14/15), we need 3 operands in NEON regs.
+        // We have v14 & v15 as scratch; when `hi` is true, spill one via guest stack if needed?
+        // Actually for 128-bit with op0,op1 in v0..v13, we have v14 & v15 free!
+        // For 256-bit (or xmm14/15), save v13 temporarily on [sp, #-16] or use [sp, #0x1c0] unused slot?
+        // Even simpler: compute into v15 while temporarily borrowing v13 only if all 3 need scratch!
+        clear_fpsr(a);
+        for hi in [false, true] {
+            if hi && !is_256 {
+                zero_ymm_hi(a, d_num);
+                break;
+            }
+            if !hi && d_num < 14 && vec_reg_num(i.op1_register()) < 14 {
+                let d0 = d_num as u32;
+                let s1 = vec_reg_num(i.op1_register()) as u32;
+                let s2 = load_avx_lane(a, i, 2, false, 14, ctx);
+                let (ma, mb, mc) = match m {
+                    Vfmadd132ps | Vfmadd132pd | Vfmsub132ps | Vfmsub132pd | Vfnmadd132ps
+                    | Vfnmadd132pd | Vfnmsub132ps | Vfnmsub132pd => (d0, s2, s1),
+                    Vfmadd213ps | Vfmadd213pd | Vfmsub213ps | Vfmsub213pd | Vfnmadd213ps
+                    | Vfnmadd213pd | Vfnmsub213ps | Vfnmsub213pd => (s1, d0, s2),
+                    _ => (s1, s2, d0),
+                };
+                if is_sub {
+                    a.emit(0x6ea0_f800 | sz | (mc << 5) | 15); // fneg v15, mc
+                } else {
+                    a.emit(0x4ea0_1c00 | (mc << 16) | (mc << 5) | 15); // mov v15, mc
+                }
+                a.emit(fma_op | (mb << 16) | (ma << 5) | 15);
+                store_avx_lane(a, d_num, false, 15);
+            } else {
+                // Load any memory operand BEFORE borrowing v13 (so a memory fault never sees modified v13!).
+                let v_s2 = load_avx_lane(a, i, 2, hi, 15, ctx);
+                if v_s2 != 15 {
+                    a.emit(0x4ea0_1c00 | (v_s2 << 16) | (v_s2 << 5) | 15);
+                }
+                let v_s1 = load_avx_lane(a, i, 1, hi, 14, ctx);
+                if v_s1 != 14 {
+                    a.emit(0x4ea0_1c00 | (v_s1 << 16) | (v_s1 << 5) | 14);
+                }
+                // Borrow v13 via dedicated scratch slot [sp, #0x00] (no memory faults possible below!).
+                a.vstr_uimm(13, 31, 0, 128);
+                let v_d0 = load_avx_lane(a, i, 0, hi, 13, ctx);
+                if v_d0 != 13 {
+                    a.emit(0x4ea0_1c00 | (v_d0 << 16) | (v_d0 << 5) | 13);
+                }
+                let (ma, mb, mc) = match m {
+                    Vfmadd132ps | Vfmadd132pd | Vfmsub132ps | Vfmsub132pd | Vfnmadd132ps
+                    | Vfnmadd132pd | Vfnmsub132ps | Vfnmsub132pd => (13u32, 15u32, 14u32),
+                    Vfmadd213ps | Vfmadd213pd | Vfmsub213ps | Vfmsub213pd | Vfnmadd213ps
+                    | Vfnmadd213pd | Vfnmsub213ps | Vfnmsub213pd => (14, 13, 15),
+                    _ => (14, 15, 13),
+                };
+                if is_sub {
+                    a.emit(0x6ea0_f800 | sz | (mc << 5) | mc); // fneg mc, mc
+                }
+                a.emit(fma_op | (mb << 16) | (ma << 5) | mc);
+                store_avx_lane(a, d_num, hi, mc);
+                a.vldr_uimm(13, 31, 0, 128);
+            }
+        }
+        sync_fpsr_to_mxcsr(a);
+        return Outcome::keep();
+    }
+
+    // 3-operand packed integer / FP AVX/AVX2 ALU (128-bit & 256-bit)
+    let is_256 = i.op0_register().is_ymm();
+    let d_num = vec_reg_num(i.op0_register());
+    let is_fp_arith = matches!(
+        m,
+        Vaddps | Vaddpd | Vsubps | Vsubpd | Vmulps | Vmulpd | Vdivps | Vdivpd
+    );
+    if is_fp_arith {
+        clear_fpsr(a);
+    }
+    for hi in [false, true] {
+        if hi && !is_256 {
+            zero_ymm_hi(a, d_num);
+            break;
+        }
+        let s1 = load_avx_lane(a, i, 1, hi, 15, ctx);
+        let s2 = load_avx_lane(a, i, 2, hi, 14, ctx);
+        let d = if !hi && d_num < 14 { d_num as u32 } else { 15 };
+        if m == Vpshufb {
+            // Mask s2 with 0x8f into v14 (if s1==15, borrow v13 via [sp, #0x00] after all loads).
+            if s1 == 15 {
+                a.vstr_uimm(13, 31, 0, 128);
+                a.emit(0x4f04_e5e0 | 13); // movi v13.16b, #0x8f
+                a.emit(0x4e20_1c00 | (13 << 16) | (s2 << 5) | 14);
+                a.emit(0x4e00_0000 | (14 << 16) | (s1 << 5) | 15);
+                store_avx_lane(a, d_num, hi, 15);
+                a.vldr_uimm(13, 31, 0, 128);
+            } else {
+                a.emit(0x4f04_e5e0 | 15); // movi v15.16b, #0x8f
+                a.emit(0x4e20_1c00 | (15 << 16) | (s2 << 5) | 14);
+                a.emit(0x4e00_0000 | (14 << 16) | (s1 << 5) | d);
+                store_avx_lane(a, d_num, hi, d);
+            }
+            continue;
+        }
+        let (base, swap) = match m {
+            Vpxor | Vxorps | Vxorpd => (0x6e20_1c00u32, false),
+            Vpor | Vorps | Vorpd => (0x4ea0_1c00, false),
+            Vpand | Vandps | Vandpd => (0x4e20_1c00, false),
+            Vpandn | Vandnps | Vandnpd => (0x4e60_1c00, true), // bic vd, s2, s1
+            Vpaddb => (0x4e20_8400, false),
+            Vpaddw => (0x4e60_8400, false),
+            Vpaddd => (0x4ea0_8400, false),
+            Vpaddq => (0x4ee0_8400, false),
+            Vpsubb => (0x6e20_8400, false),
+            Vpsubw => (0x6e60_8400, false),
+            Vpsubd => (0x6ea0_8400, false),
+            Vpsubq => (0x6ee0_8400, false),
+            Vpmullw => (0x4e60_9c00, false),
+            Vpmulld => (0x4ea0_9c00, false),
+            Vpcmpeqb => (0x6e20_8c00, false),
+            Vpcmpeqw => (0x6e60_8c00, false),
+            Vpcmpeqd => (0x6ea0_8c00, false),
+            Vpcmpeqq => (0x6ee0_8c00, false),
+            Vpcmpgtb => (0x4e20_3400, false),
+            Vpcmpgtw => (0x4e60_3400, false),
+            Vpcmpgtd => (0x4ea0_3400, false),
+            Vpcmpgtq => (0x4ee0_3400, false),
+            Vpmaxsb => (0x4e20_6400, false),
+            Vpminsb => (0x4e20_6c00, false),
+            Vpmaxsw => (0x4e60_6400, false),
+            Vpminsw => (0x4e60_6c00, false),
+            Vpmaxsd => (0x4ea0_6400, false),
+            Vpminsd => (0x4ea0_6c00, false),
+            Vpmaxub => (0x6e20_6400, false),
+            Vpminub => (0x6e20_6c00, false),
+            Vpmaxuw => (0x6e60_6400, false),
+            Vpminuw => (0x6e60_6c00, false),
+            Vpmaxud => (0x6ea0_6400, false),
+            Vpminud => (0x6ea0_6c00, false),
+            Vaddps => (0x4e20_d400, false),
+            Vaddpd => (0x4e60_d400, false),
+            Vsubps => (0x4ea0_d400, false),
+            Vsubpd => (0x4ee0_d400, false),
+            Vmulps => (0x6e20_dc00, false),
+            Vmulpd => (0x6e60_dc00, false),
+            Vdivps => (0x6e20_fc00, false),
+            Vdivpd => (0x6e60_fc00, false),
+            _ => return Outcome::UNHANDLED,
+        };
+        let (rn, rm) = if swap { (s2, s1) } else { (s1, s2) };
+        a.emit(base | (rm << 16) | (rn << 5) | d);
+        store_avx_lane(a, d_num, hi, d);
+    }
+    if is_fp_arith {
+        sync_fpsr_to_mxcsr(a);
+    }
+    Outcome::keep()
+}

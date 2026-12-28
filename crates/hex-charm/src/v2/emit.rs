@@ -11,13 +11,13 @@ use hex_spell::{
 use hex_state::{ExitKind, RAX, RCX, RDI, RDX, RSI, V2_GPRS, lazy_flags, offsets as off};
 use iced_x86::{ConditionCode, Instruction as I, Mnemonic::*, OpKind, Register as Reg, RflagsBits as F};
 
-const T0: u32 = 6;
-const T1: u32 = 7;
-const T2: u32 = 9;
-const T3: u32 = 10;
+pub(super) const T0: u32 = 6;
+pub(super) const T1: u32 = 7;
+pub(super) const T2: u32 = 9;
+pub(super) const T3: u32 = 10;
 const T4: u32 = 11; // Dedicated to IMG_ANCHOR (`x11`) throughout JIT code; only clobbered inside rare DIV slow path (reloaded before return).
 const IMG_ANCHOR: u32 = 11;
-const EA: u32 = 12;
+pub(super) const EA: u32 = 12;
 
 #[derive(Clone, Copy, Debug)]
 pub(super) struct Nzcv {
@@ -62,7 +62,6 @@ pub(super) struct EmitCtx {
     pub use_lrcpc: bool,
     pub use_lrcpc2: bool,
     pub has_lse: bool,
-    #[allow(dead_code)]
     pub has_crc32: bool,
     pub gs_is_x18: bool,
     pub img_anchor: u64,
@@ -82,21 +81,21 @@ impl Outcome {
         nzcv: None,
         preserved_nzcv: false,
     };
-    fn keep() -> Self {
+    pub(super) fn keep() -> Self {
         Self {
             handled: true,
             nzcv: None,
             preserved_nzcv: true,
         }
     }
-    fn clobber() -> Self {
+    pub(super) fn clobber() -> Self {
         Self {
             handled: true,
             nzcv: None,
             preserved_nzcv: false,
         }
     }
-    fn set(nzcv: Nzcv) -> Self {
+    pub(super) fn set(nzcv: Nzcv) -> Self {
         Self {
             handled: true,
             nzcv: Some(nzcv),
@@ -111,12 +110,12 @@ pub(super) fn gpr(r: Reg) -> u32 {
 }
 
 #[inline(always)]
-fn is_high_byte(r: Reg) -> bool {
+pub(super) fn is_high_byte(r: Reg) -> bool {
     matches!(r, Reg::AH | Reg::BH | Reg::CH | Reg::DH)
 }
 
 #[derive(Clone, Copy)]
-enum Addr {
+pub(super) enum Addr {
     UImm12 { base: u32, off: usize },
     SImm9 { base: u32, simm9: i32 },
     Reg { base: u32, index: u32, opt: u32, scaled: bool },
@@ -284,7 +283,7 @@ fn emit_const_from_prev(a: &mut Asm, dst: u32, prev: u64, val: u64, img_anchor: 
     emit_const_anchor(a, dst, val, img_anchor);
 }
 
-fn mem_addr(a: &mut Asm, i: &I, access_w: u32, ctx: EmitCtx) -> Addr {
+pub(super) fn mem_addr(a: &mut Asm, i: &I, access_w: u32, ctx: EmitCtx) -> Addr {
     let seg = i.segment_prefix();
     let base = i.memory_base();
     let index = i.memory_index();
@@ -472,11 +471,11 @@ fn add_segment(a: &mut Asm, dst: u32, seg: Reg, ctx: EmitCtx) {
 }
 
 #[inline(always)]
-fn is_ordered_mem(i: &I, ctx: EmitCtx) -> bool {
+pub(super) fn is_ordered_mem(i: &I, ctx: EmitCtx) -> bool {
     ctx.order_memory && i.segment_prefix() != Reg::GS
 }
 
-fn emit_load(a: &mut Asm, dst: u32, addr: Addr, w: u32, ordered: bool, ctx: EmitCtx) {
+pub(super) fn emit_load(a: &mut Asm, dst: u32, addr: Addr, w: u32, ordered: bool, ctx: EmitCtx) {
     if ordered && w <= 64 {
         if ctx.use_lrcpc2
             && let Addr::SImm9 { base, simm9 } = addr
@@ -551,7 +550,7 @@ fn emit_load_signed(
     }
 }
 
-fn emit_store(a: &mut Asm, val: u32, addr: Addr, w: u32, ordered: bool, ctx: EmitCtx) {
+pub(super) fn emit_store(a: &mut Asm, val: u32, addr: Addr, w: u32, ordered: bool, ctx: EmitCtx) {
     if ordered && w <= 64 {
         if ctx.use_lrcpc2
             && let Addr::SImm9 { base, simm9 } = addr
@@ -582,7 +581,7 @@ fn emit_store(a: &mut Asm, val: u32, addr: Addr, w: u32, ordered: bool, ctx: Emi
     }
 }
 
-fn emit_vload(a: &mut Asm, v: u32, addr: Addr, w: u32, ordered: bool, ctx: EmitCtx) {
+pub(super) fn emit_vload(a: &mut Asm, v: u32, addr: Addr, w: u32, ordered: bool, ctx: EmitCtx) {
     if ordered && matches!(w, 32 | 64) {
         if ctx.use_lrcpc2
             && let Addr::SImm9 { base, simm9 } = addr
@@ -615,7 +614,7 @@ fn emit_vload(a: &mut Asm, v: u32, addr: Addr, w: u32, ordered: bool, ctx: EmitC
     }
 }
 
-fn emit_vstore(a: &mut Asm, v: u32, addr: Addr, w: u32, ordered: bool, ctx: EmitCtx) {
+pub(super) fn emit_vstore(a: &mut Asm, v: u32, addr: Addr, w: u32, ordered: bool, ctx: EmitCtx) {
     if ordered && matches!(w, 32 | 64) {
         if ctx.use_lrcpc2
             && let Addr::SImm9 { base, simm9 } = addr
@@ -649,7 +648,7 @@ fn emit_vstore(a: &mut Asm, v: u32, addr: Addr, w: u32, ordered: bool, ctx: Emit
 }
 
 #[inline(always)]
-fn read_gpr_zext(a: &mut Asm, r: Reg, w: u32, tmp: u32) -> u32 {
+pub(super) fn read_gpr_zext(a: &mut Asm, r: Reg, w: u32, tmp: u32) -> u32 {
     let h = gpr(r);
     match w {
         64 => h,
@@ -703,7 +702,7 @@ pub(super) fn emit_clear_lazy(a: &mut Asm) {
     a.str_uimm(ZR, 31, lazy_flags::OP_OFF, 64);
 }
 
-fn emit_store_lazy_logic(a: &mut Asm, w: u32, res: u32) {
+pub(super) fn emit_store_lazy_logic(a: &mut Asm, w: u32, res: u32) {
     a.imm(T2, lazy_flags::encode(lazy_flags::KIND_LOGIC, w));
     a.stp_off(T2, res, 31, lazy_flags::OP_OFF as i32);
 }
@@ -1534,14 +1533,6 @@ pub(super) fn try_fuse_simd_pair(a: &mut Asm, i0: &I, i1: &I) -> bool {
             Psubd => 0x6ea0_8400 | (m << 16) | (s << 5) | d,
             Psubq => 0x6ee0_8400 | (m << 16) | (s << 5) | d,
             Pmullw => 0x4e60_9c00 | (m << 16) | (s << 5) | d,
-            Addps => 0x4e20_d400 | (m << 16) | (s << 5) | d,
-            Addpd => 0x4e60_d400 | (m << 16) | (s << 5) | d,
-            Subps => 0x4ea0_d400 | (m << 16) | (s << 5) | d,
-            Subpd => 0x4ee0_d400 | (m << 16) | (s << 5) | d,
-            Mulps => 0x6e20_dc00 | (m << 16) | (s << 5) | d,
-            Mulpd => 0x6e60_dc00 | (m << 16) | (s << 5) | d,
-            Divps => 0x6e20_fc00 | (m << 16) | (s << 5) | d,
-            Divpd => 0x6e60_fc00 | (m << 16) | (s << 5) | d,
             _ => return false,
         };
         a.emit(word);
@@ -1901,9 +1892,14 @@ pub(super) fn emit_insn(
             emit_string_fast(a, i, ctx)
         }
         _ if i.op0_register().is_xmm() || i.op1_register().is_xmm() => {
-            emit_simd_fast(a, i, mask, ctx, cold_traps)
+            let out = emit_simd_fast(a, i, mask, ctx, cold_traps);
+            if out.handled {
+                out
+            } else {
+                super::isa::emit_ext(a, i, w, mask, need_nzcv, ctx, cold_traps)
+            }
         }
-        _ => Outcome::UNHANDLED,
+        _ => super::isa::emit_ext(a, i, w, mask, need_nzcv, ctx, cold_traps),
     }
 }
 
@@ -4034,7 +4030,7 @@ fn emit_string_fast(a: &mut Asm, i: &I, ctx: EmitCtx) -> Outcome {
     Outcome::clobber()
 }
 
-fn xmm_host(r: Reg) -> Option<u32> {
+pub(super) fn xmm_host(r: Reg) -> Option<u32> {
     (r.is_xmm() && r.number() < 14).then(|| r.number() as u32)
 }
 

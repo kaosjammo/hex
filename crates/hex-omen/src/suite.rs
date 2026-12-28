@@ -236,6 +236,14 @@ pub fn verify() -> io::Result<()> {
                 oracle.total - n,
                 oracle.failed - f
             );
+            let (n2, f2) = (oracle.total, oracle.failed);
+            v2_isa_extensions(&mut oracle);
+            println!(
+                "RUNE v2 ISA extensions (BMI1/2, SSSE3, SSE4.1/4.2, AVX/AVX2/FMA3): {} cases, {} mismatches (total mnemonics: {})",
+                oracle.total - n2,
+                oracle.failed - f2,
+                oracle.coverage.len()
+            );
         }
         mismatches += oracle.failed;
         if tier == 2 {
@@ -1169,4 +1177,197 @@ fn persistent(o: &mut Oracle) {
     o.tier = 8;
     o.check(&c, &[0xff, 0x16, 0xeb, 4, 0x48, 0xff, 0xc0, 0xc3]);
     o.tier = 2;
+}
+
+fn v2_isa_extensions(o: &mut Oracle) {
+    let mut base = Case::new();
+    // Populate non-zero ymm_hi and finite normal FP values in xmm0..xmm3 / ymm_hi for FMA/AVX tests.
+    let mut rng = Random(0xfeed_face_dead_beef);
+    for v in &mut base.state.ymm_hi {
+        *v = [rng.next(), rng.next()];
+    }
+    let f32_a = u32::from_le_bytes(1.5f32.to_le_bytes()) as u64
+        | ((u32::from_le_bytes((-2.25f32).to_le_bytes()) as u64) << 32);
+    let f32_b = u32::from_le_bytes(3.75f32.to_le_bytes()) as u64
+        | ((u32::from_le_bytes((-0.5f32).to_le_bytes()) as u64) << 32);
+    let f64_a = (-1.75f64).to_bits();
+    let f64_b = 2.5f64.to_bits();
+    let mut fp_case = base.clone();
+    fp_case.state.xmm[0] = [f32_a, f32_b];
+    fp_case.state.xmm[1] = [f32_b, f32_a];
+    fp_case.state.xmm[2] = [f32_a ^ 0x0080_0000, f32_b ^ 0x0080_0000];
+    fp_case.state.ymm_hi[0] = [f32_b, f32_a];
+    fp_case.state.ymm_hi[1] = [f32_a, f32_b];
+    fp_case.state.ymm_hi[2] = [f32_b ^ 0x0080_0000, f32_a ^ 0x0080_0000];
+    let mut f64_case = base.clone();
+    f64_case.state.xmm[0] = [f64_a, f64_b];
+    f64_case.state.xmm[1] = [f64_b, f64_a];
+    f64_case.state.xmm[2] = [0.625f64.to_bits(), (-3.125f64).to_bits()];
+    f64_case.state.ymm_hi[0] = [f64_b, f64_a];
+    f64_case.state.ymm_hi[1] = [f64_a, f64_b];
+    f64_case.state.ymm_hi[2] = [(-0.25f64).to_bits(), 4.5f64.to_bits()];
+
+    // ---- 1. BMI1 & BMI2 (32-bit & 64-bit, reg & mem, edge cases) ----
+    let bmi_undef = PF | AF;
+    let bextr_undef = SF | PF | AF;
+    // ANDN r32/r64 (reg & [rsi])
+    o.check(&base.flags(bmi_undef), &[0xc4, 0xe2, 0x70, 0xf2, 0xc2]); // andn eax, ecx, edx
+    o.check(&base.flags(bmi_undef), &[0xc4, 0xe2, 0xf0, 0xf2, 0xc2]); // andn rax, rcx, rdx
+    o.check(&base.flags(bmi_undef), &[0xc4, 0xe2, 0xf0, 0xf2, 0x06]); // andn rax, rcx, [rsi]
+    // BLSI, BLSMSK, BLSR (reg & [rsi], plus zero input edge case)
+    for src_zero in [false, true] {
+        let mut t = base.flags(bmi_undef);
+        if src_zero {
+            t.state.gpr[RCX] = 0;
+            t.state.gpr[RAX] = 0;
+        }
+        o.check(&t, &[0xc4, 0xe2, 0x78, 0xf3, 0xd9]); // blsi eax, ecx
+        o.check(&t, &[0xc4, 0xe2, 0xf8, 0xf3, 0xd9]); // blsi rax, rcx
+        o.check(&t, &[0xc4, 0xe2, 0xf8, 0xf3, 0xd8]); // blsi rax, rax (aliased!)
+        o.check(&t, &[0xc4, 0xe2, 0xf8, 0xf3, 0x1e]); // blsi rax, [rsi]
+        o.check(&t, &[0xc4, 0xe2, 0x78, 0xf3, 0xd1]); // blsmsk eax, ecx
+        o.check(&t, &[0xc4, 0xe2, 0xf8, 0xf3, 0xd1]); // blsmsk rax, rcx
+        o.check(&t, &[0xc4, 0xe2, 0x78, 0xf3, 0xc9]); // blsr eax, ecx
+        o.check(&t, &[0xc4, 0xe2, 0xf8, 0xf3, 0xc9]); // blsr rax, rcx
+        o.check(&t, &[0xc4, 0xe2, 0xf8, 0xf3, 0xc8]); // blsr rax, rax (aliased!)
+    }
+    // BEXTR r32/r64 across normal, len=0, start>=w, len>=w
+    for ctrl in [0x0804u64, 0x0004, 0x1040, 0x4004, 0xff00, 0x2010] {
+        let mut t = base.flags(bextr_undef);
+        t.state.gpr[RDX] = ctrl;
+        o.check(&t, &[0xc4, 0xe2, 0x68, 0xf7, 0xc1]); // bextr eax, ecx, edx
+        o.check(&t, &[0xc4, 0xe2, 0xe8, 0xf7, 0xc1]); // bextr rax, rcx, rdx
+        o.check(&t, &[0xc4, 0xe2, 0xe8, 0xf7, 0x06]); // bextr rax, [rsi], rdx
+    }
+    // BZHI r32/r64 across n=0, n=7, n=32, n=64, n=255
+    for idx in [0u64, 7, 31, 32, 63, 64, 255] {
+        let mut t = base.flags(bmi_undef);
+        t.state.gpr[RDX] = idx;
+        o.check(&t, &[0xc4, 0xe2, 0x68, 0xf5, 0xc1]); // bzhi eax, ecx, edx
+        o.check(&t, &[0xc4, 0xe2, 0xe8, 0xf5, 0xc1]); // bzhi rax, rcx, rdx
+        o.check(&t, &[0xc4, 0xe2, 0xe8, 0xf5, 0x06]); // bzhi rax, [rsi], rdx
+    }
+    // SHLX, SHRX, SARX, RORX, MULX (zero flags modified!)
+    for cnt in [0u64, 1, 13, 31, 37, 63] {
+        let mut t = base.clone();
+        t.state.gpr[RDX] = cnt;
+        o.check(&t, &[0xc4, 0xe2, 0x69, 0xf7, 0xc1]); // shlx eax, ecx, edx
+        o.check(&t, &[0xc4, 0xe2, 0xe9, 0xf7, 0xc1]); // shlx rax, rcx, rdx
+        o.check(&t, &[0xc4, 0xe2, 0x6b, 0xf7, 0xc1]); // shrx eax, ecx, edx
+        o.check(&t, &[0xc4, 0xe2, 0xeb, 0xf7, 0xc1]); // shrx rax, rcx, rdx
+        o.check(&t, &[0xc4, 0xe2, 0x6a, 0xf7, 0xc1]); // sarx eax, ecx, edx
+        o.check(&t, &[0xc4, 0xe2, 0xea, 0xf7, 0xc1]); // sarx rax, rcx, rdx
+    }
+    o.check(&base, &[0xc4, 0xe3, 0x7b, 0xf0, 0xc1, 0x09]); // rorx eax, ecx, 9
+    o.check(&base, &[0xc4, 0xe3, 0xfb, 0xf0, 0xc1, 0x1d]); // rorx rax, rcx, 29
+    o.check(&base, &[0xc4, 0xe3, 0xfb, 0xf0, 0x06, 0x07]); // rorx rax, [rsi], 7
+    o.check(&base, &[0xc4, 0xe2, 0x73, 0xf6, 0xc1]); // mulx eax, ecx, ecx (hi=eax, lo=ecx)
+    o.check(&base, &[0xc4, 0xe2, 0xf3, 0xf6, 0xc1]); // mulx rax, rcx, rcx
+    o.check(&base, &[0xc4, 0xe2, 0xfb, 0xf6, 0xc3]); // mulx rax, rax, rbx (hi==lo!)
+    o.check(&base, &[0xc4, 0xe2, 0xeb, 0xf6, 0x06]); // mulx rax, rdx, [rsi] (lo==rdx!)
+
+    // ---- 2. SSE4.2 Hardware CRC32 (8/16/32/64-bit, reg & mem) ----
+    o.check(&base, &[0xf2, 0x0f, 0x38, 0xf0, 0xc1]); // crc32 eax, cl
+    o.check(&base, &[0xf2, 0x0f, 0x38, 0xf0, 0xc5]); // crc32 eax, ch (high byte!)
+    o.check(&base, &[0xf2, 0x66, 0x0f, 0x38, 0xf1, 0xc1]); // crc32 eax, cx
+    o.check(&base, &[0xf2, 0x0f, 0x38, 0xf1, 0xc1]); // crc32 eax, ecx
+    o.check(&base, &[0xf2, 0x48, 0x0f, 0x38, 0xf1, 0xc1]); // crc32 rax, rcx
+    o.check(&base, &[0xf2, 0x0f, 0x38, 0xf0, 0x06]); // crc32 eax, byte [rsi]
+    o.check(&base, &[0xf2, 0x48, 0x0f, 0x38, 0xf1, 0x06]); // crc32 rax, qword [rsi]
+
+    // ---- 3. SSSE3 (PSHUFB, PABS*, PALIGNR, PHADD*, PHSUB*, PSIGN*) ----
+    let mut shuf_case = base.clone();
+    // Mix indices 0..15, bits [6:4] set (0x35 -> 5), and bit 7 set (0x80, 0xff -> 0).
+    shuf_case.state.xmm[1] = [0x8035_1200_ff7a_0401, 0x0f0e_4381_2211_9900];
+    o.check(&shuf_case, &[0x66, 0x0f, 0x38, 0x00, 0xc1]); // pshufb xmm0, xmm1
+    o.check(&base, &[0x66, 0x0f, 0x38, 0x00, 0x06]); // pshufb xmm0, [rsi]
+    o.check(&base, &[0x66, 0x0f, 0x38, 0x1c, 0xc1]); // pabsb xmm0, xmm1
+    o.check(&base, &[0x66, 0x0f, 0x38, 0x1d, 0xc1]); // pabsw xmm0, xmm1
+    o.check(&base, &[0x66, 0x0f, 0x38, 0x1e, 0xc1]); // pabsd xmm0, xmm1
+    for imm in [0u8, 1, 7, 15, 16, 20, 32] {
+        o.check(&base, &[0x66, 0x0f, 0x3a, 0x0f, 0xc1, imm]); // palignr xmm0, xmm1, imm
+    }
+    o.check(&base, &[0x66, 0x0f, 0x38, 0x01, 0xc1]); // phaddw xmm0, xmm1
+    o.check(&base, &[0x66, 0x0f, 0x38, 0x02, 0xc1]); // phaddd xmm0, xmm1
+    o.check(&base, &[0x66, 0x0f, 0x38, 0x05, 0xc1]); // phsubw xmm0, xmm1
+    o.check(&base, &[0x66, 0x0f, 0x38, 0x06, 0xc1]); // phsubd xmm0, xmm1
+    o.check(&base, &[0x66, 0x0f, 0x38, 0x08, 0xc1]); // psignb xmm0, xmm1
+    o.check(&base, &[0x66, 0x0f, 0x38, 0x09, 0xc1]); // psignw xmm0, xmm1
+    o.check(&base, &[0x66, 0x0f, 0x38, 0x0a, 0xc1]); // psignd xmm0, xmm1
+
+    // ---- 4. SSE4.1 / SSE4.2 (PMOVSX/ZX, PMULLD, PMAX/MIN, PCMPEQQ/GTQ, PINSR/PEXTR, PTEST, BLEND, ROUND) ----
+    for op in [0x20u8, 0x21, 0x22, 0x23, 0x24, 0x25, 0x30, 0x31, 0x32, 0x33, 0x34, 0x35] {
+        o.check(&base, &[0x66, 0x0f, 0x38, op, 0xc1]); // pmovsx*/pmovzx* xmm0, xmm1
+        o.check(&base, &[0x66, 0x0f, 0x38, op, 0x06]); // pmovsx*/pmovzx* xmm0, [rsi]
+    }
+    for op in [0x40u8, 0x38, 0x39, 0x3a, 0x3b, 0x3c, 0x3d, 0x3e, 0x3f, 0x29, 0x37] {
+        o.check(&base, &[0x66, 0x0f, 0x38, op, 0xc1]); // pmulld, pmin/pmax*, pcmpeqq, pcmpgtq
+    }
+    o.check(&base, &[0x66, 0x0f, 0x3a, 0x20, 0xc0, 0x05]); // pinsrb xmm0, eax, 5
+    o.check(&base, &[0x66, 0x0f, 0xc4, 0xc0, 0x03]); // pinsrw xmm0, eax, 3
+    o.check(&base, &[0x66, 0x0f, 0x3a, 0x22, 0xc0, 0x02]); // pinsrd xmm0, eax, 2
+    o.check(&base, &[0x66, 0x48, 0x0f, 0x3a, 0x22, 0xc0, 0x01]); // pinsrq xmm0, rax, 1
+    o.check(&base, &[0x66, 0x0f, 0x3a, 0x14, 0xc0, 0x05]); // pextrb eax, xmm0, 5
+    o.check(&base, &[0x66, 0x0f, 0xc5, 0xc0, 0x03]); // pextrw eax, xmm0, 3
+    o.check(&base, &[0x66, 0x0f, 0x3a, 0x16, 0xc0, 0x02]); // pextrd eax, xmm0, 2
+    o.check(&base, &[0x66, 0x48, 0x0f, 0x3a, 0x16, 0xc0, 0x01]); // pextrq rax, xmm0, 1
+    // PTEST across all 4 (ZF, CF) combinations
+    for (a_val, b_val) in [
+        ([0u64, 0], [0u64, 0]),
+        ([0xffu64, 0], [0x0fu64, 0]),
+        ([0x0fu64, 0], [0xf0u64, 0]),
+        ([0x0fu64, 0], [0xffu64, 0]),
+    ] {
+        let mut t = base.clone();
+        t.state.xmm[0] = a_val;
+        t.state.xmm[1] = b_val;
+        o.check(&t, &[0x66, 0x0f, 0x38, 0x17, 0xc1]); // ptest xmm0, xmm1
+    }
+    o.check(&base, &[0x66, 0x0f, 0x38, 0x10, 0xcb]); // pblendvb xmm1, xmm3, xmm0
+    o.check(&base, &[0x66, 0x0f, 0x38, 0x14, 0xcb]); // blendvps xmm1, xmm3, xmm0
+    o.check(&base, &[0x66, 0x0f, 0x38, 0x15, 0xcb]); // blendvpd xmm1, xmm3, xmm0
+    o.check(&base, &[0x66, 0x0f, 0x3a, 0x0c, 0xc1, 0x0a]); // blendps xmm0, xmm1, 0xa
+    o.check(&base, &[0x66, 0x0f, 0x3a, 0x0d, 0xc1, 0x02]); // blendpd xmm0, xmm1, 0x2
+    o.check(&base, &[0x66, 0x0f, 0x3a, 0x0e, 0xc1, 0xa5]); // pblendw xmm0, xmm1, 0xa5
+    for mode in 0u8..4 {
+        o.check(&fp_case, &[0x66, 0x0f, 0x3a, 0x08, 0xc1, mode]); // roundps xmm0, xmm1, mode
+        o.check(&fp_case, &[0x66, 0x0f, 0x3a, 0x0a, 0xc1, mode]); // roundss xmm0, xmm1, mode
+        o.check(&f64_case, &[0x66, 0x0f, 0x3a, 0x09, 0xc1, mode]); // roundpd xmm0, xmm1, mode
+        o.check(&f64_case, &[0x66, 0x0f, 0x3a, 0x0b, 0xc1, mode]); // roundsd xmm0, xmm1, mode
+    }
+
+    // ---- 5. AVX / AVX2 / FMA3 (128-bit zeroing ymm_hi + 256-bit full YMM!) ----
+    o.check(&base, &[0xc5, 0xf8, 0x77]); // vzeroupper
+    o.check(&base, &[0xc5, 0xfc, 0x77]); // vzeroall
+    o.check(&base, &[0xc5, 0xfa, 0x6f, 0x06]); // vmovdqu xmm0, [rsi] (zeroes ymm_hi[0]!)
+    o.check(&base, &[0xc5, 0xfe, 0x6f, 0x06]); // vmovdqu ymm0, [rsi] (loads 256-bit!)
+    o.check(&base, &[0xc5, 0xfe, 0x7f, 0x07]); // vmovdqu [rdi], ymm0 (stores 256-bit!)
+    o.check(&base, &[0xc5, 0xf1, 0xef, 0xc2]); // vpxor xmm0, xmm1, xmm2 (128-bit)
+    o.check(&base, &[0xc5, 0xf5, 0xef, 0xc2]); // vpxor ymm0, ymm1, ymm2 (256-bit)
+    o.check(&base, &[0xc5, 0xf5, 0xfe, 0xc2]); // vpaddd ymm0, ymm1, ymm2 (256-bit)
+    o.check(&base, &[0xc5, 0xf5, 0xfa, 0xc2]); // vpsubd ymm0, ymm1, ymm2 (256-bit)
+    o.check(&base, &[0xc4, 0xe2, 0x75, 0x40, 0xc2]); // vpmulld ymm0, ymm1, ymm2 (256-bit)
+    o.check(&base, &[0xc4, 0xe2, 0x75, 0x00, 0xc2]); // vpshufb ymm0, ymm1, ymm2 (256-bit)
+    o.check(&base, &[0xc5, 0xfd, 0x70, 0xc1, 0x39]); // vpshufd ymm0, ymm1, 0x39 (256-bit)
+    o.check(&base, &[0xc5, 0xf5, 0x72, 0xf1, 0x05]); // vpslld ymm1, ymm1, 5 (256-bit)
+    o.check(&base, &[0xc5, 0xf5, 0x72, 0xd1, 0x05]); // vpsrld ymm1, ymm1, 5 (256-bit)
+    o.check(&base, &[0xc4, 0xe2, 0x7d, 0x58, 0xc1]); // vpbroadcastd ymm0, xmm1
+    o.check(&base, &[0xc4, 0xe2, 0x7d, 0x59, 0x06]); // vpbroadcastq ymm0, [rsi]
+    o.check(&fp_case, &[0xc5, 0xf4, 0x58, 0xc2]); // vaddps ymm0, ymm1, ymm2
+    o.check(&fp_case, &[0xc5, 0xf4, 0x59, 0xc2]); // vmulps ymm0, ymm1, ymm2
+    o.check(&f64_case, &[0xc5, 0xf5, 0x5c, 0xc2]); // vsubpd ymm0, ymm1, ymm2
+    o.check(&f64_case, &[0xc5, 0xf5, 0x5e, 0xc2]); // vdivpd ymm0, ymm1, ymm2
+    o.check(&fp_case, &[0xc5, 0xf2, 0x58, 0xc2]); // vaddss xmm0, xmm1, xmm2
+    o.check(&f64_case, &[0xc5, 0xf3, 0x59, 0xc2]); // vmulsd xmm0, xmm1, xmm2
+    // FMA3: 128-bit & 256-bit packed + scalar (FMADD, FMSUB, FNMADD, FNMSUB)
+    for op in [0x98u8, 0xa8, 0xb8, 0x9a, 0xaa, 0xba, 0x9c, 0xac, 0xbc, 0x9e, 0xae, 0xbe] {
+        o.check(&fp_case, &[0xc4, 0xe2, 0x71, op, 0xc2]); // vfm*ps xmm0, xmm1, xmm2 (128)
+        o.check(&fp_case, &[0xc4, 0xe2, 0x75, op, 0xc2]); // vfm*ps ymm0, ymm1, ymm2 (256)
+        o.check(&f64_case, &[0xc4, 0xe2, 0xf1, op, 0xc2]); // vfm*pd xmm0, xmm1, xmm2 (128)
+        o.check(&f64_case, &[0xc4, 0xe2, 0xf5, op, 0xc2]); // vfm*pd ymm0, ymm1, ymm2 (256)
+    }
+    for op in [0x99u8, 0xa9, 0xb9, 0x9b, 0xab, 0xbb, 0x9d, 0xad, 0xbd, 0x9f, 0xaf, 0xbf] {
+        o.check(&fp_case, &[0xc4, 0xe2, 0x71, op, 0xc2]); // vfm*ss xmm0, xmm1, xmm2
+        o.check(&f64_case, &[0xc4, 0xe2, 0xf1, op, 0xc2]); // vfm*sd xmm0, xmm1, xmm2
+    }
 }

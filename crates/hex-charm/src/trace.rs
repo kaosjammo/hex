@@ -358,7 +358,11 @@ fn fast_preflight(i: &I) -> Option<bool> {
             }
             return Some(false);
         }
-        _ => {}
+        _ => {
+            if crate::v2::supports_ext(i) {
+                return Some(false);
+            }
+        }
     }
     None
 }

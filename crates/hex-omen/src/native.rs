@@ -36,7 +36,21 @@ impl Stub {
             if rex != 0 {
                 self.bytes(&[0x44])
             }
-            self.field(&[0x0f, if load { 0x6f } else { 0x7f }, modrm], off::xmm(r))
+            self.field(&[0x0f, if load { 0x6f } else { 0x7f }, modrm], off::xmm(r));
+            // Save/restore upper 128 bits of YMM0..YMM15 via VINSERTF128 / VEXTRACTF128.
+            let r_bar = if r >= 8 { 0u8 } else { 0x80 };
+            let b1 = r_bar | 0x63;
+            let b2 = if load {
+                (((!r as u8) & 15) << 3) | 5
+            } else {
+                0x7d
+            };
+            self.bytes(&[0xc4, b1, b2, if load { 0x18 } else { 0x19 }, modrm]);
+            self.rel(RECORD + off::ymm_hi(r) as u64 - 1);
+            self.bytes(&[1]);
+        }
+        if !load {
+            self.bytes(&[0xc5, 0xf8, 0x77]); // vzeroupper
         }
     }
     fn landing(&mut self) {

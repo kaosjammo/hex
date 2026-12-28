@@ -43,7 +43,8 @@ pub(crate) fn kills(i: &I) -> u32 {
     // are killed so dead producers never flush lazy flags solely to preserve undefined bits.
     match i.mnemonic() {
         Add | Sub | Cmp | Neg | Adc | Sbb | And | Or | Xor | Test | Cmpxchg | Xadd
-        | Mul | Imul | Div | Idiv | Bsf | Bsr => return ALL,
+        | Mul | Imul | Div | Idiv | Bsf | Bsr | Andn | Bextr | Blsi | Blsmsk | Blsr | Bzhi
+        | Ptest => return ALL,
         Inc | Dec => return ALL & !F::CF,
         Bt | Bts | Btr | Btc => return ALL & !F::ZF,
         Sal | Shl | Shr | Sar | Shld | Shrd => {
@@ -120,7 +121,7 @@ fn clobbers_gpr(i: &I, reg: u8) -> bool {
     }
     if i.op1_kind() == OpKind::Register
         && i.op1_register().is_gpr()
-        && matches!(i.mnemonic(), Xchg | Xadd)
+        && matches!(i.mnemonic(), Xchg | Xadd | Mulx)
         && i.op1_register().full_register().number() == r
     {
         return true;
