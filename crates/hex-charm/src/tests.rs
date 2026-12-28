@@ -432,3 +432,51 @@ fn v2_cf_only_and_incdec_nzcv_upgrade() {
         b2.code
     );
 }
+
+#[test]
+fn v2_lrcpc2_and_hot_peepholes() {
+    let cfg = CharmConfig {
+        has_lrcpc: true,
+        has_lrcpc2: true,
+        has_lse: true,
+        has_lse2: true,
+        escape_tso: true,
+        ..Default::default()
+    };
+    // `movq 0x10(%rdi), %rax; movslq -0x08(%rdi), %rcx; movq %rax, 0x20(%rdi); ret`
+    // With FEAT_LRCPC2, all 3 ordered accesses must emit single-insn LDAPUR/LDAPURSW/STLUR!
+    let rcpc2_bytes = [
+        0x48, 0x8b, 0x47, 0x10, // movq 0x10(%rdi), %rax
+        0x48, 0x63, 0x4f, 0xf8, // movslq -0x08(%rdi), %rcx
+        0x48, 0x89, 0x47, 0x20, // movq %rax, 0x20(%rdi)
+        0xc3,                   // ret
+    ];
+    let b = v2::compile_block(0x1000, &rcpc2_bytes, cfg, false);
+    assert_eq!(b.unimplemented_rip, None);
+    // LDAPUR X8, [X26, #16], LDAPURSW X0, [X26, #-8], STLUR X8, [X26, #32]
+    assert!(b.code.contains(&(0xd940_0000 | (16 << 12) | (26 << 5) | 8)), "{:x?}", b.code);
+    assert!(b.code.contains(&(0x9980_0000 | ((-8i32 as u32 & 0x1ff) << 12) | (26 << 5) | 0)), "{:x?}", b.code);
+    assert!(b.code.contains(&(0xd900_0000 | (32 << 12) | (26 << 5) | 8)), "{:x?}", b.code);
+
+    // 3-insn shifted ALU (`movl %esi, %ecx; shrl $13, %ecx; xorl %esi, %ecx; xorl %eax, %eax; ret`)
+    // -> single `eor w0, w25, w25, lsr #13`!
+    let shifted_alu = [0x89, 0xf1, 0xc1, 0xe9, 0x0d, 0x31, 0xf1, 0x31, 0xc0, 0xc3];
+    let b2 = v2::compile_block(0x1000, &shifted_alu, cfg, false);
+    assert_eq!(b2.unimplemented_rip, None);
+    let expected_eor = 0x4a00_0000 | (1 << 22) | (25 << 16) | (13 << 10) | (25 << 5) | 0;
+    assert!(b2.code.contains(&expected_eor), "expected shifted EOR in {:x?}", b2.code);
+
+    // SIMD fusions: `movd %eax, %xmm0; pshufd $0, %xmm0, %xmm0; movdqa %xmm0, %xmm6; pxor %xmm1, %xmm6; ret`
+    // -> `dup v0.4s, w8` + `eor v6.16b, v0.16b, v1.16b`!
+    let simd_bytes = [
+        0x66, 0x0f, 0x6e, 0xc0,       // movd %eax, %xmm0
+        0x66, 0x0f, 0x70, 0xc0, 0x00, // pshufd $0, %xmm0, %xmm0
+        0x66, 0x0f, 0x6f, 0xf0,       // movdqa %xmm0, %xmm6
+        0x66, 0x0f, 0xef, 0xf1,       // pxor %xmm1, %xmm6
+        0xc3,                         // ret
+    ];
+    let b3 = v2::compile_block(0x1000, &simd_bytes, cfg, false);
+    assert_eq!(b3.unimplemented_rip, None);
+    assert!(b3.code.contains(&(0x4e04_0c00 | (8 << 5) | 0)), "expected dup v0.4s, w8 in {:x?}", b3.code);
+    assert!(b3.code.contains(&(0x6e20_1c00 | (1 << 16) | (0 << 5) | 6)), "expected 3-addr eor in {:x?}", b3.code);
+}

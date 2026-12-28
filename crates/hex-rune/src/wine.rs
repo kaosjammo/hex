@@ -82,11 +82,13 @@ unsafe extern "system" fn ResetToConsistentState(rec: *mut u8, guest: *mut u8, h
                 return;
             }
             let faulting_insn = (pc as *const u32).read_unaligned();
+            let is_lrcpc2_insn = (faulting_insn & 0x3f20_0c00) == 0x1900_0000;
             let is_lrcpc_insn = persistent
                 && (exc_code == crate::tso_guard::STATUS_DATATYPE_MISALIGNMENT
                     || exc_code == crate::tso_guard::STATUS_ACCESS_VIOLATION)
                 && (faulting_insn & 0x3ffffc00 == 0x38bfc000
                     || faulting_insn & 0x3ffffc00 == 0x089ffc00
+                    || is_lrcpc2_insn
                     || faulting_insn & 0x3fe00c00 == 0x38e00000
                     || faulting_insn & 0x3fe0fc00 == 0x08e0fc00)
                 && {
@@ -97,7 +99,13 @@ unsafe extern "system" fn ResetToConsistentState(rec: *mut u8, guest: *mut u8, h
                     } else {
                         host.add(8 + 8 * rn).cast::<u64>().read_unaligned()
                     };
-                    size >= 1 && (base_addr & ((1u64 << size) - 1)) != 0
+                    let eff_addr = if is_lrcpc2_insn {
+                        let simm9 = (((faulting_insn >> 12) & 0x1ff) as i32) << 23 >> 23;
+                        base_addr.wrapping_add_signed(simm9 as i64)
+                    } else {
+                        base_addr
+                    };
+                    size >= 1 && (eff_addr & ((1u64 << size) - 1)) != 0
                 };
             if !is_lrcpc_insn {
                 crate::runtime::log(format_args!(
@@ -120,6 +128,7 @@ unsafe extern "system" fn ResetToConsistentState(rec: *mut u8, guest: *mut u8, h
                         || insn & 0x3be00c00 == 0x38200800
                         || insn & 0x3fc00000 == 0x08000000
                         || insn & 0x3ffffc00 == 0x089ffc00
+                        || insn & 0x3fe00c00 == 0x19000000
                         || insn & 0x3fe00c00 == 0x38e00000
                         || insn & 0x3fe0fc00 == 0x08e0fc00
                         || insn & 0xfe400000 == 0xa8000000

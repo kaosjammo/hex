@@ -60,7 +60,10 @@ pub(super) struct EmitCtx {
     pub order_memory: bool,
     pub order_stack: bool,
     pub use_lrcpc: bool,
+    pub use_lrcpc2: bool,
     pub has_lse: bool,
+    #[allow(dead_code)]
+    pub has_crc32: bool,
     pub gs_is_x18: bool,
     pub img_anchor: u64,
     pub ea: EaCache,
@@ -360,6 +363,11 @@ fn mem_addr(a: &mut Asm, i: &I, access_w: u32, ctx: EmitCtx) -> Addr {
                         simm9: disp as i32,
                     };
                 }
+            } else if ctx.use_lrcpc2 && (-256..=255).contains(&disp) {
+                return Addr::SImm9 {
+                    base: b,
+                    simm9: disp as i32,
+                };
             }
             if ctx.ea == EaCache::BaseDisp(b, disp) {
                 return Addr::Base(EA);
@@ -412,6 +420,11 @@ fn mem_addr(a: &mut Asm, i: &I, access_w: u32, ctx: EmitCtx) -> Addr {
                         simm9: disp as i32,
                     };
                 }
+            } else if ctx.use_lrcpc2 && (-256..=255).contains(&disp) {
+                return Addr::SImm9 {
+                    base: EA,
+                    simm9: disp as i32,
+                };
             }
             emit_add_disp(a, EA, EA, disp);
             return Addr::Base(EA);
@@ -464,13 +477,19 @@ fn is_ordered_mem(i: &I, ctx: EmitCtx) -> bool {
 }
 
 fn emit_load(a: &mut Asm, dst: u32, addr: Addr, w: u32, ordered: bool, ctx: EmitCtx) {
-    if ordered
-        && w <= 64
-        && ctx.use_lrcpc
-        && let Addr::Base(b) | Addr::UImm12 { base: b, off: 0 } = addr
-    {
-        a.ldapr(dst, b, w);
-        return;
+    if ordered && w <= 64 {
+        if ctx.use_lrcpc2
+            && let Addr::SImm9 { base, simm9 } = addr
+        {
+            a.ldapur(dst, base, simm9, w);
+            return;
+        }
+        if ctx.use_lrcpc
+            && let Addr::Base(b) | Addr::UImm12 { base: b, off: 0 } = addr
+        {
+            a.ldapr(dst, b, w);
+            return;
+        }
     }
     match addr {
         Addr::UImm12 { base, off } => a.ldr_uimm(dst, base, off, w),
@@ -497,13 +516,24 @@ fn emit_load_signed(
     ordered: bool,
     ctx: EmitCtx,
 ) {
-    if ordered
-        && ctx.use_lrcpc
-        && let Addr::Base(b) | Addr::UImm12 { base: b, off: 0 } = addr
-    {
-        a.ldapr(dst, b, src_w);
-        a.sext_to(dst, dst, src_w, dst_w);
-        return;
+    if ordered {
+        if ctx.use_lrcpc2
+            && matches!(
+                (src_w, dst_w),
+                (8, 32) | (8, 64) | (16, 32) | (16, 64) | (32, 64)
+            )
+            && let Addr::SImm9 { base, simm9 } = addr
+        {
+            a.ldapur_signed(dst, base, simm9, src_w, dst_w);
+            return;
+        }
+        if ctx.use_lrcpc
+            && let Addr::Base(b) | Addr::UImm12 { base: b, off: 0 } = addr
+        {
+            a.ldapr(dst, b, src_w);
+            a.sext_to(dst, dst, src_w, dst_w);
+            return;
+        }
     }
     match addr {
         Addr::UImm12 { base, off } => a.ldr_signed_uimm(dst, base, off, src_w, dst_w),
@@ -522,13 +552,19 @@ fn emit_load_signed(
 }
 
 fn emit_store(a: &mut Asm, val: u32, addr: Addr, w: u32, ordered: bool, ctx: EmitCtx) {
-    if ordered
-        && w <= 64
-        && ctx.use_lrcpc
-        && let Addr::Base(b) | Addr::UImm12 { base: b, off: 0 } = addr
-    {
-        a.stlr(val, b, w);
-        return;
+    if ordered && w <= 64 {
+        if ctx.use_lrcpc2
+            && let Addr::SImm9 { base, simm9 } = addr
+        {
+            a.stlur(val, base, simm9, w);
+            return;
+        }
+        if ctx.use_lrcpc
+            && let Addr::Base(b) | Addr::UImm12 { base: b, off: 0 } = addr
+        {
+            a.stlr(val, b, w);
+            return;
+        }
     }
     if ordered {
         a.emit(DMB_ST);
@@ -547,14 +583,21 @@ fn emit_store(a: &mut Asm, val: u32, addr: Addr, w: u32, ordered: bool, ctx: Emi
 }
 
 fn emit_vload(a: &mut Asm, v: u32, addr: Addr, w: u32, ordered: bool, ctx: EmitCtx) {
-    if ordered
-        && matches!(w, 32 | 64)
-        && ctx.use_lrcpc
-        && let Addr::Base(b) | Addr::UImm12 { base: b, off: 0 } = addr
-    {
-        a.ldapr(T0, b, w);
-        a.emit((if w == 32 { 0x1e270000 } else { 0x9e670000 }) | (T0 << 5) | v);
-        return;
+    if ordered && matches!(w, 32 | 64) {
+        if ctx.use_lrcpc2
+            && let Addr::SImm9 { base, simm9 } = addr
+        {
+            a.ldapur(T0, base, simm9, w);
+            a.emit((if w == 32 { 0x1e270000 } else { 0x9e670000 }) | (T0 << 5) | v);
+            return;
+        }
+        if ctx.use_lrcpc
+            && let Addr::Base(b) | Addr::UImm12 { base: b, off: 0 } = addr
+        {
+            a.ldapr(T0, b, w);
+            a.emit((if w == 32 { 0x1e270000 } else { 0x9e670000 }) | (T0 << 5) | v);
+            return;
+        }
     }
     match addr {
         Addr::UImm12 { base, off } => a.vldr_uimm(v, base, off, w),
@@ -573,14 +616,21 @@ fn emit_vload(a: &mut Asm, v: u32, addr: Addr, w: u32, ordered: bool, ctx: EmitC
 }
 
 fn emit_vstore(a: &mut Asm, v: u32, addr: Addr, w: u32, ordered: bool, ctx: EmitCtx) {
-    if ordered
-        && matches!(w, 32 | 64)
-        && ctx.use_lrcpc
-        && let Addr::Base(b) | Addr::UImm12 { base: b, off: 0 } = addr
-    {
-        a.emit((if w == 32 { 0x1e260000 } else { 0x9e660000 }) | (v << 5) | T0);
-        a.stlr(T0, b, w);
-        return;
+    if ordered && matches!(w, 32 | 64) {
+        if ctx.use_lrcpc2
+            && let Addr::SImm9 { base, simm9 } = addr
+        {
+            a.emit((if w == 32 { 0x1e260000 } else { 0x9e660000 }) | (v << 5) | T0);
+            a.stlur(T0, base, simm9, w);
+            return;
+        }
+        if ctx.use_lrcpc
+            && let Addr::Base(b) | Addr::UImm12 { base: b, off: 0 } = addr
+        {
+            a.emit((if w == 32 { 0x1e260000 } else { 0x9e660000 }) | (v << 5) | T0);
+            a.stlr(T0, b, w);
+            return;
+        }
     }
     if ordered {
         a.emit(DMB_ST);
@@ -1345,6 +1395,161 @@ pub(super) fn try_fuse_shift_and(
     })
 }
 
+/// 3-instruction shifted-operand ALU fusion:
+/// `MOV rd, rs; SHL/SHR/SAR/ROR rd, #k; XOR/OR/AND/ADD rd, rm` -> single ARM64 shifted-register op!
+/// Directly fuses xorshift/hash idioms (`mov ecx, esi; shr ecx, 13; xor ecx, esi` -> `eor w0, w25, w25, lsr #13`).
+pub(super) fn try_fuse_mov_shift_op(
+    a: &mut Asm,
+    i0: &I,
+    i1: &I,
+    i2: &I,
+    mask2: u32,
+    need_nzcv2: bool,
+) -> Option<Outcome> {
+    if i0.mnemonic() != Mov
+        || i0.op0_kind() != OpKind::Register
+        || i0.op1_kind() != OpKind::Register
+        || i1.has_lock_prefix()
+        || i2.has_lock_prefix()
+        || i1.op0_kind() != OpKind::Register
+        || i2.op0_kind() != OpKind::Register
+        || i2.op1_kind() != OpKind::Register
+    {
+        return None;
+    }
+    let w = width(i0, 0);
+    if !matches!(w, 32 | 64)
+        || width(i1, 0) != w
+        || width(i2, 0) != w
+        || i0.op0_register() == i0.op1_register()
+        || i1.op0_register() != i0.op0_register()
+        || i2.op0_register() != i0.op0_register()
+        || i2.op1_register() == i0.op0_register()
+    {
+        return None;
+    }
+    let shift_ty = match i1.mnemonic() {
+        Shl | Sal => 0u32,
+        Shr => 1u32,
+        Sar => 2u32,
+        Ror => 3u32,
+        _ => return None,
+    };
+    let k = (i1.try_immediate(1).ok()? as u32) & (w - 1);
+    if k == 0 {
+        return None;
+    }
+    let m2 = i2.mnemonic();
+    if m2 == Add && (shift_ty == 3 || mask2 != 0) {
+        return None;
+    }
+    let op_base = match m2 {
+        Add => 0x0b00_0000u32,
+        And => 0x0a00_0000u32,
+        Or => 0x2a00_0000u32,
+        Xor => 0x4a00_0000u32,
+        _ => return None,
+    };
+    let logical = m2 != Add;
+    let d = gpr(i0.op0_register());
+    let s = gpr(i0.op1_register());
+    let m = gpr(i2.op1_register());
+    let sf = u32::from(w == 64) << 31;
+    let flag_bits = if !need_nzcv2 || matches!(m2, Or | Xor) {
+        0
+    } else if logical {
+        0x6000_0000
+    } else {
+        0x2000_0000
+    };
+    // ARM64 shifted-register format: op Rd, Rn (unshifted = rm), Rm (shifted = rs), shift #k.
+    a.emit(sf | op_base | flag_bits | (shift_ty << 22) | (s << 16) | (k << 10) | (m << 5) | d);
+    if need_nzcv2 && matches!(m2, Or | Xor) {
+        a.op(sf | 0x6a00_0000, ZR, d, d);
+    }
+    if mask2 != 0 {
+        emit_store_lazy_logic(a, w, d);
+    }
+    Some(if need_nzcv2 {
+        Outcome::set(Nzcv::int(false, false, false))
+    } else {
+        Outcome::keep()
+    })
+}
+
+/// 2-instruction SIMD fusion:
+/// 1. `MOVD/MOVQ xmm, gpr; PSHUFD $0/$0x44, xmm, xmm` -> single `DUP Vd.4S/2D, Wn/Xn`.
+/// 2. 3-address SSE2: `MOVDQA/MOVAPS/... xmm_d, xmm_s; <binop> xmm_d, xmm_m` -> single 3-addr NEON op.
+pub(super) fn try_fuse_simd_pair(a: &mut Asm, i0: &I, i1: &I) -> bool {
+    let m0 = i0.mnemonic();
+    let m1 = i1.mnemonic();
+    if matches!(m0, Movd | Movq)
+        && m1 == Pshufd
+        && i0.op0_kind() == OpKind::Register
+        && i0.op1_kind() == OpKind::Register
+        && i1.op0_kind() == OpKind::Register
+        && i1.op1_kind() == OpKind::Register
+        && i0.op0_register() == i1.op0_register()
+        && i0.op0_register() == i1.op1_register()
+        && let Some(d) = xmm_host(i0.op0_register())
+        && let Ok(imm) = i1.try_immediate(2)
+    {
+        if m0 == Movd && i0.op1_register().is_gpr32() && imm == 0x00 {
+            let r = gpr(i0.op1_register());
+            a.emit(0x4e04_0c00 | (r << 5) | d); // dup vd.4s, wr
+            return true;
+        }
+        if m0 == Movq && i0.op1_register().is_gpr64() && imm == 0x44 {
+            let r = gpr(i0.op1_register());
+            a.emit(0x4e08_0c00 | (r << 5) | d); // dup vd.2d, xr
+            return true;
+        }
+    }
+    if matches!(m0, Movdqa | Movdqu | Movaps | Movapd | Movups | Movupd)
+        && i0.op0_kind() == OpKind::Register
+        && i0.op1_kind() == OpKind::Register
+        && i1.op0_kind() == OpKind::Register
+        && i1.op1_kind() == OpKind::Register
+        && i0.op0_register() != i0.op1_register()
+        && i1.op0_register() == i0.op0_register()
+        && i1.op1_register() != i0.op0_register()
+        && let (Some(d), Some(s), Some(m)) = (
+            xmm_host(i0.op0_register()),
+            xmm_host(i0.op1_register()),
+            xmm_host(i1.op1_register()),
+        )
+    {
+        let word = match m1 {
+            Pxor | Xorps | Xorpd => 0x6e20_1c00 | (m << 16) | (s << 5) | d,
+            Pand | Andps | Andpd => 0x4e20_1c00 | (m << 16) | (s << 5) | d,
+            Por | Orps | Orpd => 0x4ea0_1c00 | (m << 16) | (s << 5) | d,
+            // x86 PANDN dst, src computes (~dst) & src = vm & ~vs -> ARM64 BIC vd, vm, vs.
+            Pandn | Andnps | Andnpd => 0x4e60_1c00 | (s << 16) | (m << 5) | d,
+            Paddb => 0x4e20_8400 | (m << 16) | (s << 5) | d,
+            Paddw => 0x4e60_8400 | (m << 16) | (s << 5) | d,
+            Paddd => 0x4ea0_8400 | (m << 16) | (s << 5) | d,
+            Paddq => 0x4ee0_8400 | (m << 16) | (s << 5) | d,
+            Psubb => 0x6e20_8400 | (m << 16) | (s << 5) | d,
+            Psubw => 0x6e60_8400 | (m << 16) | (s << 5) | d,
+            Psubd => 0x6ea0_8400 | (m << 16) | (s << 5) | d,
+            Psubq => 0x6ee0_8400 | (m << 16) | (s << 5) | d,
+            Pmullw => 0x4e60_9c00 | (m << 16) | (s << 5) | d,
+            Addps => 0x4e20_d400 | (m << 16) | (s << 5) | d,
+            Addpd => 0x4e60_d400 | (m << 16) | (s << 5) | d,
+            Subps => 0x4ea0_d400 | (m << 16) | (s << 5) | d,
+            Subpd => 0x4ee0_d400 | (m << 16) | (s << 5) | d,
+            Mulps => 0x6e20_dc00 | (m << 16) | (s << 5) | d,
+            Mulpd => 0x6e60_dc00 | (m << 16) | (s << 5) | d,
+            Divps => 0x6e20_fc00 | (m << 16) | (s << 5) | d,
+            Divpd => 0x6e60_fc00 | (m << 16) | (s << 5) | d,
+            _ => return false,
+        };
+        a.emit(word);
+        return true;
+    }
+    false
+}
+
 /// 3-address fusion: `MOV r_d, r_s; <ALU/SHIFT> r_d, rhs` -> single 3-address A64 instruction!
 /// Deletes the redundant `MOV` emitted by x86's 2-address ISA.
 pub(super) fn try_fuse_mov_op(
@@ -1420,6 +1625,18 @@ pub(super) fn try_fuse_mov_op(
             Rol => a.ror_imm(d, s, (w - k) & (w - 1), w),
             _ => unreachable!(),
         }
+        return Some(Outcome::keep());
+    }
+
+    // 32/64-bit 2-operand IMUL with dead flags: `MOV rd, rs; IMUL rd, rm` -> `MUL rd, rs, rm`.
+    if mask1 == 0
+        && !need_nzcv1
+        && m1 == Imul
+        && i1.op_count() == 2
+        && i1.op1_kind() == OpKind::Register
+        && i1.op1_register() != i0.op0_register()
+    {
+        a.mul_w(d, s, gpr(i1.op1_register()), w);
         return Some(Outcome::keep());
     }
 

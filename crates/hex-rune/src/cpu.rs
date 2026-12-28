@@ -6,14 +6,26 @@ use hex_state::*;
 pub struct HostArm64Features(Option<u64>);
 
 impl HostArm64Features {
+    #[allow(dead_code)]
     pub fn has_lse(self) -> bool {
         self.0.is_some_and(|b| b & (1u64 << 34) != 0)
     }
+    #[allow(dead_code)]
     pub fn has_lrcpc(self) -> bool {
         self.0.is_some_and(|b| b & (1u64 << 45) != 0)
     }
+    #[allow(dead_code)]
     pub fn has_lse2(self) -> bool {
         self.0.is_some_and(|b| b & (1u64 << 62) != 0)
+    }
+    /// Armv8.4-A CPUs implementing both `FEAT_LRCPC` and `FEAT_LSE2` mandate `FEAT_LRCPC2`.
+    #[allow(dead_code)]
+    pub fn has_lrcpc2(self) -> bool {
+        self.has_lrcpc() && self.has_lse2()
+    }
+    #[allow(dead_code)]
+    pub fn has_crc32(self) -> bool {
+        self.0.is_some_and(|b| b & (1u64 << 31) != 0)
     }
 }
 

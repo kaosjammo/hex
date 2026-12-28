@@ -25,7 +25,7 @@ use hex_state::{FlagOp, FlagRecipe};
 pub const MAGIC: [u8; 8] = *b"HEXGRIM2";
 pub const FORMAT_VERSION: u32 = 1;
 /// Bump whenever RUNE v2 codegen, register mapping, or ABI layout changes.
-pub const CODEGEN_REV: u32 = 1;
+pub const CODEGEN_REV: u32 = 2;
 pub const HEADER_SIZE: usize = 88;
 pub const DIR_ENTRY_SIZE: usize = 16;
 pub const TRACE_HDR_SIZE: usize = 24;
@@ -108,6 +108,8 @@ pub fn compute_abi_flags(
         | ((c.gs_is_x18 as u64) << 7)
         | ((c.escape_tso as u64) << 8)
         | ((c.v2_diag_no_barriers as u64) << 9)
+        | ((c.has_lrcpc2 as u64) << 10)
+        | ((c.has_crc32 as u64) << 11)
         | (((c.max_trace_blocks as u64) & 0xff) << 16)
         | (((c.max_trace_insns as u64) & 0xffff) << 24)
         | ((CODEGEN_REV as u64) << 48)

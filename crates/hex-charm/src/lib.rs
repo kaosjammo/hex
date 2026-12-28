@@ -29,10 +29,14 @@ pub struct CharmConfig {
     pub v2_diag_no_barriers: bool,
     /// Host supports Armv8.3-A LRCPC (LDAPR/LDAPRB/LDAPRH).
     pub has_lrcpc: bool,
+    /// Host supports Armv8.4-A LRCPC2 (LDAPUR/STLUR with ±256-byte signed offset).
+    pub has_lrcpc2: bool,
     /// Host supports Armv8.1-A LSE atomics.
     pub has_lse: bool,
     /// Host supports Armv8.4-A LSE2 (unaligned LDAPR/STLR without alignment faults).
     pub has_lse2: bool,
+    /// Host supports Armv8.0-A CRC32 instructions (CRC32CB/H/W/X).
+    pub has_crc32: bool,
     /// On Windows ARM64EC, x18 holds GuestState.gs_base (TEB).
     pub gs_is_x18: bool,
     pub max_trace_blocks: usize,
@@ -52,8 +56,10 @@ impl Default for CharmConfig {
             escape_tso: false,
             v2_diag_no_barriers: false,
             has_lrcpc: false,
+            has_lrcpc2: false,
             has_lse: false,
             has_lse2: false,
+            has_crc32: false,
             gs_is_x18: false,
             max_trace_blocks: 8,
             max_trace_insns: 128,

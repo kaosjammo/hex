@@ -1360,6 +1360,7 @@ pub fn compile_trace_into_scratch(
         };
         let unaligned_site = disp_unaligned || is_unaligned(i.ip());
         let use_lrcpc = cfg.has_lrcpc && !unaligned_site;
+        let use_lrcpc2 = cfg.has_lrcpc2 && !unaligned_site;
         let live_out = live.as_ref().map_or(liveness::ALL, |l| l.mem_out[k]);
         let writes_k = live
             .as_ref()
@@ -1375,7 +1376,9 @@ pub fn compile_trace_into_scratch(
             order_memory: order_this,
             order_stack,
             use_lrcpc,
+            use_lrcpc2,
             has_lse: cfg.has_lse && !unaligned_site,
+            has_crc32: cfg.has_crc32,
             gs_is_x18: cfg.gs_is_x18,
             img_anchor: cfg.img_anchor,
             ea: if may_flush_before_mem {
@@ -1861,6 +1864,111 @@ pub fn compile_trace_into_scratch(
                 cfg.img_anchor,
                 &a.code[start..],
             );
+            k += 1;
+            offsets[k] = a.pos();
+            guest_len += next.len();
+            match guest_ranges.last_mut() {
+                Some((ip, n)) if ip.wrapping_add(*n as u64) == next.ip() => *n += next.len(),
+                _ => guest_ranges.push((next.ip(), next.len())),
+            }
+            fall = Some(next.next_ip());
+        } else if k + 2 < t.insns.len()
+            && i.mnemonic() == Mov
+            && i.op0_kind() == OpKind::Register
+            && i.op1_kind() == OpKind::Register
+            && t.fall_idx[k] == Some(k + 1)
+            && t.fall_idx[k + 1] == Some(k + 2)
+            && (linear || (!joins[k + 1] && !joins[k + 2]))
+            && !publish_alt[k + 1]
+            && !publish_alt[k + 2]
+            && t.leaf_entry_push[k + 1].is_none()
+            && t.leaf_entry_push[k + 2].is_none()
+            && t.inlined_ret[k + 1].is_none()
+            && t.inlined_ret[k + 2].is_none()
+            && t.unsupported != Some(t.insns[k + 1].ip())
+            && t.unsupported != Some(t.insns[k + 2].ip())
+            && let Some(out) = emit::try_fuse_mov_shift_op(
+                &mut a,
+                i,
+                &t.insns[k + 1],
+                &t.insns[k + 2],
+                live.as_ref().map_or(liveness::ALL, |l| l.mem_out[k + 2])
+                    & live.as_ref().map_or_else(
+                        || liveness::writes(&t.insns[k + 2]),
+                        |l| l.writes[k + 2] as u32,
+                    ),
+                live.as_ref().is_some_and(|l| l.need_nzcv[k + 2]),
+            )
+        {
+            if a.pos() != start {
+                insn_map.push(((start * 4) as u32, i.ip(), i.len() as u8));
+                if recipe.op != FlagOp::None {
+                    flag_recipes.push(((start * 4) as u32, recipe));
+                }
+            }
+            emitted_map = true;
+            let mid = &t.insns[k + 1];
+            let last = &t.insns[k + 2];
+            update_zext(&mut zext, last);
+            mem_cache.update(i, false, false, false, &zext);
+            mem_cache.update(mid, false, false, false, &zext);
+            mem_cache.update(last, false, false, false, &zext);
+            update_ea_cache(
+                &mut ea_cache,
+                last,
+                false,
+                use_lrcpc,
+                cfg.img_anchor,
+                &a.code[start..],
+            );
+            if let Some(nz) = out.nzcv {
+                cur_nzcv = Some(nz);
+            } else if !out.preserved_nzcv
+                || live.as_ref().map_or_else(
+                    || liveness::writes(last) != 0,
+                    |l| l.writes[k + 2] != 0,
+                )
+            {
+                cur_nzcv = None;
+            }
+            k += 1;
+            offsets[k] = a.pos();
+            guest_len += mid.len();
+            match guest_ranges.last_mut() {
+                Some((ip, n)) if ip.wrapping_add(*n as u64) == mid.ip() => *n += mid.len(),
+                _ => guest_ranges.push((mid.ip(), mid.len())),
+            }
+            k += 1;
+            offsets[k] = a.pos();
+            guest_len += last.len();
+            match guest_ranges.last_mut() {
+                Some((ip, n)) if ip.wrapping_add(*n as u64) == last.ip() => *n += last.len(),
+                _ => guest_ranges.push((last.ip(), last.len())),
+            }
+            fall = Some(last.next_ip());
+        } else if k + 1 < t.insns.len()
+            && matches!(
+                i.mnemonic(),
+                Movd | Movq | Movdqa | Movdqu | Movaps | Movapd | Movups | Movupd
+            )
+            && i.op0_kind() == OpKind::Register
+            && i.op1_kind() == OpKind::Register
+            && t.fall_idx[k] == Some(k + 1)
+            && (linear || !joins[k + 1])
+            && !publish_alt[k + 1]
+            && t.leaf_entry_push[k + 1].is_none()
+            && t.inlined_ret[k + 1].is_none()
+            && t.unsupported != Some(t.insns[k + 1].ip())
+            && emit::try_fuse_simd_pair(&mut a, i, &t.insns[k + 1])
+        {
+            if a.pos() != start {
+                insn_map.push(((start * 4) as u32, i.ip(), i.len() as u8));
+                if recipe.op != FlagOp::None {
+                    flag_recipes.push(((start * 4) as u32, recipe));
+                }
+            }
+            emitted_map = true;
+            let next = &t.insns[k + 1];
             k += 1;
             offsets[k] = a.pos();
             guest_len += next.len();

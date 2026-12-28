@@ -106,8 +106,10 @@ pub fn init() {
     match engine.as_str() {
         "v2" => {
             v2.charm.has_lrcpc = cfg.host_arm64_features.has_lrcpc();
+            v2.charm.has_lrcpc2 = cfg.host_arm64_features.has_lrcpc2();
             v2.charm.has_lse = cfg.host_arm64_features.has_lse();
             v2.charm.has_lse2 = cfg.host_arm64_features.has_lse2();
+            v2.charm.has_crc32 = cfg.host_arm64_features.has_crc32();
             v2.charm.gs_is_x18 = cfg!(target_arch = "arm64ec");
             v2.charm.escape_tso = true;
             v2.charm.max_trace_blocks = 8;

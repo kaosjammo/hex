@@ -603,6 +603,29 @@ impl Asm {
     pub fn stlr(&mut self, d: u32, n: u32, w: u32) {
         self.emit(Self::size(w) | 0x089ffc00 | (n << 5) | d);
     }
+    /// Armv8.4-A `FEAT_LRCPC2` load-acquirePC with signed 9-bit byte offset (`LDAPUR{B,H,,}`).
+    pub fn ldapur(&mut self, d: u32, n: u32, simm9: i32, w: u32) {
+        debug_assert!((-256..=255).contains(&simm9));
+        self.emit(Self::size(w) | 0x19400000 | ((simm9 as u32 & 0x1ff) << 12) | (n << 5) | d);
+    }
+    /// Armv8.4-A `FEAT_LRCPC2` sign-extending load-acquirePC (`LDAPURS{B,H,W}`).
+    pub fn ldapur_signed(&mut self, d: u32, n: u32, simm9: i32, src_w: u32, dst_w: u32) {
+        debug_assert!((-256..=255).contains(&simm9));
+        let op = match (src_w, dst_w) {
+            (32, 64) => 0x99800000,
+            (16, 64) => 0x59800000,
+            (16, 32) => 0x59c00000,
+            (8, 64) => 0x19800000,
+            (8, 32) => 0x19c00000,
+            _ => unreachable!(),
+        };
+        self.emit(op | ((simm9 as u32 & 0x1ff) << 12) | (n << 5) | d);
+    }
+    /// Armv8.4-A `FEAT_LRCPC2` store-release with signed 9-bit byte offset (`STLUR{B,H,,}`).
+    pub fn stlur(&mut self, d: u32, n: u32, simm9: i32, w: u32) {
+        debug_assert!((-256..=255).contains(&simm9));
+        self.emit(Self::size(w) | 0x19000000 | ((simm9 as u32 & 0x1ff) << 12) | (n << 5) | d);
+    }
     pub fn sext_to(&mut self, d: u32, n: u32, src_w: u32, dst_w: u32) {
         if src_w == dst_w {
             if dst_w == 32 {
