@@ -1,0 +1,85 @@
+RUNE v2 · QEMU / Hangover · 28 December 2026
+c21c33f63f34e494f80826fd1ce0a0fc21040389
+227f730d69d6a5e7136abc3d8f9c2f49244a80ceff8cb81f5db68efb5ba3d72a  .cache/stage2-reference/hex.dll
+9d189e0cd81b844194a7d0b4c8cef88be7cb33079e42b17f62a5868da60d1cfc  .cache/stage3/hex.dll
+417886560869cf1758bd5a19d6d932b5d1df5d4cff7b704e6c0423a730e6d530  .cache/v2/final/hex.dll
+
+OMEN_PDATA=1 scripts/verify-omen.sh
+Verifying SPELL
+Deterministic: 4713/4713 passed
+Random multi-instruction: 2048/2048 passed
+Additional ARM64 contract checks: 32 passed
+Decoded mnemonics covered: 284
+Native vs SPELL: 6761 cases, 0 mismatches
+SPELL 701579 words
+Verifying CHARM
+Deterministic: 4713/4713 passed
+Random multi-instruction: 2048/2048 passed
+Additional ARM64 contract checks: 32 passed
+Decoded mnemonics covered: 284
+Native vs CHARM: 6761 cases, 0 mismatches
+CHARM 509758 words
+Verifying RUNE v2
+Deterministic: 4713/4713 passed
+Random multi-instruction: 2048/2048 passed
+Additional ARM64 contract checks: 32 passed
+Decoded mnemonics covered: 284
+Native vs RUNE v2: 6761 cases, 0 mismatches
+RUNE v2 608533 words
+Persistent boundaries: 7 cases, 0 mismatches
+v2 TRACE off, DEADFLAGS and IBC false: 6761 cases, 0 mismatches, 32 contracts
+v2 TRACE off, DEADFLAGS and IBC true: 6761 cases, 0 mismatches, 32 contracts
+Generated code including contracts: SPELL 701579 words vs CHARM 509758 words (27.34% reduction)
+63192/63942 functions, 2532274 guest bytes
+SPELL: 28041044 host bytes, 11.073464x
+CHARM: 27942760 host bytes, 11.034651x
+persist: 29451176 host bytes, 11.630328x
+ibc: 29866120 host bytes, 11.794190x
+deadflags: 21589364 host bytes, 8.525682x
+PASS: 23441217 generated instructions, no forbidden registers or unknown encodings
+
+Release build
+Machine: IMAGE_FILE_MACHINE_AMD64 (0x8664) [on disk], PE32+ DLL
+CHPEMetadataPointer: 0x18004f138, Version: 2
+RedirectionMetadata: 0x374000, count=18
+Imports: ntdll.dll
+PASS: 58 ARM64EC COFF objects (0xa641), no forbidden registers, 20 exports
+
+HEX_ENGINE=v2 crates/hex-rune/tests/bridge.sh (trace build)
+PASS: 58 ARM64EC COFF objects (0xa641), no forbidden registers, 20 exports
+PASS: 12 v2 faults checked all GPRs, all 128-bit XMMs and EFLAGS
+PASS: 12 read-only XADD faults preserved every pre-store register and flag
+PASS: direct and indirect entry after a one-byte flush
+PASS: 12 consecutive translated faults, guest handler and BeginSimulation resumes
+PASS: hello.exe base 0x7ff633730000 + entry RVA 0x1250 = 0x7ff633731250
+PASS: ProcessInit, probes 0..63, ThreadInit, ExitToX64, Hello from HEX, exit 0
+PASS: synthetic EC adjustor forwarded to guest and EC destinations
+PASS: four guest threads, stack probes, 20000 atomic increments and exit codes
+PASS: 16 C++ throws, destructor clean-up, catches and 32 guest context restores
+[HEX] hot=0 engine=2 chain=1 ibc=1 regpin=1 deadflags=1 trace=0 cache_mb=64 profile=0
+[HEX] ward_live_bytes=5136 guest_bytes=415 host_bytes=4968 chains_patched=17 grimoire_hits=0 ward_reclaimed_slabs=0 curse_reclaimed_blocks=0
+
+Release fault.exe and xadd.exe
+  stage2 · 12 faults · [HEX] hot=0 engine=0 chain=0 ibc=0 regpin=0 deadflags=0 trace=0 cache_mb=0 profile=0
+  stage3a · 12 faults · [HEX] hot=0 engine=1 chain=1 ibc=1 regpin=1 deadflags=1 trace=1 cache_mb=64 profile=0
+  v2 · 12 faults · [HEX] hot=0 engine=2 chain=1 ibc=1 regpin=1 deadflags=1 trace=1 cache_mb=64 profile=0
+  xadd-release · 12 faults · [HEX] hot=0 engine=2 chain=1 ibc=1 regpin=1 deadflags=1 trace=1 cache_mb=64 profile=0
+
+HEX_ENGINE=v2 crates/hex-rune/tests/mem_stress.sh
+[HEX] dispatcher_returns=1050810 l1_hits=0 l1_misses=0
+[HEX] hot=0 engine=2 chain=1 ibc=1 regpin=1 deadflags=1 trace=1 cache_mb=2 profile=0
+[HEX] ward_live_bytes=1073560 guest_bytes=6308408 host_bytes=87962832 chains_patched=98 grimoire_hits=0 ward_reclaimed_slabs=94 curse_reclaimed_blocks=1036701
+[HEX] blocks=1050810 instructions=2122367 ec_calls=513 compiled=1049160 code_bytes=87962832 threads=1
+
+HEX_ENGINE=v2 scripts/openttd-xvfb.sh frame
+0108:trace:loaddll:build_module Loaded L"C:\\windows\\system32\\hex.dll" at 00006F13A0990000: native
+[HEX] hot=0 engine=2 chain=1 ibc=1 regpin=1 deadflags=1 trace=1 cache_mb=64 profile=0
+[HEX] ward_live_bytes=22716188 guest_bytes=2399563 host_bytes=22003888 chains_patched=93289 grimoire_hits=0 ward_reclaimed_slabs=0 curse_reclaimed_blocks=0
+[HEX] blocks=2039469 instructions=15059365 ec_calls=915267 compiled=46826 code_bytes=22003888 threads=6
+FEX DLL loads · 0
+800 x 600, 132 colours
+c923b967d8c732e5f76e86ecd6d26fe5a7183d645878e3437c2ac8f0f6882f41  .cache/stage2-reference/openttd-hex-screenshot.png
+c923b967d8c732e5f76e86ecd6d26fe5a7183d645878e3437c2ac8f0f6882f41  .cache/v2/final/openttd-hex-screenshot.png
+
+scripts/verify-omen.sh
+PASS: 3340936 generated instructions, no forbidden registers or unknown encodings
