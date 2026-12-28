@@ -165,3 +165,7 @@ DispatchJump:
     ldp q14, q15, [x15, #0x1a0]
     mov sp, x7
     br x16
+
+.globl "#hex_v2_enter"
+"#hex_v2_enter":
+#include "../../hex-charm/src/v2/entry.S"

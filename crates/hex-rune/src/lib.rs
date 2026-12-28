@@ -20,6 +20,8 @@ mod config;
 #[cfg(target_arch = "arm64ec")]
 mod dispatch;
 #[cfg(target_arch = "arm64ec")]
+mod hot;
+#[cfg(target_arch = "arm64ec")]
 mod pack;
 #[cfg(target_arch = "arm64ec")]
 mod profile;

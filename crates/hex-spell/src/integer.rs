@@ -48,7 +48,11 @@ impl Asm {
             }
             self.emit(DMB)
         }
-        if matches!(m, Xadd | Xchg) {
+        // XADD to readable but write-protected memory may still fault.
+        // Commit the source register only after the guest store succeeds.
+        let late_source =
+            self.virtual_exits && m == Xadd && !atomic && i.op0_kind() == OpKind::Memory;
+        if matches!(m, Xadd | Xchg) && !late_source {
             self.write(i, 1, 0, w)?
         }
         if !atomic && !matches!(m, Cmp | Test) {
@@ -62,6 +66,9 @@ impl Asm {
             } else {
                 self.write(i, 0, 2, w)?
             }
+        }
+        if late_source {
+            self.write(i, 1, 0, w)?
         }
         match m {
             Xchg | Not => (),
@@ -299,10 +306,15 @@ impl Asm {
             self.op(if w == 64 { 0x9ac02c00 } else { 0x1ac02c00 }, 2, 2, 3);
             return self.write(i, 0, 2, w);
         }
+        // A faulting memory write must still observe the incoming flags.
+        let late = self.virtual_exits && i.op0_kind() == OpKind::Memory && !self.skip_flags;
+        if late {
+            self.read_flags(9)
+        }
         self.zero(3);
         let skip = self.branch(EQ);
         self.imm(4, 1);
-        if !self.skip_flags {
+        if !self.skip_flags && !late {
             self.read_flags(9);
         }
         // Iterate the masked count. This also handles narrow rotates by a multiple
@@ -345,10 +357,16 @@ impl Asm {
             if !matches!(m, Rol | Ror) {
                 self.szp(w)
             }
-            self.write_flags(9);
+            if !late {
+                self.write_flags(9)
+            }
         }
         self.patch(skip);
-        self.write(i, 0, 2, w)
+        self.write(i, 0, 2, w)?;
+        if late {
+            self.write_flags(9)
+        }
+        Ok(())
     }
     pub fn bit_op(&mut self, i: &I, w: u32) -> Supported {
         let m = i.mnemonic();

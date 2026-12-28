@@ -207,3 +207,52 @@ fn chained_trace_secondary_range_and_retirement() {
     drop(guard);
     assert_eq!(stats().total_mapped_bytes, 0);
 }
+
+#[cfg(target_os = "linux")]
+#[test]
+fn persistent_edges_restore_exact_stub_across_invalidation_and_retirement() {
+    let _serial = SERIAL.lock().unwrap();
+    flush_and_reclaim();
+    let guard = enter_jit();
+    let nop = 0xd503201f;
+    let stub = 0xd2800006 | (0xabcd << 5);
+    let make = |guest_rip| CompiledEntry {
+        guest_rip,
+        guest_len: 3,
+        host_start: emit(&[nop, stub, RET]).unwrap(),
+        host_len: 12,
+        instructions: 1,
+    };
+    let src = make(1);
+    let site = src.host_start + 4;
+    let word = |pc| unsafe { (pc as *const u32).read() };
+    let target = make(0xabcd);
+    let ticket = lookup(1).unwrap_err();
+    unsafe {
+        assert!(publish_v2(src, ticket, vec![], &[(4, 0xabcd)], true));
+        assert_eq!(word(site), stub);
+        assert!(publish_v2(target, ticket, vec![], &[], true));
+    }
+    assert_eq!(word(site), branch(site, target.host_start + 4).unwrap());
+    invalidate_range(0xabce, 1);
+    assert_eq!(word(site), stub);
+    assert_eq!(word(target.host_start), RET);
+    let fresh = make(0xabcd);
+    unsafe {
+        assert!(!publish_v2(fresh, ticket, vec![], &[], true));
+        assert!(publish_v2(
+            fresh,
+            lookup(0xabcd).unwrap_err(),
+            vec![],
+            &[],
+            true
+        ));
+    }
+    assert_eq!(word(site), branch(site, fresh.host_start + 4).unwrap());
+    flush_and_reclaim();
+    assert_eq!(word(site), stub);
+    assert_eq!(word(fresh.host_start), RET);
+    assert_ne!(guard.epoch(), current_epoch());
+    drop(guard);
+    assert_eq!(stats().total_mapped_bytes, 0);
+}

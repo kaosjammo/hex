@@ -184,7 +184,7 @@ pub fn register_trace(
     map: &[UnwindEntry],
     pins: [u8; 16],
 ) -> bool {
-    if pins.iter().any(|&r| !matches!(r, 0 | 20..=22 | 25..=27)) {
+    if pins != hex_state::V2_GPRS && pins.iter().any(|&r| !matches!(r, 0 | 20..=22 | 25..=27)) {
         return false;
     }
     register(host, len, 0, Some(epoch), map, Some(pins))

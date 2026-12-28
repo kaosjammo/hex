@@ -3,6 +3,8 @@ use alloc::{string::String, vec::Vec};
 
 #[derive(Clone, Copy)]
 pub struct Config {
+    pub hot: bool,
+    pub v2: bool,
     pub chain: bool,
     pub ibc: bool,
     pub profile: bool,
@@ -12,7 +14,11 @@ pub struct Config {
 
 impl Config {
     pub fn spell(self) -> bool {
-        !self.chain && !self.charm.dead_flags && !self.charm.reg_pinning && !self.charm.trace_fusion
+        !self.v2
+            && !self.chain
+            && !self.charm.dead_flags
+            && !self.charm.reg_pinning
+            && !self.charm.trace_fusion
     }
     pub fn legacy(self) -> bool {
         self.spell() && !self.ibc && self.mb == 0
@@ -28,12 +34,16 @@ pub fn get() -> Config {
 
 pub fn init() {
     let mut cfg = Config {
+        hot: false,
+        v2: false,
         chain: true,
         ibc: true,
         profile: false,
         charm: Default::default(),
         mb: 64,
     };
+    let mut v2 = cfg;
+    let mut engine = String::new();
     let mut path = Vec::new();
     let mut explicit_budget = false;
     unsafe {
@@ -53,6 +63,7 @@ pub fn init() {
             let val = &line[eq + 1..];
             let flag = val == [49];
             match key.as_str() {
+                "HEX_ENGINE" => engine = String::from_utf16_lossy(val),
                 "HEX_GRIMOIRE" => path.extend_from_slice(val),
                 "HEX_CODE_CACHE_MB" => {
                     if let Ok(mb) = String::from_utf16_lossy(val).parse::<usize>() {
@@ -61,6 +72,11 @@ pub fn init() {
                     }
                 }
                 _ if !flag && val != [48] => continue,
+                "HEX_V2_HOT" => v2.hot = flag,
+                "HEX_V2_CHAIN" => v2.chain = flag,
+                "HEX_V2_INLINE_IBC" => v2.ibc = flag,
+                "HEX_V2_DEADFLAGS" => v2.charm.dead_flags = flag,
+                "HEX_V2_TRACE" => v2.charm.trace_fusion = flag,
                 "HEX_CHARM_CHAIN" => cfg.chain = flag,
                 "HEX_CHARM_IBC" => cfg.ibc = flag,
                 "HEX_CHARM_REGPIN" => cfg.charm.reg_pinning = flag,
@@ -70,6 +86,28 @@ pub fn init() {
                 _ => {}
             }
         }
+    }
+    match engine.as_str() {
+        "v2" => {
+            cfg = Config {
+                v2: true,
+                mb: cfg.mb,
+                profile: cfg.profile,
+                ..v2
+            };
+            path.clear();
+        }
+        "stage2" => {
+            cfg.chain = false;
+            cfg.ibc = false;
+            cfg.charm.dead_flags = false;
+            cfg.charm.reg_pinning = false;
+            cfg.charm.trace_fusion = false;
+            cfg.mb = 0;
+            path.clear();
+        }
+        "stage3a" | "" => {}
+        _ => crate::runtime::fatal(format_args!("unknown HEX_ENGINE {engine}")),
     }
     if cfg.spell() && !cfg.ibc && path.is_empty() && !explicit_budget {
         cfg.mb = 0;

@@ -114,7 +114,8 @@ impl Oracle {
             if self.failed <= 20 {
                 eprintln!(
                     "case {} {bytes:02x?}, native -> {}",
-                    self.total, TIERS[self.tier as usize]
+                    self.total,
+                    TIERS[self.tier.min(2) as usize]
                 );
                 for k in 0..16 {
                     if want.gpr[k] != got.gpr[k] {
@@ -149,13 +150,14 @@ impl Oracle {
         self.contracts += 1
     }
 }
-const TIERS: [&str; 2] = ["SPELL", "CHARM"];
+const TIERS: [&str; 3] = ["SPELL", "CHARM", "RUNE v2"];
 pub fn verify() -> io::Result<()> {
     let tiers = match env::args().nth(1).as_deref() {
-        Some("--verify-all") => 0..=1,
+        Some("--verify-all") => 0..=2,
+        Some("--v2") => 2..=2,
         Some("--charm") => 1..=1,
         _ => {
-            eprintln!("Usage: hex-omen --verify-all | --charm");
+            eprintln!("Usage: hex-omen --verify-all | --charm | --v2");
             std::process::exit(2)
         }
     };
@@ -180,7 +182,7 @@ pub fn verify() -> io::Result<()> {
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .spawn()?;
-    let mut sizes = [0; 2];
+    let mut sizes = [0; 3];
     let mut mismatches = 0;
     let mut oracle = Oracle {
         child,
@@ -224,8 +226,39 @@ pub fn verify() -> io::Result<()> {
             "Native vs {name}: {} cases, {} mismatches",
             oracle.total, oracle.failed
         );
+        println!("{name} {} words", oracle.words);
         sizes[tier as usize] = oracle.words;
+        if tier == 2 {
+            let (n, f) = (oracle.total, oracle.failed);
+            persistent(&mut oracle);
+            println!(
+                "Persistent boundaries: {} cases, {} mismatches",
+                oracle.total - n,
+                oracle.failed - f
+            );
+        }
         mismatches += oracle.failed;
+        if tier == 2 {
+            for mode in [9, 10] {
+                oracle.tier = mode;
+                oracle.total = 0;
+                oracle.failed = 0;
+                oracle.contracts = 0;
+                oracle.words = 0;
+                traces(&mut oracle);
+                deterministic(&mut oracle);
+                fuzz(&mut oracle);
+                contracts(&mut oracle);
+                println!(
+                    "v2 TRACE off, DEADFLAGS and IBC {}: {} cases, {} mismatches, {} contracts",
+                    mode == 10,
+                    oracle.total,
+                    oracle.failed,
+                    oracle.contracts
+                );
+                mismatches += oracle.failed;
+            }
+        }
     }
     drop(oracle.child.stdin.take());
     assert!(oracle.child.wait()?.success());
@@ -236,8 +269,6 @@ pub fn verify() -> io::Result<()> {
             sizes[1],
             100.0 * (1.0 - sizes[1] as f64 / sizes[0] as f64)
         );
-    } else {
-        println!("CHARM {} words", sizes[1]);
     }
     if mismatches != 0 {
         std::process::exit(1)
@@ -1073,4 +1104,69 @@ fn traces(o: &mut Oracle) {
             );
         }
     }
+}
+
+fn persistent(o: &mut Oracle) {
+    // 20 outer x 32 inner trips, 12 distinct arithmetic blocks per trip.
+    let mut nested = vec![0xb9, 20, 0, 0, 0, 0xeb, 0];
+    let outer = nested.len();
+    nested.extend([0xba, 32, 0, 0, 0, 0xeb, 0]);
+    let inner = nested.len();
+    for _ in 0..12 {
+        nested.extend([0x48, 0x01, 0xd8, 0xeb, 0])
+    }
+    nested.extend([
+        0xff,
+        0xca,
+        0x75,
+        (inner as i32 - nested.len() as i32 - 4) as u8,
+    ]);
+    nested.extend([
+        0xff,
+        0xc9,
+        0x75,
+        (outer as i32 - nested.len() as i32 - 4) as u8,
+    ]);
+    nested.push(0x90);
+    o.tier = 3;
+    o.check(&Case::new(), &nested);
+    // Carry across each link, high and low vector halves, both sides
+    // of the v13 boundary. Restore RSP before leaving the snippet.
+    let mut pressure = Vec::new();
+    for k in 0..16u8 {
+        pressure.extend([0x48 | (k >> 3), 0x83, 0xd0 | (k & 7), 1]); // adc r64,1
+        pressure.push(0x66);
+        let src = (k + 1) % 16;
+        let rex = 0x40 | ((k >> 3) << 2) | (src >> 3);
+        if rex != 0x40 {
+            pressure.push(rex)
+        }
+        pressure.extend([0x0f, 0xd4, 0xc0 | ((k & 7) << 3) | (src & 7), 0xeb, 0]);
+    }
+    pressure.extend([0x48, 0x83, 0xec, 1]);
+    o.check(&Case::new(), &pressure);
+    o.tier = 4;
+    // Direct CALL through a patched B and inline RET to its continuation.
+    o.check(
+        &Case::new(),
+        &[0xe8, 2, 0, 0, 0, 0xeb, 4, 0x48, 0xff, 0xc0, 0xc3],
+    );
+    let mut c = Case::new();
+    c.mem[512..520].copy_from_slice(&(IP + 4).to_le_bytes());
+    c.mem[520..528].copy_from_slice(&(IP + 10).to_le_bytes());
+    o.tier = 5;
+    // CALL [RSI], JMP [RSI+8], RET. Every transfer must hit in one entry.
+    o.check(
+        &c,
+        &[
+            0xff, 0x16, 0xeb, 10, 0x48, 0xff, 0xc0, 0xff, 0x66, 8, 0x48, 0xff, 0xc3, 0xc3,
+        ],
+    );
+    for mode in [6, 7] {
+        o.tier = mode;
+        o.check(&c, &[0xff, 0x26, 0xeb, 0, 0xb8, 23, 0, 0, 0]);
+    }
+    o.tier = 8;
+    o.check(&c, &[0xff, 0x16, 0xeb, 4, 0x48, 0xff, 0xc0, 0xc3]);
+    o.tier = 2;
 }

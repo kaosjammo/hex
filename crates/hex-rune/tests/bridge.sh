@@ -7,6 +7,7 @@ out=target/hex-dll
 scripts/build-dll.sh --features trace
 for test in bridge fault; do
     flags=()
+    if [[ ${HEX_ENGINE:-} == v2 ]]; then flags+=(-DV2); fi
     if [[ $test == fault ]]; then flags+=(-DFAULT); fi
     x86_64-w64-mingw32-clang -nostdlib -Wl,-e,start "${flags[@]}" \
         crates/hex-rune/tests/bridge.S -lkernel32 -o "$out/$test.exe"
@@ -16,7 +17,21 @@ for test in bridge fault; do
     grep -Fm1 '[HEX] EC continuation' "$out/$test.log"
 done
 test "$(grep -Fc '[HEX] BeginSimulation' "$out/fault.log")" -eq 12
-if [[ ${HEX_CHARM_REGPIN:-1} == 1 && ${HEX_CHARM_TRACE:-1} == 1 ]]; then
+if [[ ${HEX_ENGINE:-} == v2 ]]; then
+    test "$(grep -Fc '[HEX] fault pins=[8, 0, 1, 27, 15, 12, 25, 26, 2, 3, 4, 5, 19, 20, 21, 22]' "$out/fault.log")" -eq 12
+    echo 'PASS: 12 v2 faults checked all GPRs, all 128-bit XMMs and EFLAGS'
+    x86_64-w64-mingw32-clang -nostdlib -Wl,-e,start -DV2 -DFAULT -DXADD_FAULT \
+        crates/hex-rune/tests/bridge.S -lkernel32 -o "$out/xadd.exe"
+    WINEDEBUG=-all timeout -k 5 90 scripts/run-hex-wine.sh "$out/xadd.exe" >"$out/xadd.out" 2>"$out/xadd.log"
+    printf 'hello\r\n' | cmp - "$out/xadd.out"
+    test "$(grep -Fc '[HEX] BeginSimulation' "$out/xadd.log")" -eq 12
+    echo 'PASS: 12 read-only XADD faults preserved every pre-store register and flag'
+    HEX_V2_TRACE=0 WINEDEBUG=-all timeout -k 5 90 scripts/run-hex-wine.sh "$out/bridge.exe" >"$out/smc.out" 2>"$out/smc.log"
+    printf 'hello\r\n' | cmp - "$out/smc.out"
+    grep -E 'engine=2 chain=1 ibc=1 .*trace=0' "$out/smc.log"
+    grep -E 'chains_patched=[1-9]' "$out/smc.log"
+    echo 'PASS: direct and indirect entry after a one-byte flush'
+elif [[ ${HEX_ENGINE:-} != stage2 && ${HEX_CHARM_REGPIN:-1} == 1 && ${HEX_CHARM_TRACE:-1} == 1 ]]; then
     test "$(grep -Ec '^\[HEX\] fault pins=\[([0-9]+, ){3}(20|21|22|25|26|27),' "$out/fault.log")" -eq 12
     echo 'PASS: all 12 faults recovered pinned RBX'
 fi

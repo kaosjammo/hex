@@ -21,8 +21,19 @@ pub fn report() {
     let (insns, returns) = profile::report(BLOCKS.load(Relaxed));
     let stats = hex_ward::stats();
     let cfg = config::get();
+    if cfg.hot {
+        crate::hot::report()
+    }
     crate::runtime::log(format_args!(
-        "chain={} ibc={} regpin={} deadflags={} trace={} cache_mb={} profile={}",
+        "hot={} engine={} chain={} ibc={} regpin={} deadflags={} trace={} cache_mb={} profile={}",
+        cfg.hot as u8,
+        if cfg.v2 {
+            2
+        } else if cfg.legacy() {
+            0
+        } else {
+            1
+        },
         cfg.chain as u8,
         cfg.ibc as u8,
         cfg.charm.reg_pinning as u8,
@@ -32,7 +43,8 @@ pub fn report() {
         cfg.profile as u8
     ));
     crate::runtime::log(format_args!(
-        "guest_bytes={} host_bytes={} chains_patched={} grimoire_hits={} ward_reclaimed_slabs={} curse_reclaimed_blocks={}",
+        "ward_live_bytes={} guest_bytes={} host_bytes={} chains_patched={} grimoire_hits={} ward_reclaimed_slabs={} curse_reclaimed_blocks={}",
+        stats.live_code_bytes,
         GUEST.load(Relaxed),
         BYTES.load(Relaxed),
         stats.chains_patched,
@@ -195,7 +207,9 @@ struct Translation {
 }
 
 fn translate(rip: u64, cfg: config::Config) -> Translation {
-    if let Some((base, pack)) = crate::pack::lookup(rip) {
+    if !cfg.v2
+        && let Some((base, pack)) = crate::pack::lookup(rip)
+    {
         let b = pack.blocks[0];
         return Translation {
             code: pack.code,
@@ -232,7 +246,7 @@ fn translate(rip: u64, cfg: config::Config) -> Translation {
     }
     // Refill at trace jumps and window boundaries, never decode a truncated
     // instruction simply because it spans the end of our scratch buffer.
-    let b = hex_charm::compile_trace(rip, cfg.charm, |ip, out| {
+    let read_guest = |ip: u64, out: &mut [u8]| {
         let mut pos = ip.wrapping_sub(start) as usize;
         if n.saturating_sub(pos) < out.len() {
             if ip != rip && ec(ip) {
@@ -245,7 +259,12 @@ fn translate(rip: u64, cfg: config::Config) -> Translation {
         let count = out.len().min(n - pos);
         out[..count].copy_from_slice(&bytes[pos..pos + count]);
         count
-    });
+    };
+    let b = if cfg.v2 {
+        hex_charm::v2::compile_trace(rip, cfg.charm, cfg.ibc, read_guest)
+    } else {
+        hex_charm::compile_trace(rip, cfg.charm, read_guest)
+    };
     Translation {
         code: b.code,
         len: b.guest_len,
@@ -263,6 +282,18 @@ fn translate(rip: u64, cfg: config::Config) -> Translation {
 
 fn compile(rip: u64, ticket: u64, epoch: u64, cfg: config::Config) -> Option<CompiledEntry> {
     let mut t = translate(rip, cfg);
+    if cfg.hot {
+        let mut prefix = crate::hot::prefix(t.code.len() * 4 + 4 * usize::from(cfg.ibc));
+        let delta = (prefix.len() * 4) as u32;
+        for m in &mut t.map {
+            m.0 += delta
+        }
+        for l in &mut t.links {
+            l.0 += delta
+        }
+        prefix.append(&mut t.code);
+        t.code = prefix;
+    }
     if cfg.ibc {
         // WARD can revoke an L1 entry without modifying another thread's
         // slots. Internal PC-relative branches move together with the body.
@@ -304,7 +335,12 @@ fn compile(rip: u64, ticket: u64, epoch: u64, cfg: config::Config) -> Option<Com
     };
     let links = if cfg.chain { t.links.as_slice() } else { &[] };
     // Fresh chainable sites supplied by CHARM or the validated pack.
-    if !unsafe { hex_ward::publish_trace(entry, ticket, t.ranges, links, cfg.ibc) } {
+    let publish = if cfg.v2 {
+        hex_ward::publish_v2
+    } else {
+        hex_ward::publish_trace
+    };
+    if !unsafe { publish(entry, ticket, t.ranges, links, cfg.ibc) } {
         return None;
     }
     if t.aot {
@@ -359,15 +395,20 @@ unsafe extern "C" fn hex_rune_dispatch(raw: *mut GuestState, source: u64) -> ! {
         // borrowed thread cache across it. A fault releases the same pin
         // from ResetToConsistentState.
         let t = unsafe { &mut *local };
-        if !cfg.ibc || t.turns & 4095 == 0 {
-            if t.turns & 4095 == 0 {
+        if cfg.v2 || !cfg.ibc || t.turns & 4095 == 0 {
+            if t.turns & 4095 == 0
+                || (cfg.v2
+                    && t.guard
+                        .as_ref()
+                        .is_some_and(|g| g.epoch() != hex_ward::current_epoch()))
+            {
                 t.leave();
                 t.flush();
             }
             unsafe {
                 ProcessPendingCrossProcessEmulatorWork();
             }
-            if !cfg.ibc && ec(state.rip) {
+            if !cfg.v2 && !cfg.ibc && ec(state.rip) {
                 t.leave();
                 transfer(state);
             }
@@ -378,20 +419,25 @@ unsafe extern "C" fn hex_rune_dispatch(raw: *mut GuestState, source: u64) -> ! {
         }
         let rip = state.rip;
         let stamp = t.guard.as_ref().map_or(1, |g| g.epoch());
+        if let Some(cache) = &mut t.inline {
+            cache.sync(stamp, hex_ward::generation());
+        }
         let compiled = if cfg.legacy() && !cfg.profile {
             stage2_block(rip)
         } else if let Some(hit) = t.cache.as_ref().and_then(|c| c.probe(rip, stamp)) {
             t.hits += 1;
             hit
         } else {
-            t.misses += cfg.ibc as u64;
+            t.misses += (cfg.ibc && !cfg.v2) as u64;
             let entry = match hex_ward::lookup(rip) {
                 Ok(entry) => entry,
                 Err(ticket) => {
-                    if cfg.ibc && ec(rip) {
+                    if (cfg.v2 || cfg.ibc) && ec(rip) {
                         t.leave();
-                        unsafe {
-                            ProcessPendingCrossProcessEmulatorWork();
+                        if !cfg.v2 {
+                            unsafe {
+                                ProcessPendingCrossProcessEmulatorWork();
+                            }
                         }
                         transfer(state);
                     }
@@ -411,21 +457,33 @@ unsafe extern "C" fn hex_rune_dispatch(raw: *mut GuestState, source: u64) -> ! {
             }
             entry
         };
-        if cfg.ibc {
+        if cfg.ibc && !cfg.v2 {
             state.exit_kind = u32::MAX;
         }
         t.switch(Exec);
         unsafe {
-            hex_run_block(state, compiled.host_start);
+            if cfg.v2 {
+                let slots = t.inline.as_mut().map_or(core::ptr::null(), |cache| {
+                    cache.fill(rip, compiled.host_start);
+                    cache.ptr()
+                });
+                hex_charm::v2::hex_v2_enter(
+                    state,
+                    compiled.host_start + 4 * usize::from(cfg.ibc),
+                    slots,
+                );
+            } else {
+                hex_run_block(state, compiled.host_start);
+            }
         }
         let t = unsafe { &mut *local };
         t.switch(Dispatch);
-        if cfg.ibc {
+        if cfg.ibc || cfg.v2 {
             t.returns += 1;
         } else {
             BLOCKS.fetch_add(1, Relaxed);
         }
-        if cfg.ibc && state.exit_kind == u32::MAX {
+        if cfg.ibc && !cfg.v2 && state.exit_kind == u32::MAX {
             // Invalidated since fill. The gate returned before touching
             // guest state. Force a fresh lookup even within this epoch.
             t.cache.as_mut().unwrap().evict(rip);
@@ -436,7 +494,7 @@ unsafe extern "C" fn hex_rune_dispatch(raw: *mut GuestState, source: u64) -> ! {
         // more or fewer guest instructions than the initial entry contains.
         let incomplete = usize::from(state.exit_kind == ExitKind::Unimplemented as u32);
         let count = compiled.instructions.saturating_sub(incomplete) as u64;
-        if cfg.ibc {
+        if cfg.ibc || cfg.v2 {
             t.insns += count;
         } else {
             INSNS.fetch_add(count, Relaxed);

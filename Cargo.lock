@@ -23,6 +23,7 @@ name = "hex-magic"
 version = "0.1.0"
 dependencies = [
  "hex-charm",
+ "hex-spell",
  "hex-state",
  "iced-x86",
  "object",

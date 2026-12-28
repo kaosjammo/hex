@@ -17,6 +17,7 @@ pub enum Phase {
 use Phase::*;
 
 pub struct Local {
+    pub inline: Option<hex_charm::v2::Ibc>,
     pub cache: Option<hex_ward::ThreadCache>,
     pub guard: Option<hex_ward::JitGuard>,
     pub turns: u64,
@@ -79,7 +80,8 @@ fn slot() -> *mut *mut Local {
 pub fn init() {
     let cfg = config::get();
     let local = Box::new(Local {
-        cache: cfg.ibc.then(hex_ward::ThreadCache::new),
+        inline: (cfg.v2 && cfg.ibc).then(Default::default),
+        cache: (cfg.ibc && !cfg.v2).then(hex_ward::ThreadCache::new),
         guard: None,
         turns: 0,
         hits: 0,

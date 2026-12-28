@@ -8,7 +8,7 @@ use crate::{
 use hex_spell::{arm64::*, reg_off, width};
 use iced_x86::{ConditionCode as C, Instruction as I, Mnemonic::*, OpKind, RflagsBits as F};
 
-fn native(i: &I, sub: bool, keeps_cf: bool) -> Option<u32> {
+pub(crate) fn native(i: &I, sub: bool, keeps_cf: bool) -> Option<u32> {
     if keeps_cf && i.rflags_read() & F::CF != 0 {
         return None;
     }

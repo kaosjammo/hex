@@ -25,6 +25,8 @@ pub struct VaReloc {
 /// Zero in the guest-to-host table means a memory-resident guest GPR.
 #[derive(Default)]
 pub struct Asm {
+    /// Emit virtual exits for the persistent backend, before allocation.
+    pub virtual_exits: bool,
     pub code: Vec<u32>,
     /// AOT only. Preferred image base and SizeOfImage in bytes.
     pub reloc_range: Option<(u64, u32)>,
@@ -97,6 +99,12 @@ impl Asm {
         self.emit(0xd65f03c0);
     }
     pub fn exit(&mut self, kind: ExitKind, aux: u64) {
+        if self.virtual_exits {
+            self.emit(0xff000000 | kind as u32);
+            self.emit(aux as u32);
+            self.emit((aux >> 32) as u32);
+            return;
+        }
         self.store(0, STATE, off::RIP, 64);
         self.imm(1, kind as u64);
         self.store(1, STATE, off::EXIT_KIND, 32);

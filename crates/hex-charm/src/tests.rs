@@ -214,3 +214,45 @@ fn arbitrary_decode_keeps_sorted_offsets_and_valid_links() {
         }
     }
 }
+
+#[test]
+fn persistent_fast_paths_and_materialisation() {
+    let compile = |b: &[u8]| v2::compile_block(0x1000, b, Default::default(), true);
+    let b = compile(&[0x48, 0x01, 0xc8, 0x48, 0x39, 0xd8, 0x75, 0x40]);
+    assert_eq!(b.pins, hex_state::V2_GPRS);
+    assert_eq!(b.insn_map[1].0, 4);
+    assert_eq!(b.code[0], 0x8b000108); // add x8,x8,x0
+    assert_eq!(b.code[1], 0xeb1b0106); // subs x6,x8,x27
+    assert_eq!(
+        b.code[b.insn_map[2].0 as usize / 4] & 0xff00001f,
+        0x54000001
+    );
+    for l in &b.link_sites {
+        assert_eq!(b.code[l.host_offset as usize / 4] & 0xffe0001f, 0xd2800006);
+    }
+    let b = compile(&[0x48, 0x8b, 0x54, 0x24, 0x20]);
+    assert_eq!(&b.code[..2], &[0xf94011e1, DMB]); // ldr x1,[x15,#32]
+    let b = compile(&[0x48, 0x01, 0xc8, 0x48, 0x8b, 0x54, 0x24, 0x20, 0x31, 0xc0]);
+    let before_fault = &b.code[..b.insn_map[1].0 as usize / 4];
+    assert!(before_fault.contains(&0xf9004629)); // str x9,[x17,#136]
+}
+
+#[test]
+fn persistent_cache_layout_collision_and_generation() {
+    assert_eq!(core::mem::size_of::<v2::IbcSlot>(), 16);
+    let mut cache = v2::Ibc::default();
+    let key = 0x7ff712345678;
+    let slot = v2::index(key);
+    let read = |c: &v2::Ibc| unsafe { c.ptr().add(slot).cast::<[u64; 2]>().read_unaligned() };
+    cache.sync(7, 9);
+    cache.fill(key, 0x40);
+    cache.sync(7, 9);
+    assert_eq!(read(&cache), [key, 0x40]);
+    cache.fill(key + 1, 0x80);
+    assert_eq!(read(&cache), [key + 1, 0x80]);
+    cache.sync(7, 10);
+    assert_eq!(read(&cache)[1], 0);
+    cache.fill(key, 0x90);
+    cache.sync(8, 10);
+    assert_eq!(read(&cache)[1], 0);
+}

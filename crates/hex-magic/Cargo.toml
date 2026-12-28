@@ -20,3 +20,12 @@ object = { workspace = true, optional = true }
 
 [dev-dependencies]
 hex-state.workspace = true
+hex-spell.workspace = true
+
+[[example]]
+name = "xmm"
+required-features = ["std"]
+
+[[example]]
+name = "density"
+required-features = ["std"]

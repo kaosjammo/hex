@@ -175,3 +175,7 @@ pub mod offsets {
 
 /// Entry signature of every compiled HEX Tier 0/1/2 ARM64 block.
 pub type BlockFn = unsafe extern "C" fn(*mut GuestState);
+
+/// RUNE v2 maps every guest GPR, including RCX in x0. Unlike CHARM,
+/// zero is a real register here. Shared with the CURSE fault reader.
+pub const V2_GPRS: [u8; 16] = [8, 0, 1, 27, 15, 12, 25, 26, 2, 3, 4, 5, 19, 20, 21, 22];

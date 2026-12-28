@@ -60,7 +60,14 @@ unsafe extern "system" fn ResetToConsistentState(rec: *mut u8, guest: *mut u8, h
         }
         let active = *((cpu + 0x30) as *const *const GuestState);
         // SPELL keeps the committed state in memory and its address in x19.
-        if active.is_null() || host.add(8 + 8 * 19).cast::<*const GuestState>().read() != active {
+        let persistent = crate::config::get().v2;
+        if active.is_null()
+            || host
+                .add(8 + 8 * if persistent { 17 } else { 19 })
+                .cast::<*const GuestState>()
+                .read()
+                != active
+        {
             return;
         }
         let pc = host.add(0x108).cast::<usize>().read();
@@ -70,9 +77,29 @@ unsafe extern "system" fn ResetToConsistentState(rec: *mut u8, guest: *mut u8, h
                 rec.cast::<u32>().read_unaligned(),
                 rec.add(0x28).cast::<u64>().read_unaligned()
             ));
+            if persistent != (pins == hex_state::V2_GPRS) {
+                return;
+            }
             context::repair(rec, guest, active, rip);
+            if persistent {
+                core::ptr::copy_nonoverlapping(host.add(0x110), guest.add(0x1a0), 14 * 16);
+                // Wine under QEMU can classify the faulting store as a read.
+                // The CURSE match and active epoch pin keep this PC mapped.
+                // Only correct known v2 store forms on access violations.
+                if rec.cast::<u32>().read_unaligned() == 0xc0000005
+                    && rec.add(0x18).cast::<u32>().read_unaligned() >= 2
+                {
+                    let insn = (pc as *const u32).read_unaligned();
+                    let store = insn & 0x3b400000 == 0x39000000
+                        || insn == 0xf81f8de6
+                        || insn & 0x3f400000 == 0x08000000;
+                    if store {
+                        rec.add(0x20).cast::<u64>().write_unaligned(1)
+                    }
+                }
+            }
             for (g, h) in pins.into_iter().enumerate() {
-                if h != 0 {
+                if persistent || h != 0 {
                     let x = host.add(8 + 8 * h as usize).cast::<u64>().read_unaligned();
                     guest.add(0x78 + 8 * g).cast::<u64>().write_unaligned(x);
                 }

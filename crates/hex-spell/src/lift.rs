@@ -80,7 +80,11 @@ impl Asm {
         self.imm(EA, i.memory_displacement64());
         if !i.is_ip_rel_memory_operand() {
             if base.is_gpr() {
-                self.get(10, reg_off(base));
+                if self.virtual_exits && i.mnemonic() == Pop && base.full_register() == Reg::RSP {
+                    self.mov(10, 3)
+                } else {
+                    self.get(10, reg_off(base));
+                }
                 self.add(EA, EA, 10)
             }
             if index.is_gpr() {
@@ -141,12 +145,11 @@ impl Asm {
         self.store(d, 3, 0, w);
         self.put(3, off::gpr(RSP))
     }
-    fn pop(&mut self, w: u32, extra: u64, leave: bool) {
+    fn prepare_pop(&mut self, w: u32, extra: u64, leave: bool) {
         self.get(3, off::gpr(if leave { RBP } else { RSP }));
         self.load(0, 3, 0, w);
         self.imm(4, (w / 8) as u64 + extra);
         self.add(3, 3, 4);
-        self.put(3, off::gpr(RSP))
     }
     pub fn lift(&mut self, i: &I) -> Supported<Option<(ExitKind, u64)>> {
         let m = i.mnemonic();
@@ -247,7 +250,15 @@ impl Asm {
                 } else {
                     i.stack_pointer_increment() as u32 * 8
                 };
-                self.pop(size, 0, m == Leave);
+                self.prepare_pop(size, 0, m == Leave);
+                if self.virtual_exits && m == Pop && i.op0_kind() == OpKind::Memory {
+                    // Defer POP's stack commit until after the destination store.
+                    self.address(i);
+                    self.write(i, 0, 0, size)?;
+                    self.put(3, off::gpr(RSP));
+                    return Ok(None);
+                }
+                self.put(3, off::gpr(RSP));
                 if m == Popfq {
                     self.read_flags(1);
                     self.imm(2, 0x244dd5);
@@ -325,7 +336,7 @@ impl Asm {
                 return Ok(Some((kind, 0)));
             }
             Ret => {
-                self.pop(
+                self.prepare_pop(
                     64,
                     if i.op_count() == 0 {
                         0
@@ -334,6 +345,7 @@ impl Asm {
                     },
                     false,
                 );
+                self.put(3, off::gpr(RSP));
                 return Ok(Some((ExitKind::Ret, 0)));
             }
             _ if i.is_jcc_short_or_near() || matches!(m, Jrcxz | Jecxz | Loop | Loope | Loopne) => {

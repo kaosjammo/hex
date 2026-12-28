@@ -15,6 +15,7 @@ pub mod liveness;
 pub mod regalloc;
 mod trace;
 pub mod tso;
+pub mod v2;
 
 #[derive(Copy, Clone, Debug)]
 pub struct CharmConfig {

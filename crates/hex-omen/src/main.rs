@@ -8,6 +8,8 @@ use std::{
     ptr,
 };
 
+#[cfg(target_arch = "aarch64")]
+mod boundaries;
 #[cfg(target_arch = "x86_64")]
 mod native;
 #[cfg(target_arch = "x86_64")]
@@ -70,6 +72,7 @@ fn main() -> io::Result<()> {
         .map(std::fs::File::create_new)
         .transpose()?
         .map(io::BufWriter::new);
+    let ibc = hex_charm::v2::Ibc::default();
     let mut input = io::stdin().lock();
     let mut out = io::stdout().lock();
     loop {
@@ -92,6 +95,9 @@ fn main() -> io::Result<()> {
         unsafe {
             ptr::copy_nonoverlapping(scratch.as_ptr(), DATA as *mut u8, PAGE);
         }
+        if (3..=8).contains(&tier[0]) {
+            words = boundaries::check(tier[0], &bytes, &mut state, &mut dump)?;
+        }
         while let Some(rest) = bytes.get(state.rip.wrapping_sub(start) as usize..) {
             if rest.is_empty() {
                 break;
@@ -101,7 +107,14 @@ fn main() -> io::Result<()> {
             let code = match blocks.entry(state.rip) {
                 std::collections::btree_map::Entry::Occupied(e) => e.into_mut(),
                 std::collections::btree_map::Entry::Vacant(e) => {
-                    let code = if tier[0] == 1 {
+                    let code = if tier[0] >= 2 {
+                        let cfg = hex_charm::CharmConfig {
+                            dead_flags: tier[0] != 9,
+                            trace_fusion: tier[0] == 2,
+                            ..Default::default()
+                        };
+                        hex_charm::v2::compile_block(state.rip, rest, cfg, tier[0] != 9).code
+                    } else if tier[0] == 1 {
                         let cfg = hex_charm::CharmConfig {
                             escape_tso: true,
                             ..Default::default()
@@ -127,7 +140,11 @@ fn main() -> io::Result<()> {
                 ptr::copy_nonoverlapping(code.as_ptr(), CODE as *mut u32, code.len());
                 hex_ward::icache::flush(CODE as *const u8, size);
                 let run: hex_state::BlockFn = std::mem::transmute(CODE as usize);
-                run(&mut state);
+                if tier[0] >= 2 {
+                    hex_charm::v2::hex_v2_enter(&mut state, CODE as usize, ibc.ptr())
+                } else {
+                    run(&mut state);
+                }
             }
             if state.exit_kind != hex_state::ExitKind::Continue as u32 {
                 break;
@@ -152,51 +169,66 @@ fn contended_lock_xadd() {
     // Every worker must observe a different old value. This checks the
     // register result as well as the total and neighbouring bytes.
     setup();
-    let block = hex_spell::compile_block(0x1000, &[0xf0, 0x48, 0x0f, 0xc1, 0x06]);
-    assert_eq!(block.exit_kind, hex_state::ExitKind::Continue);
-    let run: hex_state::BlockFn = unsafe {
-        assert!(block.code.len() * 4 <= ARENA);
-        ptr::copy_nonoverlapping(block.code.as_ptr(), CODE as *mut u32, block.code.len());
-        hex_ward::icache::flush(CODE as *const u8, block.code.len() * 4);
-        std::mem::transmute(CODE as usize)
-    };
-    for offset in [0, 3] {
-        let addr = DATA + offset;
-        unsafe {
-            ptr::write_bytes(DATA as *mut u8, 0x55, 16);
-            ptr::write_unaligned(addr as *mut u64, 0)
-        }
-        let gate = std::sync::Barrier::new(4);
-        let mut seen = std::thread::scope(|scope| {
-            let handles: Vec<_> = (0..4)
-                .map(|_| {
-                    scope.spawn(|| {
-                        let mut s = GuestState::default();
-                        s.gpr[hex_state::RSI] = addr;
-                        gate.wait();
-                        (0..2048)
-                            .map(|_| {
-                                s.gpr[hex_state::RAX] = 1;
-                                // The shared mapping is accessed only by generated atomic
-                                // operations until all workers have joined.
-                                unsafe { run(&mut s) }
-                                assert_eq!(s.exit_kind, 0);
-                                s.gpr[hex_state::RAX]
-                            })
-                            .collect::<Vec<_>>()
+    let bytes = [0xf0, 0x48, 0x0f, 0xc1, 0x06];
+    let spell = hex_spell::compile_block(0x1000, &bytes);
+    let v2 = hex_charm::v2::compile_block(0x1000, &bytes, Default::default(), false);
+    assert_eq!(spell.exit_kind, hex_state::ExitKind::Continue);
+    assert_eq!(v2.exit_kind, hex_state::ExitKind::Continue);
+    for (code, persistent) in [(&spell.code, false), (&v2.code, true)] {
+        let run: hex_state::BlockFn = unsafe {
+            assert!(code.len() * 4 <= ARENA);
+            ptr::copy_nonoverlapping(code.as_ptr(), CODE as *mut u32, code.len());
+            hex_ward::icache::flush(CODE as *const u8, code.len() * 4);
+            std::mem::transmute(CODE as usize)
+        };
+        for offset in [0, 3] {
+            let addr = DATA + offset;
+            unsafe {
+                ptr::write_bytes(DATA as *mut u8, 0x55, 16);
+                ptr::write_unaligned(addr as *mut u64, 0)
+            }
+            let gate = std::sync::Barrier::new(4);
+            let mut seen = std::thread::scope(|scope| {
+                let handles: Vec<_> = (0..4)
+                    .map(|_| {
+                        scope.spawn(|| {
+                            let mut s = GuestState::default();
+                            s.gpr[hex_state::RSI] = addr;
+                            gate.wait();
+                            (0..2048)
+                                .map(|_| {
+                                    s.gpr[hex_state::RAX] = 1;
+                                    // The shared mapping is accessed only by generated atomic
+                                    // operations until all workers have joined.
+                                    unsafe {
+                                        if persistent {
+                                            hex_charm::v2::hex_v2_enter(
+                                                &mut s,
+                                                CODE as usize,
+                                                ptr::null(),
+                                            );
+                                        } else {
+                                            run(&mut s)
+                                        }
+                                    }
+                                    assert_eq!(s.exit_kind, 0);
+                                    s.gpr[hex_state::RAX]
+                                })
+                                .collect::<Vec<_>>()
+                        })
                     })
-                })
-                .collect();
-            handles
-                .into_iter()
-                .flat_map(|h| h.join().unwrap())
-                .collect::<Vec<_>>()
-        });
-        seen.sort_unstable();
-        assert!(seen.into_iter().eq(0..8192));
-        let mut expected = [0x55; 16];
-        expected[offset as usize..offset as usize + 8].copy_from_slice(&8192u64.to_le_bytes());
-        assert_eq!(unsafe { ptr::read(DATA as *const [u8; 16]) }, expected);
+                    .collect();
+                handles
+                    .into_iter()
+                    .flat_map(|h| h.join().unwrap())
+                    .collect::<Vec<_>>()
+            });
+            seen.sort_unstable();
+            assert!(seen.into_iter().eq(0..8192));
+            let mut expected = [0x55; 16];
+            expected[offset as usize..offset as usize + 8].copy_from_slice(&8192u64.to_le_bytes());
+            assert_eq!(unsafe { ptr::read(DATA as *const [u8; 16]) }, expected);
+        }
     }
 }
 

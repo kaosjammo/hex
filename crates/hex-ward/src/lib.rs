@@ -166,10 +166,11 @@ struct Slab {
 }
 
 // Reverse edges live as long as their source slab. A removed destination
-// reverts all incoming branches to RET before another lookup can see it.
+// reverts all incoming branches to their original word before another lookup can see it.
 struct Edge {
     target: u64,
     pc: usize,
+    original: u32,
     next: Option<Box<Edge>>,
 }
 
@@ -183,8 +184,10 @@ fn branch(pc: usize, dest: usize) -> Option<u32> {
 
 impl Edge {
     fn patch(&self, dest: Option<usize>) -> usize {
-        let word = dest.and_then(|d| branch(self.pc, d)).unwrap_or(RET);
-        // SAFETY: publish_trace requires an aligned writable RET in a live
+        let word = dest
+            .and_then(|d| branch(self.pc, d))
+            .unwrap_or(self.original);
+        // SAFETY: publish_trace requires an aligned writable site in a live
         // slab. The cache lock serialises patches with epoch detachment.
         unsafe {
             let site = AtomicU32::from_ptr(self.pc as *mut u32);
@@ -194,7 +197,7 @@ impl Edge {
             site.store(word, Ordering::Release);
             icache::flush(self.pc as *const u8, 4);
         }
-        usize::from(word != RET)
+        usize::from(word != self.original)
     }
 }
 
@@ -202,6 +205,7 @@ struct Node {
     // If set, the first word is an invalidation gate. A pinned L1 can
     // continue to point at this address until its next quiescent point.
     gated: bool,
+    persistent: bool,
     ranges: Vec<(u64, usize)>,
     entry: CompiledEntry,
     next: Option<Box<Node>>,
@@ -272,6 +276,10 @@ fn bucket(rip: u64) -> usize {
 }
 
 impl Node {
+    // The revocable NOP is only on the indirect path for v2.
+    fn direct(&self) -> usize {
+        self.entry.host_start + usize::from(self.persistent && self.gated) * 4
+    }
     fn stop(&self) {
         if self.gated {
             unsafe {
@@ -678,27 +686,60 @@ pub unsafe fn publish_trace(
     links: &[(u32, u64)],
     gated: bool,
 ) -> bool {
+    unsafe { publish_inner(entry, ticket, ranges, links, gated, false) }
+}
+
+/// # Safety
+/// Same epoch and ownership requirements as publish_trace. Every link must
+/// start with MOVZ x6, #imm in a fresh v2 exit stub. The optional NOP gate
+/// precedes the body and is entered only by the inline IBC.
+pub unsafe fn publish_v2(
+    entry: CompiledEntry,
+    ticket: u64,
+    ranges: Vec<(u64, usize)>,
+    links: &[(u32, u64)],
+    gated: bool,
+) -> bool {
+    unsafe { publish_inner(entry, ticket, ranges, links, gated, true) }
+}
+
+unsafe fn publish_inner(
+    entry: CompiledEntry,
+    ticket: u64,
+    ranges: Vec<(u64, usize)>,
+    links: &[(u32, u64)],
+    gated: bool,
+    persistent: bool,
+) -> bool {
     let mut edges = Vec::with_capacity(links.len());
     for &(offset, target) in links {
         if offset % 4 != 0 || offset as usize + 4 > entry.host_len {
             return false;
         }
         let pc = entry.host_start + offset as usize;
-        if unsafe { (pc as *const u32).read() } != RET {
+        let original = unsafe { (pc as *const u32).read() };
+        if if persistent {
+            original & 0xffe0001f != 0xd2800006
+        } else {
+            original != RET
+        } {
             return false;
         }
         edges.push(Box::new(Edge {
             target,
             pc,
+            original,
             next: None,
         }));
     }
     let mut candidate = Some(Box::new(Node {
         gated,
+        persistent,
         entry,
         ranges,
         next: None,
     }));
+    let direct = candidate.as_ref().unwrap().direct();
     CACHE.with(|t| {
         if ticket != GENERATION.load(Ordering::Relaxed)
             || entry.guest_len == 0
@@ -726,6 +767,7 @@ pub unsafe fn publish_trace(
         if let Some(previous) = link {
             previous.stop();
             previous.gated = gated;
+            previous.persistent = persistent;
             core::mem::swap(&mut previous.entry, &mut candidate.as_mut().unwrap().entry);
             core::mem::swap(
                 &mut previous.ranges,
@@ -739,7 +781,7 @@ pub unsafe fn publish_trace(
         let mut incoming = t.incoming[key].as_deref();
         while let Some(e) = incoming {
             if e.target == entry.guest_rip {
-                t.stats.chains_patched += e.patch(Some(entry.host_start));
+                t.stats.chains_patched += e.patch(Some(direct));
             }
             incoming = e.next.as_deref();
         }
@@ -748,7 +790,7 @@ pub unsafe fn publish_trace(
             let mut node = t.heads[key].as_deref();
             while let Some(n) = node {
                 if n.entry.guest_rip == edge.target {
-                    t.stats.chains_patched += edge.patch(Some(n.entry.host_start));
+                    t.stats.chains_patched += edge.patch(Some(n.direct()));
                     break;
                 }
                 node = n.next.as_deref();
