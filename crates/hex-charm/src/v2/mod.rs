@@ -302,7 +302,7 @@ fn rsp_escapes(i: &iced_x86::Instruction) -> bool {
 fn is_rsp_private_mem(i: &iced_x86::Instruction) -> bool {
     use iced_x86::Register as R;
     i.memory_base() == R::RSP
-        && i.memory_index() == R::None
+        && i.memory_index() != R::RSP
         && !i.has_lock_prefix()
         && !matches!(
             i.mnemonic(),
@@ -1340,7 +1340,6 @@ pub fn compile_trace_into_scratch(
     let mut cold_ibc = StackVec::<(usize, ExitKind, u64), 8>::new();
     let mut cold_ibc_call = StackVec::<(usize, usize), 8>::new();
     let mut cold_ras_full = StackVec::<(usize, usize), 8>::new();
-    let mut cold_icall_full = StackVec::<usize, 8>::new();
     let mut cold_ras_mis = StackVec::<usize, 8>::new();
     let mut cold_checked_ret = StackVec::<usize, 4>::new();
     let mut pending_alt_entries = StackVec::<(u64, usize), 8>::new();
@@ -1693,10 +1692,10 @@ pub fn compile_trace_into_scratch(
             }
             a.str_pre(6, 15, -8, 64);
             if ibc {
-                let cl_idx = cold_links.len();
                 if !ras_checked {
                     a.emit(0x9100_03e9); // mov x9, sp
-                    cold_ras_full.push((a.tbz(9, 10), cl_idx));
+                    let tbz_at = a.tbz(9, 10);
+                    cold_ras_full.push((tbz_at, a.pos()));
                     ras_checked = true;
                 }
                 a.stp_pre(30, 6, 31, -16);
@@ -1802,10 +1801,10 @@ pub fn compile_trace_into_scratch(
                     }
                     a.str_pre(6, 15, -8, 64);
                     if ibc {
-                        let cl_idx = cold_links.len();
                         if !ras_checked {
                             a.emit(0x9100_03e9); // mov x9, sp
-                            cold_ras_full.push((a.tbz(9, 10), cl_idx));
+                            let tbz_at = a.tbz(9, 10);
+                            cold_ras_full.push((tbz_at, a.pos()));
                             ras_checked = true;
                         }
                         a.stp_pre(30, 6, 31, -16);
@@ -1891,7 +1890,8 @@ pub fn compile_trace_into_scratch(
                 cold_ibc_call.push((way0_miss, blr_entry));
                 if !ras_checked {
                     a.emit(0x9100_03e9); // mov x9, sp
-                    cold_icall_full.push(a.tbz(9, 10));
+                    let tbz_at = a.tbz(9, 10);
+                    cold_ras_full.push((tbz_at, a.pos()));
                     ras_checked = true;
                 }
                 a.stp_pre(30, 7, 31, -16);
@@ -2571,10 +2571,14 @@ pub fn compile_trace_into_scratch(
         a.emit(0x1400_0000 | ((rel as u32) & 0x03ff_ffff)); // b hot_word
         alt_entries.push((alt_rip, gate_off, (hot_word * 4) as u32));
     }
-    // `cold_ras_full` branches directly to its caller's `cold_links` stub (0 extra LinkSite Edges!).
-    for &at in cold_icall_full.as_slice() {
-        a.patch(at);
-        a.emit(0xd61f_0140); // br x10 (RAS full: tail-branch without pushing)
+    // Reset Hardware RAS ring in-place on depth-64 overflow (0 Rust exits for deep recursion!).
+    for &(full_tbz, stp_word) in cold_ras_full.as_slice() {
+        a.patch(full_tbz);
+        a.ldur(9, 16, hex_state::lazy_flags::RAS_TOP_SP_OFF, 64);
+        a.emit(0x9100_013f); // mov sp, x9
+        a.ldur(30, 16, hex_state::lazy_flags::RET_IBC_OFF, 64);
+        let back = a.b_uncond();
+        a.target(back, stp_word);
     }
     if !cold_ras_mis.is_empty() {
         let mis_pos = a.pos();
@@ -2594,14 +2598,9 @@ pub fn compile_trace_into_scratch(
         a.patch(miss);
         cold_exit_call_branches.push(a.b_uncond());
     }
-    for (ci, &(at, ip, is_call)) in cold_links.as_slice().iter().enumerate() {
+    for &(at, ip, is_call) in cold_links.as_slice() {
         let stub_pos = a.pos();
         a.target(at, stub_pos);
-        for &(full_tbz, fb_idx) in cold_ras_full.as_slice() {
-            if fb_idx == ci {
-                a.target(full_tbz, stub_pos);
-            }
-        }
         // Cold link stubs are never patched directly by WARD; use compact anchor materialisation!
         emit::emit_const_anchor(&mut a, 6, ip, cfg.img_anchor);
         if is_call {

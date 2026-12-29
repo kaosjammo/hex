@@ -859,7 +859,9 @@ pub(super) fn emit_recipe_to_lazy(a: &mut Asm, r: hex_state::FlagRecipe) {
         | FlagOp::IncCpsrCInv
         | FlagOp::DecCpsrC
         | FlagOp::DecCpsrCInv
-        | FlagOp::Bt => {}
+        | FlagOp::Bt
+        | FlagOp::Rol
+        | FlagOp::Ror => {}
     }
 }
 
@@ -1467,17 +1469,18 @@ pub(super) fn try_fuse_mov_shift_op(
     {
         return None;
     }
-    let shift_ty = match i1.mnemonic() {
-        Shl | Sal => 0u32,
-        Shr => 1u32,
-        Sar => 2u32,
-        Ror => 3u32,
-        _ => return None,
-    };
-    let k = (i1.try_immediate(1).ok()? as u32) & (w - 1);
-    if k == 0 {
+    let raw_k = (i1.try_immediate(1).ok()? as u32) & (w - 1);
+    if raw_k == 0 {
         return None;
     }
+    let (shift_ty, k) = match i1.mnemonic() {
+        Shl | Sal => (0u32, raw_k),
+        Shr => (1u32, raw_k),
+        Sar => (2u32, raw_k),
+        Ror => (3u32, raw_k),
+        Rol => (3u32, (w - raw_k) & (w - 1)),
+        _ => return None,
+    };
     let m2 = i2.mnemonic();
     if m2 == Add && (shift_ty == 3 || mask2 != 0) {
         return None;

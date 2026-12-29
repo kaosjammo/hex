@@ -236,6 +236,26 @@ fn make_flag_recipe(
             None,
         ));
     }
+    // Support `ROL/ROR r32/r64, imm` (`imm != 0`) updating CF/OF only on top of materialized ZF/SF/PF/AF.
+    if matches!(m, Rol | Ror)
+        && cf_is_canonical
+        && matches!(w, 32 | 64)
+        && i.op0_kind() == OpKind::Register
+        && i.op0_register().is_gpr()
+        && let Ok(k) = i.try_immediate(1)
+        && (k as u32 & (w - 1)) != 0
+    {
+        return Some((
+            FlagRecipe {
+                op: if m == Rol { FlagOp::Rol } else { FlagOp::Ror },
+                width: w as u8,
+                lhs_reg: i.op0_register().full_register().number() as u8,
+                rhs_reg: 0xff,
+                imm: 0,
+            },
+            None,
+        ));
+    }
     if !matches!(w, 8 | 16 | 32 | 64) {
         return None;
     }
@@ -1332,6 +1352,10 @@ pub(crate) fn analyse_v2(
                     || push_recipes[k].op == hex_state::FlagOp::Bt
                 {
                     ALL & !F::CF
+                } else if matches!(fault_recipes[k].op, hex_state::FlagOp::Rol | hex_state::FlagOp::Ror)
+                    || matches!(push_recipes[k].op, hex_state::FlagOp::Rol | hex_state::FlagOp::Ror)
+                {
+                    ALL & !(F::CF | F::OF)
                 } else {
                     0
                 };
@@ -1410,6 +1434,14 @@ pub(crate) fn analyse_v2(
                         || push_recipes[k].op == hex_state::FlagOp::Bt
                     {
                         ALL & !F::CF
+                    } else if matches!(
+                        fault_recipes[k].op,
+                        hex_state::FlagOp::Rol | hex_state::FlagOp::Ror
+                    ) || matches!(
+                        push_recipes[k].op,
+                        hex_state::FlagOp::Rol | hex_state::FlagOp::Ror
+                    ) {
+                        ALL & !(F::CF | F::OF)
                     } else {
                         0
                     };

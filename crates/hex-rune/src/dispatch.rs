@@ -4,7 +4,8 @@ use crate::{
     runtime::{area, fatal, teb},
 };
 use alloc::vec::Vec;
-use core::sync::atomic::{AtomicU64, Ordering::Relaxed};
+use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use Ordering::Relaxed;
 use hex_state::*;
 use hex_ward::CompiledEntry;
 
@@ -18,12 +19,21 @@ static BYTES: AtomicU64 = AtomicU64::new(0);
 pub static THREADS: AtomicU64 = AtomicU64::new(0);
 static LIVE_THREADS: AtomicU64 = AtomicU64::new(0);
 static MAX_LIVE_THREADS: AtomicU64 = AtomicU64::new(0);
+static MULTI_THREADED: AtomicBool = AtomicBool::new(false);
 static EXIT_KINDS: [AtomicU64; 8] = [const { AtomicU64::new(0) }; 8];
 static ENTRY_SOURCES: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
 
+#[inline]
+pub fn is_multithreaded() -> bool {
+    MULTI_THREADED.load(Ordering::Acquire)
+}
+
 pub fn on_thread_init() {
-    THREADS.fetch_add(1, Relaxed);
+    let prev_total = THREADS.fetch_add(1, Relaxed);
     let live = LIVE_THREADS.fetch_add(1, Relaxed) + 1;
+    if (prev_total >= 1 || live > 1) && !MULTI_THREADED.swap(true, Ordering::AcqRel) {
+        hex_ward::invalidate_all();
+    }
     let mut prev = MAX_LIVE_THREADS.load(Relaxed);
     while live > prev {
         match MAX_LIVE_THREADS.compare_exchange_weak(prev, live, Relaxed, Relaxed) {
@@ -399,8 +409,17 @@ fn compile_v2_fast(
     cfg: config::Config,
 ) -> Option<CompiledEntry> {
     let scratch = unsafe { &mut (*profile::local()).scratch };
+    // Single-threaded lazy TSO: when only 1 OS thread exists in the process, ARM64 program
+    // order already satisfies x86-TSO for ordinary loads/stores (LOCK/fences stay atomic).
+    // ThreadInit #2 sets MULTI_THREADED and invalidates all blocks before thread 2 executes.
+    let mut eff_charm = cfg.charm;
+    let single_thread_elided = !cfg.strict_tso && !cfg.charm.v2_diag_no_barriers && !is_multithreaded();
+    if single_thread_elided {
+        eff_charm.v2_diag_no_barriers = true;
+    }
+    let use_grimoire = !single_thread_elided;
     let (guest_len, raw_cold_offset, from_grimoire) =
-        if let Some((glen, coff)) = crate::grimoire_v2::lookup_into(rip, scratch) {
+        if use_grimoire && let Some((glen, coff)) = crate::grimoire_v2::lookup_into(rip, scratch) {
             (glen, coff, true)
         } else {
             let mut bytes = [0u8; DECODE_WINDOW];
@@ -458,7 +477,7 @@ fn compile_v2_fast(
             let meta = hex_charm::v2::compile_trace_into_scratch(
                 scratch,
                 rip,
-                cfg.charm,
+                eff_charm,
                 cfg.ibc,
                 read_guest,
                 crate::tso_guard::is_unaligned,
@@ -474,14 +493,16 @@ fn compile_v2_fast(
             } else {
                 meta.cold_offset
             };
-            crate::grimoire_v2::record_trace(
-                rip,
-                meta.guest_len,
-                raw_cold,
-                meta.has_ext_iat,
-                meta.unimplemented_rip,
-                scratch,
-            );
+            if use_grimoire {
+                crate::grimoire_v2::record_trace(
+                    rip,
+                    meta.guest_len,
+                    raw_cold,
+                    meta.has_ext_iat,
+                    meta.unimplemented_rip,
+                    scratch,
+                );
+            }
             (meta.guest_len, raw_cold, false)
         };
     let cold_offset = if raw_cold_offset == 0 || raw_cold_offset > scratch.code.len() * 4 {

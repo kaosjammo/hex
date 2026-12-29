@@ -224,6 +224,10 @@ pub enum FlagOp {
     DecCpsrCInv = 16,
     /// `BT r, imm`: updates ONLY `CF = (lhs_reg >> imm) & 1`, preserving `OF/SF/ZF/AF/PF`.
     Bt = 17,
+    /// `ROL r, imm` (`imm != 0`): updates ONLY `CF/OF` from rotated result `lhs_reg`.
+    Rol = 18,
+    /// `ROR r, imm` (`imm != 0`): updates ONLY `CF/OF` from rotated result `lhs_reg`.
+    Ror = 19,
 }
 
 /// Sentinel `FlagRecipe::lhs_reg` value indicating host scratch register `T0` (`x6`).
@@ -294,6 +298,25 @@ impl FlagRecipe {
             }
             return f;
         }
+        if matches!(self.op, FlagOp::Rol | FlagOp::Ror) {
+            let mut f = base_rflags & !(rflags::CF | rflags::OF);
+            let (cf, of) = if self.op == FlagOp::Rol {
+                let cf = lhs_val & 1;
+                let of = ((lhs_val >> (w - 1)) ^ cf) & 1;
+                (cf, of)
+            } else {
+                let cf = (lhs_val >> (w - 1)) & 1;
+                let of = ((lhs_val >> (w - 2)) ^ cf) & 1;
+                (cf, of)
+            };
+            if cf != 0 {
+                f |= rflags::CF;
+            }
+            if of != 0 {
+                f |= rflags::OF;
+            }
+            return f;
+        }
 
         let mut flags = base_rflags & !rflags::ARITH_MASK;
         let set_szp = |f: &mut u64, res: u64| {
@@ -309,7 +332,7 @@ impl FlagRecipe {
         };
 
         match self.op {
-            FlagOp::None | FlagOp::Bt => return base_rflags,
+            FlagOp::None | FlagOp::Bt | FlagOp::Rol | FlagOp::Ror => return base_rflags,
             FlagOp::ZeroConst => {
                 flags |= rflags::ZF | rflags::PF;
             }
