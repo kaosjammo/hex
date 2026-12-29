@@ -1137,21 +1137,12 @@ fn store_avx_lane(a: &mut Asm, dst_num: usize, hi: bool, src_v: u32) {
     }
 }
 
-fn clear_fpsr(a: &mut Asm) {
-    a.emit(0xd51b_443f); // msr fpsr, xzr
-}
+// FPCR and FPSR are synchronized lazily by entry.S (hex_v2_enter/hex_v2_exit) and LDMXCSR/STMXCSR.
+#[inline(always)]
+fn clear_fpsr(_a: &mut Asm) {}
 
-fn sync_fpsr_to_mxcsr(a: &mut Asm) {
-    a.emit(0xd53b_4426); // mrs x6, fpsr
-    a.ldr_uimm(T1, 17, off::MXCSR, 32);
-    a.bits(T2, T0, 0, 1); // IE <- IOC (bit 0)
-    a.bits(T3, T0, 1, 4); // ZE,OE,UE,PE <- DZC,OFC,UFC,IXC (bits 1..4)
-    a.insert(T2, T3, 2, 4);
-    a.bits(T3, T0, 7, 1); // DE <- IDC (bit 7)
-    a.insert(T2, T3, 1, 1);
-    a.op(0x2a00_0000, T1, T1, T2); // orr w7, w7, w9
-    a.str_uimm(T1, 17, off::MXCSR, 32);
-}
+#[inline(always)]
+fn sync_fpsr_to_mxcsr(_a: &mut Asm) {}
 
 fn emit_avx(
     a: &mut Asm,

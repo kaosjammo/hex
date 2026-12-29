@@ -31,6 +31,26 @@
     // Save outer frame's (ras_base_sp, ras_top_sp) for nested ExitToX64 callbacks.
     ldp x9, x10, [x16, #-0x40]
     stp x9, x10, [sp, #0x90]
+    // Lazy hardware FPCR/FPSR: save host state and sync guest MXCSR rounding/FTZ once on entry.
+    mrs x9, fpcr
+    mrs x10, fpsr
+    stp x9, x10, [sp, #0xa0]
+    ldr w12, [x17, #0xa4]
+    mov x10, xzr
+    ubfx x8, x12, #13, #1
+    bfi x10, x8, #23, #1
+    ubfx x8, x12, #14, #1
+    bfi x10, x8, #22, #1
+    ubfx x8, x12, #15, #1
+    bfi x10, x8, #24, #1
+    cmp x10, x9
+    b.eq .Lenter_fpcr_ok
+    msr fpcr, x10
+.Lenter_fpcr_ok:
+    ldr x10, [sp, #0xa8]
+    cbz x10, .Lenter_fpsr_ok
+    msr fpsr, xzr
+.Lenter_fpsr_ok:
     stur xzr, [x16, #-0x80]
     adr x9, hex_v2_flush_flags
     adr x10, hex_v2_flush_cf
@@ -130,6 +150,30 @@ hex_v2_exit:
     cbz x9, .Lexit_no_lazy
     bl hex_v2_flush_flags
 .Lexit_no_lazy:
+    // Merge accumulated hardware FPSR sticky flags into GuestState.mxcsr and restore host FPCR/FPSR.
+    mrs x9, fpsr
+    tst x9, #0xff
+    b.eq .Lexit_fpsr_clean
+    ldr w10, [x17, #0xa4]
+    and x12, x9, #1
+    orr w10, w10, w12
+    and x12, x9, #0x1e
+    orr w10, w10, w12, lsl #1
+    ubfx x12, x9, #7, #1
+    orr w10, w10, w12, lsl #1
+    str w10, [x17, #0xa4]
+.Lexit_fpsr_clean:
+    ldp x10, x12, [sp, #0xa0]
+    mrs x9, fpcr
+    cmp x9, x10
+    b.eq .Lexit_fpcr_ok
+    msr fpcr, x10
+.Lexit_fpcr_ok:
+    mrs x9, fpsr
+    cmp x9, x12
+    b.eq .Lexit_fpsr_ok
+    msr fpsr, x12
+.Lexit_fpsr_ok:
     // Restore outer frame's (ras_base_sp, ras_top_sp) in case of nested callback.
     ldp x9, x10, [sp, #0x90]
     stp x9, x10, [x16, #-0x40]

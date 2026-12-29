@@ -910,6 +910,7 @@ pub struct V2Scratch {
     pub alt_entries: Vec<(u64, u32, u32)>,
     cold_traps: Vec<(usize, u64)>,
     cold_divs: Vec<emit::ColdDiv>,
+    cold_fp_nans: Vec<emit::ColdFpNan>,
     out_zext: Vec<[u8; 16]>,
     out_nzcv: Vec<Option<emit::Nzcv>>,
 }
@@ -929,6 +930,7 @@ impl Default for V2Scratch {
             alt_entries: Vec::new(),
             cold_traps: Vec::new(),
             cold_divs: Vec::new(),
+            cold_fp_nans: Vec::new(),
             out_zext: Vec::new(),
             out_nzcv: Vec::new(),
         }
@@ -1062,6 +1064,7 @@ pub fn compile_trace_into_scratch(
     scratch.alt_entries.clear();
     scratch.cold_traps.clear();
     scratch.cold_divs.clear();
+    scratch.cold_fp_nans.clear();
     let mut a = Asm {
         code: core::mem::take(&mut scratch.code),
         ..Default::default()
@@ -1081,6 +1084,7 @@ pub fn compile_trace_into_scratch(
     let alt_entries = &mut scratch.alt_entries;
     let cold_traps = &mut scratch.cold_traps;
     let cold_divs = &mut scratch.cold_divs;
+    let cold_fp_nans = &mut scratch.cold_fp_nans;
     let n_insns = t.insns.len();
     let linear = t.is_linear;
     let joins = if linear {
@@ -1343,6 +1347,7 @@ pub fn compile_trace_into_scratch(
     let mut cur_nzcv: Option<emit::Nzcv> = None;
     let mut ras_checked = false;
     let mut zext = [0u8; 16];
+    let mut xmm_hi_zero = [0u8; 16];
     let mut ea_cache = emit::EaCache::None;
     let mut mem_cache = MemValCache::default();
     // 1-instruction `T0` (`x6`) forwarding after `CMP [base+disp], 0; JE/JNE` -> `MOV/MOVZX dst, [base+disp]`
@@ -1363,6 +1368,7 @@ pub fn compile_trace_into_scratch(
             if publish_alt[k] {
                 cur_nzcv = None;
                 zext = [0u8; 16];
+                xmm_hi_zero = [0u8; 16];
                 ea_cache = emit::EaCache::None;
                 mem_cache.clear();
                 t0_mem = None;
@@ -1374,6 +1380,7 @@ pub fn compile_trace_into_scratch(
                 if t.fall_idx[k - 1] != Some(k) {
                     cur_nzcv = None;
                     zext = [0u8; 16];
+                    xmm_hi_zero = [0u8; 16];
                     ea_cache = emit::EaCache::None;
                     mem_cache.clear();
                     t0_mem = None;
@@ -1385,6 +1392,7 @@ pub fn compile_trace_into_scratch(
                 let p = p as usize;
                 if p + 1 != k || is_taken {
                     zext = out_zext[p];
+                    xmm_hi_zero = [0u8; 16];
                     ea_cache = emit::EaCache::None;
                     mem_cache.clear();
                     t0_mem = None;
@@ -1402,6 +1410,7 @@ pub fn compile_trace_into_scratch(
                     },
                 );
                 zext = [0u8; 16];
+                xmm_hi_zero = [0u8; 16];
                 ea_cache = emit::EaCache::None;
                 mem_cache.clear();
                 t0_mem = None;
@@ -2230,8 +2239,17 @@ pub fn compile_trace_into_scratch(
             && t.leaf_entry_push[k + 1].is_none()
             && t.inlined_ret[k + 1].is_none()
             && t.unsupported != Some(t.insns[k + 1].ip())
-            && emit::try_fuse_simd_pair(&mut a, i, &t.insns[k + 1])
+            && emit::try_fuse_simd_pair(
+                &mut a,
+                i,
+                &t.insns[k + 1],
+                cur_nzcv,
+                &xmm_hi_zero,
+                cold_fp_nans,
+            )
         {
+            update_xmm_hi_zero(&mut xmm_hi_zero, i);
+            update_xmm_hi_zero(&mut xmm_hi_zero, &t.insns[k + 1]);
             if a.pos() != start {
                 insn_map.push(((start * 4) as u32, i.ip(), i.len() as u8));
                 if recipe.op != FlagOp::None && can_fault(i) {
@@ -2414,11 +2432,14 @@ pub fn compile_trace_into_scratch(
                 live.as_ref().and_then(|l| l.cf_known[k]),
                 emit_ctx,
                 &zext,
+                &xmm_hi_zero,
                 cold_traps,
                 cold_divs,
+                cold_fp_nans,
             );
             if out.handled {
                 update_zext(&mut zext, i);
+                update_xmm_hi_zero(&mut xmm_hi_zero, i);
                 mem_cache.update(i, is_priv_stack, is_ro_load, false, &zext);
                 update_ea_cache(
                     &mut ea_cache,
@@ -2436,6 +2457,7 @@ pub fn compile_trace_into_scratch(
             } else {
                 cur_nzcv = None;
                 zext = [0u8; 16];
+                xmm_hi_zero = [0u8; 16];
                 ea_cache = emit::EaCache::None;
                 mem_cache.clear();
                 let reads_flags = (i.rflags_read() & liveness::ALL) != 0
@@ -2628,6 +2650,9 @@ pub fn compile_trace_into_scratch(
     for &d in cold_divs.iter() {
         emit::emit_cold_div(&mut a, d);
     }
+    for &fp in cold_fp_nans.iter() {
+        emit::emit_cold_fp_nan(&mut a, fp);
+    }
     for &(at, ip) in cold_traps.iter() {
         a.patch(at);
         a.imm(6, ip);
@@ -2648,6 +2673,54 @@ pub fn compile_trace_into_scratch(
         unimplemented_rip,
         block_count,
         has_ext_iat,
+    }
+}
+
+fn update_xmm_hi_zero(xmm_hi_zero: &mut [u8; 16], i: &iced_x86::Instruction) {
+    if i.op0_kind() != OpKind::Register {
+        return;
+    }
+    let r0 = i.op0_register();
+    if r0.is_ymm() {
+        xmm_hi_zero[r0.number()] = 0;
+        return;
+    }
+    if !r0.is_xmm() {
+        return;
+    }
+    let idx = r0.number();
+    let m = i.mnemonic();
+    match m {
+        Xorps | Xorpd | Pxor if i.op1_kind() == OpKind::Register && i.op1_register() == r0 => {
+            xmm_hi_zero[idx] = 2;
+        }
+        Movss if i.op1_kind() == OpKind::Memory => {
+            xmm_hi_zero[idx] = 2;
+        }
+        Movd => {
+            xmm_hi_zero[idx] = 2;
+        }
+        Movsd if i.op1_kind() == OpKind::Memory => {
+            xmm_hi_zero[idx] = 1;
+        }
+        Movq => {
+            xmm_hi_zero[idx] = 1;
+        }
+        Movaps | Movups | Movapd | Movupd | Movdqa | Movdqu
+            if i.op1_kind() == OpKind::Register && i.op1_register().is_xmm() =>
+        {
+            xmm_hi_zero[idx] = xmm_hi_zero[i.op1_register().number()];
+        }
+        Movss | Addss | Subss | Mulss | Divss | Sqrtss | Minss | Maxss | Cvtsi2ss | Cvtsd2ss => {}
+        Movsd | Addsd | Subsd | Mulsd | Divsd | Sqrtsd | Minsd | Maxsd | Cvtsi2sd | Cvtss2sd => {
+            if xmm_hi_zero[idx] >= 1 {
+                xmm_hi_zero[idx] = 1;
+            }
+        }
+        Ucomiss | Ucomisd | Comiss | Comisd | Ptest => {}
+        _ => {
+            xmm_hi_zero[idx] = 0;
+        }
     }
 }
 

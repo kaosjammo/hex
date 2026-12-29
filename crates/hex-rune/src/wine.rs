@@ -116,6 +116,16 @@ unsafe extern "system" fn ResetToConsistentState(rec: *mut u8, guest: *mut u8, h
             context::repair(rec, guest, active, rip);
             if persistent {
                 core::ptr::copy_nonoverlapping(host.add(0x110), guest.add(0x1a0), 14 * 16);
+                let host_fpsr = host.add(0x314).cast::<u32>().read_unaligned();
+                let sticky = (host_fpsr & 1)
+                    | ((host_fpsr & 0x1e) << 1)
+                    | (((host_fpsr >> 7) & 1) << 1);
+                if sticky != 0 {
+                    let mxcsr = (*active).mxcsr | sticky;
+                    for off in [0x34usize, 0x118usize] {
+                        guest.add(off).cast::<u32>().write_unaligned(mxcsr);
+                    }
+                }
                 // Wine under QEMU can classify the faulting store as a read.
                 // The CURSE match and active epoch pin keep this PC mapped.
                 // Only correct known v2 store forms on access violations.

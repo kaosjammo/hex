@@ -1518,8 +1518,15 @@ pub(super) fn try_fuse_mov_shift_op(
 
 /// 2-instruction SIMD fusion:
 /// 1. `MOVD/MOVQ xmm, gpr; PSHUFD $0/$0x44, xmm, xmm` -> single `DUP Vd.4S/2D, Wn/Xn`.
-/// 2. 3-address SSE2: `MOVDQA/MOVAPS/... xmm_d, xmm_s; <binop> xmm_d, xmm_m` -> single 3-addr NEON op.
-pub(super) fn try_fuse_simd_pair(a: &mut Asm, i0: &I, i1: &I) -> bool {
+/// 2. 3-address SSE2: `MOVDQA/MOVAPS/... xmm_d, xmm_s; <binop> xmm_d, xmm_m` -> single 3-addr NEON/FP op.
+pub(super) fn try_fuse_simd_pair(
+    a: &mut Asm,
+    i0: &I,
+    i1: &I,
+    cur_nzcv: Option<Nzcv>,
+    xmm_hi_zero: &[u8; 16],
+    cold_fp_nans: &mut alloc::vec::Vec<ColdFpNan>,
+) -> bool {
     let m0 = i0.mnemonic();
     let m1 = i1.mnemonic();
     if matches!(m0, Movd | Movq)
@@ -1558,6 +1565,64 @@ pub(super) fn try_fuse_simd_pair(a: &mut Asm, i0: &I, i1: &I) -> bool {
             xmm_host(i1.op1_register()),
         )
     {
+        if matches!(
+            m1,
+            Addss
+                | Subss
+                | Mulss
+                | Divss
+                | Addsd
+                | Subsd
+                | Mulsd
+                | Divsd
+                | Addps
+                | Subps
+                | Mulps
+                | Divps
+                | Addpd
+                | Subpd
+                | Mulpd
+                | Divpd
+        ) {
+            let double = matches!(
+                m1,
+                Addsd | Subsd | Mulsd | Divsd | Addpd | Subpd | Mulpd | Divpd
+            );
+            let packed = matches!(
+                m1,
+                Addps | Subps | Mulps | Divps | Addpd | Subpd | Mulpd | Divpd
+            );
+            let need_z = if double { 1u8 } else { 2u8 };
+            if !packed && xmm_hi_zero[i0.op1_register().number()] < need_z {
+                return false;
+            }
+            let ty = u32::from(double) << 22;
+            let op = match m1 {
+                Addss | Addsd => 0x1e20_2800 | ty,
+                Subss | Subsd => 0x1e20_3800 | ty,
+                Mulss | Mulsd => 0x1e20_0800 | ty,
+                Divss | Divsd => 0x1e20_1800 | ty,
+                Addps | Addpd => 0x4e20_d400 | ty,
+                Subps | Subpd => 0x4ea0_d400 | ty,
+                Mulps | Mulpd => 0x6e20_dc00 | ty,
+                Divps | Divpd => 0x6e20_fc00 | ty,
+                _ => unreachable!(),
+            };
+            a.emit(op | (m << 16) | (s << 5) | d);
+            emit_fp_nan_guard(
+                a,
+                d,
+                s,
+                m,
+                double,
+                packed,
+                false,
+                true,
+                cur_nzcv.is_some(),
+                cold_fp_nans,
+            );
+            return true;
+        }
         let word = match m1 {
             Pxor | Xorps | Xorpd => 0x6e20_1c00 | (m << 16) | (s << 5) | d,
             Pand | Andps | Andpd => 0x4e20_1c00 | (m << 16) | (s << 5) | d,
@@ -1874,7 +1939,197 @@ pub(super) struct ColdDiv {
     pub img_anchor: u64,
 }
 
+#[derive(Clone, Copy)]
+pub(super) struct ColdFpNan {
+    pub branch_at: usize,
+    pub ret_word: usize,
+    pub lhs: u32,
+    pub rhs: u32,
+    pub res: u32,
+    pub double: bool,
+    pub packed: bool,
+    pub unary: bool,
+    pub zero_upper: bool,
+    pub preserve_nzcv: bool,
+}
+
+/// Emit an out-of-line exact x86 NaN fixup stub (`ColdFpNan`). Never executes for finite inputs.
+pub(super) fn emit_cold_fp_nan(a: &mut Asm, c: ColdFpNan) {
+    a.patch(c.branch_at);
+    if c.preserve_nzcv {
+        a.emit(0xd53b_4200 | EA); // mrs x12, nzcv
+    }
+    let (inf_bits, qnan_bit, indef_nan, sign_bit, sf): (u64, u64, u64, u64, u32) = if c.double {
+        (
+            0x7ff0_0000_0000_0000,
+            0x0008_0000_0000_0000,
+            0xfff8_0000_0000_0000,
+            1u64 << 63,
+            1 << 31,
+        )
+    } else {
+        (0x7f80_0000, 0x0040_0000, 0xffc0_0000, 1u64 << 31, 0)
+    };
+    let w = if c.double { 64 } else { 32 };
+    a.imm(T2, inf_bits);
+    let lanes = if !c.packed {
+        1u32
+    } else if c.double {
+        2
+    } else {
+        4
+    };
+    for lane in 0..lanes {
+        let umov_base = if c.double {
+            0x4e08_3c00 | (lane << 20)
+        } else {
+            0x0e04_3c00 | (lane << 19)
+        };
+        let ins_base = if c.double {
+            0x4e08_1c00 | (lane << 20)
+        } else {
+            0x4e04_1c00 | (lane << 19)
+        };
+        // For packed, skip non-NaN lanes (including ±Inf).
+        let skip_lane = if c.packed {
+            a.emit(umov_base | (c.res << 5) | T0);
+            a.imm(T3, sign_bit);
+            a.op(sf | 0x0a20_0000, T1, T0, T3); // bic abs(res)
+            a.op(sf | 0x6b00_0000, ZR, T1, T2); // cmp abs(res), inf
+            Some(a.branch(9)) // LS (<= inf -> not NaN)
+        } else {
+            None
+        };
+        a.imm(T3, sign_bit);
+        let mut done_branches = [0usize; 2];
+        let mut n_done = 0usize;
+        if !c.unary {
+            a.emit(umov_base | (c.lhs << 5) | T0);
+            a.op(sf | 0x0a20_0000, T1, T0, T3);
+            a.op(sf | 0x6b00_0000, ZR, T1, T2);
+            let not_lhs = a.branch(9); // LS
+            a.imm(T1, qnan_bit);
+            a.op(sf | 0x2a00_0000, T0, T0, T1);
+            done_branches[n_done] = a.b_uncond();
+            n_done += 1;
+            a.patch(not_lhs);
+        }
+        a.emit(umov_base | (c.rhs << 5) | T0);
+        a.op(sf | 0x0a20_0000, T1, T0, T3);
+        a.op(sf | 0x6b00_0000, ZR, T1, T2);
+        let not_rhs = a.branch(9); // LS
+        a.imm(T1, qnan_bit);
+        a.op(sf | 0x2a00_0000, T0, T0, T1);
+        done_branches[n_done] = a.b_uncond();
+        n_done += 1;
+        a.patch(not_rhs);
+        a.imm(T0, indef_nan);
+        for &b in &done_branches[..n_done] {
+            a.patch(b);
+        }
+        if !c.packed && c.zero_upper {
+            a.emit((if w == 64 { 0x9e67_0000 } else { 0x1e27_0000 }) | (T0 << 5) | c.res);
+        } else {
+            a.emit(ins_base | (T0 << 5) | c.res);
+        }
+        if let Some(sk) = skip_lane {
+            a.patch(sk);
+        }
+    }
+    if c.preserve_nzcv {
+        a.emit(0xd51b_4200 | EA); // msr nzcv, x12
+    }
+    let back = a.b_uncond();
+    a.target(back, c.ret_word);
+}
+
+#[allow(clippy::too_many_arguments)]
+fn emit_fp_nan_guard(
+    a: &mut Asm,
+    res: u32,
+    lhs: u32,
+    rhs: u32,
+    double: bool,
+    packed: bool,
+    unary: bool,
+    zero_upper: bool,
+    preserve_nzcv: bool,
+    cold_fp_nans: &mut alloc::vec::Vec<ColdFpNan>,
+) {
+    let ty = u32::from(double) << 22;
+    let br = if !packed {
+        if !preserve_nzcv {
+            a.emit(0x1e20_2000 | ty | (res << 16) | (res << 5)); // fcmp res, res
+            a.branch(6) // b.vs cold
+        } else if res != 14 && lhs != 14 && rhs != 14 {
+            a.emit(0x5e20_e400 | ty | (res << 16) | (res << 5) | 14); // fcmeq s14/d14, res, res
+            a.emit(0x1e26_0000 | (14 << 5) | T2); // fmov w9, s14
+            a.cbz(T2, 32)
+        } else {
+            // Check exponent all-1s via GPR without touching NZCV or v14.
+            a.emit((if double { 0x9e66_0000 } else { 0x1e26_0000 }) | (res << 5) | T0);
+            if double {
+                a.imm(T1, 0x7ff0_0000_0000_0000);
+                a.and(T0, T0, T1);
+                a.imm(T1, 0x0010_0000_0000_0000);
+                a.add(T0, T0, T1);
+                a.tbnz(T0, 63)
+            } else {
+                a.imm(T1, 0x7f80_0000);
+                a.op(0x0a00_0000, T0, T0, T1);
+                a.imm(T1, 0x0080_0000);
+                a.op(0x0b00_0000, T0, T0, T1);
+                a.tbnz(T0, 31)
+            }
+        }
+    } else if res != 14 && lhs != 14 && rhs != 14 {
+        a.emit(0x4e20_e400 | ty | (res << 16) | (res << 5) | 14); // fcmeq v14.4s/2d, res, res
+        a.emit(0x6eb1_a800 | (14 << 5) | 14); // uminv s14, v14.4s
+        a.emit(0x1e26_0000 | (14 << 5) | T2); // fmov w9, s14
+        a.cbz(T2, 32)
+    } else {
+        // Memory operand in v14: check all lanes' exponents in GPRs without clobbering v14 or NZCV!
+        a.emit(0x4e08_3c00 | (res << 5) | T0); // umov x6, res.d[0]
+        a.emit(0x4e18_3c00 | (res << 5) | T1); // umov x7, res.d[1]
+        if double {
+            a.imm(T2, 0x7ff0_0000_0000_0000);
+            a.and(T0, T0, T2);
+            a.and(T1, T1, T2);
+            a.imm(T3, 0x0010_0000_0000_0000);
+            a.add(T0, T0, T3);
+            a.add(T1, T1, T3);
+            a.or(T0, T0, T1);
+            a.tbnz(T0, 63)
+        } else {
+            a.imm(T2, 0x7f80_0000_7f80_0000);
+            a.and(T0, T0, T2);
+            a.and(T1, T1, T2);
+            a.imm(T3, 0x0080_0000_0080_0000);
+            a.add(T0, T0, T3);
+            a.add(T1, T1, T3);
+            a.or(T0, T0, T1);
+            a.or(T0, T0, T0); // combine bit 31 and bit 63
+            a.lsr_imm(T1, T0, 32, 64);
+            a.or(T0, T0, T1);
+            a.tbnz(T0, 31)
+        }
+    };
+    cold_fp_nans.push(ColdFpNan {
+        branch_at: br,
+        ret_word: a.pos(),
+        lhs,
+        rhs,
+        res,
+        double,
+        packed,
+        unary,
+        zero_upper,
+        preserve_nzcv,
+    });
+}
+
 /// Direct native A64 emission for RUNE v2.
+#[allow(clippy::too_many_arguments)]
 pub(super) fn emit_insn(
     a: &mut Asm,
     i: &I,
@@ -1885,8 +2140,10 @@ pub(super) fn emit_insn(
     cf_known: Option<bool>,
     ctx: EmitCtx,
     zext: &[u8; 16],
+    xmm_hi_zero: &[u8; 16],
     cold_traps: &mut alloc::vec::Vec<(usize, u64)>,
     cold_divs: &mut alloc::vec::Vec<ColdDiv>,
+    cold_fp_nans: &mut alloc::vec::Vec<ColdFpNan>,
 ) -> Outcome {
     if i.has_lock_prefix() {
         return emit_lock_lse(a, i, width(i, 0), mask, live_out, need_nzcv, ctx);
@@ -1894,7 +2151,7 @@ pub(super) fn emit_insn(
     let m = i.mnemonic();
     let w = width(i, 0);
     match m {
-        Nop | Fnop | Endbr64 | Endbr32 | Prefetchw | Prefetchnta | Prefetcht0 | Prefetcht1
+        Nop | Fnop | Wait | Endbr64 | Endbr32 | Prefetchw | Prefetchnta | Prefetcht0 | Prefetcht1
         | Prefetcht2 => Outcome::keep(),
         Pause => {
             a.emit(0xd503203f);
@@ -1902,6 +2159,45 @@ pub(super) fn emit_insn(
         }
         Mfence | Lfence | Sfence => {
             a.emit(hex_spell::arm64::DMB);
+            Outcome::keep()
+        }
+        Stmxcsr => {
+            // Merge live hardware FPSR sticky bits into GuestState.mxcsr, then store to [mem].
+            a.emit(0xd53b_4429); // mrs x9, fpsr
+            a.ldr_uimm(T0, 17, off::MXCSR, 32);
+            a.imm(T3, 0x9f);
+            a.and(T2, T2, T3);
+            let clean = a.cbz(T2, 64);
+            a.imm(T3, 1);
+            a.and(T1, T2, T3);
+            a.op(0x2a00_0000, T0, T0, T1); // IE <- IOC
+            a.imm(T3, 0x1e);
+            a.and(T1, T2, T3);
+            a.emit(0x2a00_0400 | (T1 << 16) | (T0 << 5) | T0); // ZE..PE <- (DZC..IXC) << 1
+            a.bits(T1, T2, 7, 1);
+            a.emit(0x2a00_0400 | (T1 << 16) | (T0 << 5) | T0); // DE <- IDC << 1
+            a.str_uimm(T0, 17, off::MXCSR, 32);
+            a.emit(0xd51b_443f); // msr fpsr, xzr
+            a.patch(clean);
+            let addr = mem_addr(a, i, 32, ctx);
+            emit_store(a, T0, addr, 32, is_ordered_mem(i, ctx), ctx);
+            Outcome::keep()
+        }
+        Ldmxcsr => {
+            let addr = mem_addr(a, i, 32, ctx);
+            emit_load(a, T0, addr, 32, is_ordered_mem(i, ctx), ctx);
+            a.lsr_imm(T2, T0, 16, 32);
+            cold_traps.push((a.cbnz(T2, 32), i.ip()));
+            a.str_uimm(T0, 17, off::MXCSR, 32);
+            a.mov(T2, ZR);
+            a.bits(T3, T0, 13, 1);
+            a.insert(T2, T3, 23, 1);
+            a.bits(T3, T0, 14, 1);
+            a.insert(T2, T3, 22, 1);
+            a.bits(T3, T0, 15, 1);
+            a.insert(T2, T3, 24, 1);
+            a.emit(0xd51b_4400 | T2); // msr fpcr, x9
+            a.emit(0xd51b_443f); // msr fpsr, xzr
             Outcome::keep()
         }
         Mov => emit_mov(a, i, w, ctx),
@@ -1944,7 +2240,7 @@ pub(super) fn emit_insn(
             emit_string_fast(a, i, ctx)
         }
         _ if i.op0_register().is_xmm() || i.op1_register().is_xmm() => {
-            let out = emit_simd_fast(a, i, mask, ctx, cold_traps);
+            let out = emit_simd_fast(a, i, mask, cur_nzcv, ctx, xmm_hi_zero, cold_traps, cold_fp_nans);
             if out.handled {
                 out
             } else {
@@ -4141,13 +4437,17 @@ fn load_xmm(a: &mut Asm, i: &I, k: u32, w: u32, scratch: u32, ctx: EmitCtx) -> O
     }
 }
 
-/// Direct SSE2 moves and integer vector ops on resident `v0..v13`.
+/// Direct SSE/SSE2 moves, FP arithmetic, conversions, and integer vector ops on resident `v0..v13`.
+#[allow(clippy::too_many_arguments)]
 fn emit_simd_fast(
     a: &mut Asm,
     i: &I,
     mask: u32,
+    cur_nzcv: Option<Nzcv>,
     ctx: EmitCtx,
+    xmm_hi_zero: &[u8; 16],
     cold_traps: &mut alloc::vec::Vec<(usize, u64)>,
+    cold_fp_nans: &mut alloc::vec::Vec<ColdFpNan>,
 ) -> Outcome {
     let m = i.mnemonic();
     match m {
@@ -4162,13 +4462,6 @@ fn emit_simd_fast(
             let signaling = matches!(m, Comiss | Comisd);
             let fcmp = (if w == 64 { 0x1e602000 } else { 0x1e202000 }) | if signaling { 0x10 } else { 0 };
             a.emit(fcmp | (vb << 16) | (va << 5));
-            if signaling {
-                // COMISS/COMISD raises MXCSR.IE (bit 0) on any NaN (QNaN or SNaN, i.e. VS).
-                a.ldr_uimm(T2, 17, off::MXCSR, 32);
-                a.set(T3, 6); // VS
-                a.op(0x2a000000, T2, T2, T3); // orr w9, w9, w10
-                a.str_uimm(T2, 17, off::MXCSR, 32);
-            }
             if mask != 0 {
                 // Pack exact x86 ZF, PF, CF into RFLAGS without modifying NZCV, and clear lazy_op.
                 // On ARM64 fcmp: LT = Less||Unordered (CF), VS = Unordered (PF), EQ|VS = ZF.
@@ -4187,7 +4480,7 @@ fn emit_simd_fast(
             }
             Outcome::set(Nzcv::fp())
         }
-        Movups | Movupd | Movdqu | Movaps | Movapd | Movdqa => {
+        Movups | Movupd | Movdqu | Lddqu | Movaps | Movapd | Movdqa => {
             let check_align = matches!(m, Movaps | Movapd | Movdqa)
                 && !(i.is_ip_rel_memory_operand() && (i.memory_displacement64() & 15) == 0);
             match (i.op0_kind(), i.op1_kind()) {
@@ -4238,7 +4531,9 @@ fn emit_simd_fast(
         }
         Movss | Movsd => {
             let w = if m == Movss { 32 } else { 64 };
+            let need_z = if m == Movss { 2u8 } else { 1u8 };
             let lane_ins = if m == Movss { 0x6e040400 } else { 0x6e080400 };
+            let fmov_op = if m == Movss { 0x1e204000 } else { 0x1e604000 };
             match (i.op0_kind(), i.op1_kind()) {
                 (OpKind::Register, OpKind::Register) => {
                     let Some(d) = xmm_host(i.op0_register()) else {
@@ -4246,7 +4541,11 @@ fn emit_simd_fast(
                     };
                     let s = load_xmm(a, i, 1, 128, 14, ctx).unwrap();
                     if d != s {
-                        a.emit(lane_ins | (s << 5) | d); // ins vd.s/d[0], vs.s/d[0]
+                        if xmm_hi_zero[i.op0_register().number()] >= need_z {
+                            a.emit(fmov_op | (s << 5) | d);
+                        } else {
+                            a.emit(lane_ins | (s << 5) | d);
+                        }
                     }
                     Outcome::keep()
                 }
@@ -4321,10 +4620,462 @@ fn emit_simd_fast(
                 _ => Outcome::UNHANDLED,
             }
         }
+        Movlhps | Movhlps => {
+            let Some(d) = xmm_host(i.op0_register()) else {
+                return Outcome::UNHANDLED;
+            };
+            let Some(s) = load_xmm(a, i, 1, 128, 14, ctx) else {
+                return Outcome::UNHANDLED;
+            };
+            if m == Movlhps {
+                a.emit(0x4ec0_3800 | (s << 16) | (d << 5) | d); // zip1 vd.2d, vd.2d, vs.2d
+            } else {
+                a.emit(0x4ec0_7800 | (d << 16) | (s << 5) | d); // zip2 vd.2d, vs.2d, vd.2d
+            }
+            Outcome::keep()
+        }
+        Movlps | Movhps | Movlpd | Movhpd => {
+            let is_hi = matches!(m, Movhps | Movhpd);
+            match (i.op0_kind(), i.op1_kind()) {
+                (OpKind::Register, OpKind::Memory) => {
+                    let Some(d) = xmm_host(i.op0_register()) else {
+                        return Outcome::UNHANDLED;
+                    };
+                    let addr = mem_addr(a, i, 64, ctx);
+                    emit_vload(a, 14, addr, 64, is_ordered_mem(i, ctx), ctx);
+                    let ins = if is_hi { 0x6e18_0400 } else { 0x6e08_0400 };
+                    a.emit(ins | (14 << 5) | d);
+                    Outcome::keep()
+                }
+                (OpKind::Memory, OpKind::Register) => {
+                    let Some(s) = load_xmm(a, i, 1, 128, 14, ctx) else {
+                        return Outcome::UNHANDLED;
+                    };
+                    let src = if is_hi {
+                        a.emit(0x5e18_0400 | (s << 5) | 14);
+                        14
+                    } else {
+                        s
+                    };
+                    let addr = mem_addr(a, i, 64, ctx);
+                    emit_vstore(a, src, addr, 64, is_ordered_mem(i, ctx), ctx);
+                    Outcome::keep()
+                }
+                _ => Outcome::UNHANDLED,
+            }
+        }
+        Movddup | Movshdup | Movsldup => {
+            let Some(d) = xmm_host(i.op0_register()) else {
+                return Outcome::UNHANDLED;
+            };
+            let load_w = if m == Movddup && i.op1_kind() == OpKind::Memory {
+                64
+            } else {
+                128
+            };
+            let Some(s) = load_xmm(a, i, 1, load_w, 14, ctx) else {
+                return Outcome::UNHANDLED;
+            };
+            match m {
+                Movddup => a.emit(0x4e08_0400 | (s << 5) | d),
+                Movshdup => a.emit(0x4e80_6800 | (s << 16) | (s << 5) | d),
+                Movsldup => a.emit(0x4e80_2800 | (s << 16) | (s << 5) | d),
+                _ => unreachable!(),
+            }
+            Outcome::keep()
+        }
+        Addss | Subss | Mulss | Divss | Sqrtss | Addsd | Subsd | Mulsd | Divsd | Sqrtsd => {
+            let Some(d) = xmm_host(i.op0_register()) else {
+                return Outcome::UNHANDLED;
+            };
+            let double = matches!(m, Addsd | Subsd | Mulsd | Divsd | Sqrtsd);
+            let w = if double { 64 } else { 32 };
+            let need_z = if double { 1u8 } else { 2u8 };
+            let Some(s) = load_xmm(a, i, 1, w, 14, ctx) else {
+                return Outcome::UNHANDLED;
+            };
+            let ty = u32::from(double) << 22;
+            let zero_hi = xmm_hi_zero[i.op0_register().number()] >= need_z;
+            let unary = matches!(m, Sqrtss | Sqrtsd);
+            let preserve_nzcv = cur_nzcv.is_some();
+            if unary && d != s && zero_hi {
+                a.emit(0x1e21_c000 | ty | (s << 5) | d);
+                emit_fp_nan_guard(a, d, d, s, double, false, true, true, preserve_nzcv, cold_fp_nans);
+                return if preserve_nzcv { Outcome::keep() } else { Outcome::clobber() };
+            }
+            let op = match m {
+                Addss | Addsd => 0x1e20_2800 | ty | (s << 16) | (d << 5) | 15,
+                Subss | Subsd => 0x1e20_3800 | ty | (s << 16) | (d << 5) | 15,
+                Mulss | Mulsd => 0x1e20_0800 | ty | (s << 16) | (d << 5) | 15,
+                Divss | Divsd => 0x1e20_1800 | ty | (s << 16) | (d << 5) | 15,
+                Sqrtss | Sqrtsd => 0x1e21_c000 | ty | (s << 5) | 15,
+                _ => unreachable!(),
+            };
+            a.emit(op);
+            emit_fp_nan_guard(a, 15, d, s, double, false, unary, true, preserve_nzcv, cold_fp_nans);
+            if zero_hi {
+                a.emit((if double { 0x1e60_4000 } else { 0x1e20_4000 }) | (15 << 5) | d);
+            } else {
+                a.emit((if double { 0x6e08_0400 } else { 0x6e04_0400 }) | (15 << 5) | d);
+            }
+            if preserve_nzcv { Outcome::keep() } else { Outcome::clobber() }
+        }
+        Addps | Subps | Mulps | Divps | Sqrtps | Addpd | Subpd | Mulpd | Divpd | Sqrtpd => {
+            let Some(d) = xmm_host(i.op0_register()) else {
+                return Outcome::UNHANDLED;
+            };
+            let double = matches!(m, Addpd | Subpd | Mulpd | Divpd | Sqrtpd);
+            let Some(s) = load_xmm(a, i, 1, 128, 14, ctx) else {
+                return Outcome::UNHANDLED;
+            };
+            let ty = u32::from(double) << 22;
+            let unary = matches!(m, Sqrtps | Sqrtpd);
+            if unary && d != s {
+                a.emit(0x6ea1_f800 | ty | (s << 5) | d);
+                emit_fp_nan_guard(a, d, d, s, double, true, true, false, cur_nzcv.is_some(), cold_fp_nans);
+                return Outcome::keep();
+            }
+            let op = match m {
+                Addps | Addpd => 0x4e20_d400 | ty | (s << 16) | (d << 5) | 15,
+                Subps | Subpd => 0x4ea0_d400 | ty | (s << 16) | (d << 5) | 15,
+                Mulps | Mulpd => 0x6e20_dc00 | ty | (s << 16) | (d << 5) | 15,
+                Divps | Divpd => 0x6e20_fc00 | ty | (s << 16) | (d << 5) | 15,
+                Sqrtps | Sqrtpd => 0x6ea1_f800 | ty | (s << 5) | 15,
+                _ => unreachable!(),
+            };
+            a.emit(op);
+            emit_fp_nan_guard(a, 15, d, s, double, true, unary, false, cur_nzcv.is_some(), cold_fp_nans);
+            a.emit(0x4ea0_1c00 | (15 << 16) | (15 << 5) | d); // mov vd.16b, v15.16b
+            Outcome::keep()
+        }
+        Minss | Maxss | Minsd | Maxsd => {
+            if cur_nzcv.is_some() {
+                return Outcome::UNHANDLED;
+            }
+            let Some(d) = xmm_host(i.op0_register()) else {
+                return Outcome::UNHANDLED;
+            };
+            let double = matches!(m, Minsd | Maxsd);
+            let w = if double { 64 } else { 32 };
+            let need_z = if double { 1u8 } else { 2u8 };
+            let Some(s) = load_xmm(a, i, 1, w, 14, ctx) else {
+                return Outcome::UNHANDLED;
+            };
+            let ty = u32::from(double) << 22;
+            let sel = if matches!(m, Minss | Minsd) { 0x4c00 } else { 0xcc00 };
+            a.emit(0x1e20_2010 | ty | (s << 16) | (d << 5)); // fcmpe d, s
+            if xmm_hi_zero[i.op0_register().number()] >= need_z {
+                a.emit(0x1e20_0000 | ty | sel | (s << 16) | (d << 5) | d);
+            } else {
+                a.emit(0x1e20_0000 | ty | sel | (s << 16) | (d << 5) | 15);
+                a.emit((if double { 0x6e08_0400 } else { 0x6e04_0400 }) | (15 << 5) | d);
+            }
+            Outcome::clobber()
+        }
+        Minps | Maxps | Minpd | Maxpd => {
+            let Some(d) = xmm_host(i.op0_register()) else {
+                return Outcome::UNHANDLED;
+            };
+            let Some(s) = load_xmm(a, i, 1, 128, 14, ctx) else {
+                return Outcome::UNHANDLED;
+            };
+            let ty = u32::from(matches!(m, Minpd | Maxpd)) << 22;
+            if matches!(m, Minps | Minpd) {
+                a.emit(0x6ea0_e400 | ty | (d << 16) | (s << 5) | 15); // fcmgt v15, s, d
+            } else {
+                a.emit(0x6ea0_e400 | ty | (s << 16) | (d << 5) | 15); // fcmgt v15, d, s
+            }
+            a.emit(0x6e60_1c00 | (s << 16) | (d << 5) | 15); // bsl v15, d, s
+            a.emit(0x4ea0_1c00 | (15 << 16) | (15 << 5) | d);
+            Outcome::keep()
+        }
+        Cmpss | Cmpsd | Cmpps | Cmppd => {
+            let Some(d) = xmm_host(i.op0_register()) else {
+                return Outcome::UNHANDLED;
+            };
+            let double = matches!(m, Cmpsd | Cmppd);
+            let packed = matches!(m, Cmpps | Cmppd);
+            let load_w = if packed { 128 } else if double { 64 } else { 32 };
+            let Some(s) = load_xmm(a, i, 1, load_w, 14, ctx) else {
+                return Outcome::UNHANDLED;
+            };
+            let ty = u32::from(double) << 22;
+            let qbit = if packed { 0x4000_0000u32 } else { 0x5000_0000u32 }; // 4e/6e vs 5e/7e (scalar SIMD!)
+            let pred = i.immediate8() & 7;
+            let res_v = if packed { d } else { 15 };
+            match pred & 3 {
+                0 => {
+                    // EQ / NEQ: fcmeq res_v, d, s
+                    a.emit(qbit | 0x0e20_e400 | ty | (s << 16) | (d << 5) | res_v);
+                }
+                1 => {
+                    // LT / NLT: fcmgt res_v, s, d (signaling!)
+                    a.emit(qbit | 0x2ea0_e400 | ty | (d << 16) | (s << 5) | res_v);
+                }
+                2 => {
+                    // LE / NLE: fcmge res_v, s, d (signaling!)
+                    a.emit(qbit | 0x2e20_e400 | ty | (d << 16) | (s << 5) | res_v);
+                }
+                _ => {
+                    // UNORD (3) / ORD (7): ordered = fcmeq(d, d) & fcmeq(s, s)
+                    a.emit(qbit | 0x0e20_e400 | ty | (d << 16) | (d << 5) | 15);
+                    a.emit(qbit | 0x0e20_e400 | ty | (s << 16) | (s << 5) | 14);
+                    a.emit(0x4e20_1c00 | (14 << 16) | (15 << 5) | res_v); // and
+                }
+            }
+            if (pred >= 4 && pred != 7) || pred == 3 {
+                a.emit(0x6e20_5800 | (res_v << 5) | res_v); // mvn res_v.16b, res_v.16b
+            }
+            if !packed {
+                let need_z = if double { 1u8 } else { 2u8 };
+                if xmm_hi_zero[i.op0_register().number()] >= need_z {
+                    a.emit((if double { 0x1e60_4000 } else { 0x1e20_4000 }) | (15 << 5) | d);
+                } else {
+                    a.emit((if double { 0x6e08_0400 } else { 0x6e04_0400 }) | (15 << 5) | d);
+                }
+            }
+            Outcome::keep()
+        }
+        Cvtsi2ss | Cvtsi2sd => {
+            let Some(d) = xmm_host(i.op0_register()) else {
+                return Outcome::UNHANDLED;
+            };
+            let double = m == Cvtsi2sd;
+            let iw = width(i, 1);
+            if !matches!(iw, 32 | 64) {
+                return Outcome::UNHANDLED;
+            }
+            let src = if i.op1_kind() == OpKind::Register {
+                gpr(i.op1_register())
+            } else {
+                let addr = mem_addr(a, i, iw, ctx);
+                emit_load(a, T0, addr, iw, is_ordered_mem(i, ctx), ctx);
+                T0
+            };
+            let sf = u32::from(iw == 64) << 31;
+            let ty = u32::from(double) << 22;
+            let need_z = if double { 1u8 } else { 2u8 };
+            if xmm_hi_zero[i.op0_register().number()] >= need_z {
+                a.emit(sf | 0x1e22_0000 | ty | (src << 5) | d);
+            } else {
+                a.emit(sf | 0x1e22_0000 | ty | (src << 5) | 15);
+                a.emit((if double { 0x6e08_0400 } else { 0x6e04_0400 }) | (15 << 5) | d);
+            }
+            Outcome::keep()
+        }
+        Cvtss2sd | Cvtsd2ss => {
+            let Some(d) = xmm_host(i.op0_register()) else {
+                return Outcome::UNHANDLED;
+            };
+            let to_double = m == Cvtss2sd;
+            let src_w = if to_double { 32 } else { 64 };
+            let Some(s) = load_xmm(a, i, 1, src_w, 14, ctx) else {
+                return Outcome::UNHANDLED;
+            };
+            let op = if to_double { 0x1e22_c000 } else { 0x1e62_4000 };
+            let need_z = if to_double { 1u8 } else { 2u8 };
+            if xmm_hi_zero[i.op0_register().number()] >= need_z {
+                a.emit(op | (s << 5) | d);
+            } else {
+                a.emit(op | (s << 5) | 15);
+                a.emit((if to_double { 0x6e08_0400 } else { 0x6e04_0400 }) | (15 << 5) | d);
+            }
+            Outcome::keep()
+        }
+        Cvtss2si | Cvtsd2si | Cvttss2si | Cvttsd2si => {
+            if cur_nzcv.is_some() {
+                return Outcome::UNHANDLED;
+            }
+            let iw = width(i, 0);
+            if !matches!(iw, 32 | 64) || i.op0_kind() != OpKind::Register {
+                return Outcome::UNHANDLED;
+            }
+            let double = matches!(m, Cvtsd2si | Cvttsd2si);
+            let round = matches!(m, Cvtss2si | Cvtsd2si);
+            let Some(s) = load_xmm(a, i, 1, if double { 64 } else { 32 }, 14, ctx) else {
+                return Outcome::UNHANDLED;
+            };
+            let ty = u32::from(double) << 22;
+            let sf = u32::from(iw == 64) << 31;
+            let val_v = if round {
+                a.emit(0x1e27_4000 | ty | (s << 5) | 14); // frintx s14/d14, s
+                14
+            } else {
+                s
+            };
+            let dst = gpr(i.op0_register());
+            a.emit(sf | 0x1e38_0000 | ty | (val_v << 5) | T0); // fcvtzs w6/x6, val_v
+            // Replace overflow (>= 2^(iw-1)) or NaN with x86 integer indefinite (INT_MIN) via single FCMP + CSEL HS.
+            let bound_bits: u64 = match (double, iw == 64) {
+                (false, false) => 0x4f00_0000,               // 2^31 f32
+                (false, true) => 0x5f00_0000,                // 2^63 f32
+                (true, false) => 0x41e0_0000_0000_0000,      // 2^31 f64
+                (true, true) => 0x43e0_0000_0000_0000,       // 2^63 f64
+            };
+            a.imm(T1, bound_bits);
+            a.emit((if double { 0x9e67_0000 } else { 0x1e27_0000 }) | (T1 << 5) | 15);
+            a.emit(0x1e20_2000 | ty | (15 << 16) | (val_v << 5)); // fcmp val_v, bound (HS iff >= bound || NaN)
+            a.imm(T2, 1u64 << (iw - 1));
+            if iw == 64 {
+                a.select(dst, T2, T0, HS);
+            } else {
+                a.emit(0x1a80_2000 | (T0 << 16) | (T2 << 5) | dst); // csel wd, w9, w6, hs (zero-extends!)
+            }
+            Outcome::clobber()
+        }
+        Cvtdq2ps | Cvtdq2pd => {
+            let Some(d) = xmm_host(i.op0_register()) else {
+                return Outcome::UNHANDLED;
+            };
+            let load_w = if m == Cvtdq2pd { 64 } else { 128 };
+            let Some(s) = load_xmm(a, i, 1, load_w, 14, ctx) else {
+                return Outcome::UNHANDLED;
+            };
+            if m == Cvtdq2ps {
+                a.emit(0x4e21_d800 | (s << 5) | d); // scvtf vd.4s, vs.4s
+            } else {
+                a.emit(0x0f20_a400 | (s << 5) | d); // sxtl vd.2d, vs.2s
+                a.emit(0x4e61_d800 | (d << 5) | d); // scvtf vd.2d, vd.2d
+            }
+            Outcome::keep()
+        }
+        Packuswb | Packsswb | Packssdw => {
+            let Some(d) = xmm_host(i.op0_register()) else {
+                return Outcome::UNHANDLED;
+            };
+            let Some(s) = load_xmm(a, i, 1, 128, 14, ctx) else {
+                return Outcome::UNHANDLED;
+            };
+            let narrow = match m {
+                Packuswb => 0x2e21_2800u32,
+                Packsswb => 0x0e21_4800,
+                _ => 0x0e61_4800,
+            };
+            a.emit(narrow | (d << 5) | 15);
+            a.emit(narrow | 0x4000_0000 | (s << 5) | 15);
+            a.emit(0x4ea0_1c00 | (15 << 16) | (15 << 5) | d);
+            Outcome::keep()
+        }
+        Pmuludq => {
+            let Some(d) = xmm_host(i.op0_register()) else {
+                return Outcome::UNHANDLED;
+            };
+            let Some(s) = load_xmm(a, i, 1, 128, 14, ctx) else {
+                return Outcome::UNHANDLED;
+            };
+            a.emit(0x4e80_1800 | (d << 16) | (d << 5) | 15);
+            a.emit(0x4e80_1800 | (s << 16) | (s << 5) | 14);
+            a.emit(0x2ea0_c000 | (14 << 16) | (15 << 5) | d);
+            Outcome::keep()
+        }
+        Pmaddwd => {
+            let Some(d) = xmm_host(i.op0_register()) else {
+                return Outcome::UNHANDLED;
+            };
+            let Some(s) = load_xmm(a, i, 1, 128, 14, ctx) else {
+                return Outcome::UNHANDLED;
+            };
+            a.emit(0x0e60_c000 | (s << 16) | (d << 5) | 15);
+            a.emit(0x4e60_c000 | (s << 16) | (d << 5) | 14);
+            a.emit(0x4ea0_bc00 | (14 << 16) | (15 << 5) | d);
+            Outcome::keep()
+        }
+        Pmulhw | Pmulhuw => {
+            let Some(d) = xmm_host(i.op0_register()) else {
+                return Outcome::UNHANDLED;
+            };
+            let Some(s) = load_xmm(a, i, 1, 128, 14, ctx) else {
+                return Outcome::UNHANDLED;
+            };
+            let u = u32::from(m == Pmulhuw) << 29;
+            a.emit(0x0e60_c000 | u | (s << 16) | (d << 5) | 15);
+            a.emit(0x4e60_c000 | u | (s << 16) | (d << 5) | 14);
+            a.emit(0x0f10_8400 | (15 << 5) | d);
+            a.emit(0x4f10_8400 | (14 << 5) | d);
+            Outcome::keep()
+        }
+        Psadbw => {
+            let Some(d) = xmm_host(i.op0_register()) else {
+                return Outcome::UNHANDLED;
+            };
+            let Some(s) = load_xmm(a, i, 1, 128, 14, ctx) else {
+                return Outcome::UNHANDLED;
+            };
+            a.emit(0x6e20_7400 | (s << 16) | (d << 5) | d);
+            a.emit(0x6e20_2800 | (d << 5) | d);
+            a.emit(0x6e60_2800 | (d << 5) | d);
+            a.emit(0x6ea0_2800 | (d << 5) | d);
+            Outcome::keep()
+        }
+        Shufps | Shufpd => {
+            let Some(d) = xmm_host(i.op0_register()) else {
+                return Outcome::UNHANDLED;
+            };
+            let Some(s) = load_xmm(a, i, 1, 128, 14, ctx) else {
+                return Outcome::UNHANDLED;
+            };
+            let imm = i.immediate8() as u32;
+            if m == Shufps {
+                for k in 0..4u32 {
+                    let src = if k < 2 { d } else { s };
+                    let idx = (imm >> (2 * k)) & 3;
+                    a.emit(0x6e04_0400 | (k << 19) | (idx << 13) | (src << 5) | 15);
+                }
+            } else {
+                a.emit(0x6e08_0400 | ((imm & 1) << 14) | (d << 5) | 15);
+                a.emit(0x6e18_0400 | (((imm >> 1) & 1) << 14) | (s << 5) | 15);
+            }
+            a.emit(0x4ea0_1c00 | (15 << 16) | (15 << 5) | d);
+            Outcome::keep()
+        }
+        Pshuflw | Pshufhw => {
+            let Some(d) = xmm_host(i.op0_register()) else {
+                return Outcome::UNHANDLED;
+            };
+            let Some(s) = load_xmm(a, i, 1, 128, 14, ctx) else {
+                return Outcome::UNHANDLED;
+            };
+            let imm = i.immediate8() as u32;
+            let tmp = if d == s { 15 } else { d };
+            a.emit(0x4ea0_1c00 | (s << 16) | (s << 5) | tmp);
+            let half = if m == Pshufhw { 4 } else { 0 };
+            for k in 0..4u32 {
+                let idx = (imm >> (2 * k)) & 3;
+                a.emit(0x6e02_0400 | ((half + k) << 18) | ((half + idx) << 12) | (s << 5) | tmp);
+            }
+            if tmp != d {
+                a.emit(0x4ea0_1c00 | (tmp << 16) | (tmp << 5) | d);
+            }
+            Outcome::keep()
+        }
+        Movmskps | Movmskpd if i.op0_kind() == OpKind::Register && i.op0_register().is_gpr() => {
+            let Some(s) = load_xmm(a, i, 1, 128, 14, ctx) else {
+                return Outcome::UNHANDLED;
+            };
+            let dst = gpr(i.op0_register());
+            if m == Movmskps {
+                a.emit(0x4f21_0400 | (s << 5) | 14);
+                a.imm(T0, 0x0000_0002_0000_0001u64);
+                a.imm(T1, 0x0000_0008_0000_0004u64);
+                a.emit(0x4e08_1c00 | (T0 << 5) | 15);
+                a.emit(0x4e18_1c00 | (T1 << 5) | 15);
+                a.emit(0x4e20_1c00 | (15 << 16) | (14 << 5) | 14);
+                a.emit(0x4eb1_b800 | (14 << 5) | 14);
+                a.emit(0x1e26_0000 | (14 << 5) | dst);
+            } else {
+                a.emit(0x4e08_3c00 | (s << 5) | T0);
+                a.emit(0x4e18_3c00 | (s << 5) | T1);
+                a.lsr_imm(T0, T0, 63, 64);
+                a.lsr_imm(T1, T1, 63, 64);
+                a.emit(0x2a00_0400 | (T1 << 16) | (T0 << 5) | dst);
+            }
+            Outcome::keep()
+        }
         Pxor | Xorps | Xorpd | Por | Orps | Orpd | Pand | Andps | Andpd | Pandn | Andnps
-        | Andnpd | Paddb | Paddw | Paddd | Paddq | Psubb | Psubw | Psubd | Psubq | Pcmpeqb
-        | Pcmpeqw | Pcmpeqd | Pcmpgtb | Pcmpgtw | Pcmpgtd | Pmullw | Pmaxsw | Pminsw | Pmaxub
-        | Pminub | Unpcklps | Unpcklpd | Punpcklbw | Punpcklwd | Punpckldq | Punpcklqdq
+        | Andnpd | Paddb | Paddw | Paddd | Paddq | Psubb | Psubw | Psubd | Psubq | Paddsb
+        | Paddsw | Paddusb | Paddusw | Psubsb | Psubsw | Psubusb | Psubusw | Pavgb | Pavgw
+        | Pcmpeqb | Pcmpeqw | Pcmpeqd | Pcmpgtb | Pcmpgtw | Pcmpgtd | Pmullw | Pmaxsw | Pminsw
+        | Pmaxub | Pminub | Unpcklps | Unpcklpd | Punpcklbw | Punpcklwd | Punpckldq | Punpcklqdq
         | Unpckhps | Unpckhpd | Punpckhbw | Punpckhwd | Punpckhdq | Punpckhqdq => {
             let Some(d) = xmm_host(i.op0_register()) else {
                 return Outcome::UNHANDLED;
@@ -4354,6 +5105,16 @@ fn emit_simd_fast(
                 Pcmpgtb | Pcmpgtw | Pcmpgtd => (0x4e203400 | lane, false),
                 Paddb | Paddw | Paddd | Paddq => (0x4e208400 | lane, false),
                 Psubb | Psubw | Psubd | Psubq => (0x6e208400 | lane, false),
+                Paddsb => (0x4e200c00, false),
+                Paddsw => (0x4e600c00, false),
+                Paddusb => (0x6e200c00, false),
+                Paddusw => (0x6e600c00, false),
+                Psubsb => (0x4e202c00, false),
+                Psubsw => (0x4e602c00, false),
+                Psubusb => (0x6e202c00, false),
+                Psubusw => (0x6e602c00, false),
+                Pavgb => (0x6e201400, false),
+                Pavgw => (0x6e601400, false),
                 Pmullw => (0x4e609c00, false),
                 Pmaxsw => (0x4e606400, false),
                 Pminsw => (0x4e606c00, false),
