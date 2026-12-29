@@ -136,12 +136,12 @@ impl Temps<'_> {
             merge = true
         } else if w & 0xff20fc00 == 0x4e000c00 || matches!(key, 0x9e220000 | 0x9e270000) {
             vn = false
-        } else if w & 0x7fbffc00 == 0x1e380000 {
+        } else if w & 0x7fbffc00 == 0x1e380000 || key == 0x9e260000 {
             vd = false
         } else if w & 0xff000000 == 0x1e000000 {
             compare = w & 0xff20fc00 == 0x1e202000;
             rm = compare || w & 0x00000c00 != 0;
-        } else if matches!(w, 0x4f04e5e2 | 0x4f00e401 | 0x4f00e400) {
+        } else if matches!(w, 0x4f04e5e2 | 0x4f00e401 | 0x4f00e400 | 0x4f00e403) {
             has_n = false
         } else if w & 0xff208400 == 0x6e000400 {
             merge = true
@@ -160,10 +160,17 @@ impl Temps<'_> {
                     | 0x0e614802
                     | 0x4f3f5484
                     | 0x4f7f5484
+                    | 0x6ea1f820
+                    | 0x6ee1f820
+                    | 0x4e080420
+                    | 0x0f108440
+                    | 0x6e202800
+                    | 0x6e602800
+                    | 0x6ea02800
             )
             || matches!(key, 0x4ea0f804 | 0x4ea0f825 | 0x4ea0f846)
         {
-        } else if matches!(w, 0x6e212822 | 0x4e214822 | 0x4e614822) {
+        } else if matches!(w, 0x6e212822 | 0x4e214822 | 0x4e614822 | 0x4f108460) {
             merge = true
         } else {
             rm = true

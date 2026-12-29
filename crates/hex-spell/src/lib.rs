@@ -30,6 +30,7 @@ mod flags;
 mod integer;
 mod lift;
 mod simd;
+mod x87;
 
 /// Translate up to and including the first control transfer or dispatcher exit.
 /// The emitted code uses the hex_state::BlockFn ABI and direct guest addresses.

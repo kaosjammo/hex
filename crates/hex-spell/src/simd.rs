@@ -43,10 +43,10 @@ impl Asm {
             self.patch(aligned);
         }
         match m {
-            Movaps | Movups | Movdqa | Movdqu | Movapd | Movupd | Movss | Movsd | Movd | Movq
-            | Movq2dq | Movlhps | Movhlps | Movlpd | Movhpd | Movlps | Movhps => {
+            Movaps | Movups | Movdqa | Movdqu | Lddqu | Movapd | Movupd | Movss | Movsd | Movd
+            | Movq | Movq2dq | Movlhps | Movhlps | Movlpd | Movhpd | Movlps | Movhps => {
                 let w = match m {
-                    Movaps | Movups | Movdqa | Movdqu | Movapd | Movupd => 128,
+                    Movaps | Movups | Movdqa | Movdqu | Lddqu | Movapd | Movupd => 128,
                     Movd | Movss => 32,
                     _ => 64,
                 };
@@ -66,10 +66,24 @@ impl Asm {
                 self.vstore(0, dst, o + 8 * usize::from(to_high), size);
                 return Ok(());
             }
+            Movddup | Movshdup | Movsldup => {
+                let w = if m == Movddup && src == EA { 64 } else { 128 };
+                self.vload(1, src, s, w);
+                match m {
+                    Movddup => self.emit(0x4e080420), // dup v0.2d, v1.d[0]
+                    Movshdup => self.emit(0x4e816820), // trn2 v0.4s, v1.4s, v1.4s
+                    Movsldup => self.emit(0x4e812820), // trn1 v0.4s, v1.4s, v1.4s
+                    _ => unreachable!(),
+                }
+                self.vstore(0, dst, o, 128);
+                return Ok(());
+            }
             Addss | Subss | Mulss | Divss | Sqrtss | Minss | Maxss | Addsd | Subsd | Mulsd
-            | Divsd | Sqrtsd | Minsd | Maxsd | Addps | Subps | Mulps | Divps | Addpd | Subpd
-            | Mulpd | Divpd | Ucomiss | Comiss | Ucomisd | Comisd | Cvtsi2ss | Cvtsi2sd
-            | Cvtss2si | Cvtsd2si | Cvttss2si | Cvttsd2si | Cvtss2sd | Cvtsd2ss => {
+            | Divsd | Sqrtsd | Minsd | Maxsd | Addps | Subps | Mulps | Divps | Sqrtps | Minps
+            | Maxps | Addpd | Subpd | Mulpd | Divpd | Sqrtpd | Minpd | Maxpd | Haddps | Hsubps
+            | Haddpd | Hsubpd | Addsubps | Addsubpd | Ucomiss | Comiss | Ucomisd | Comisd
+            | Cvtsi2ss | Cvtsi2sd | Cvtss2si | Cvtsd2si | Cvttss2si | Cvttsd2si | Cvtss2sd
+            | Cvtsd2ss => {
                 self.fp_begin();
                 self.floating(i, o, src, s)?;
                 self.fp_end();
@@ -176,6 +190,28 @@ impl Asm {
                 self.put(2, o);
                 return Ok(());
             }
+            Movmskps | Movmskpd => {
+                self.vload(1, src, s, 128);
+                self.emit(0x4e083c20); // umov x0, v1.d[0]
+                self.emit(0x4e183c21); // umov x1, v1.d[1]
+                self.mov(2, ZR);
+                if m == Movmskps {
+                    for (bit_idx, (reg, sh)) in [(0, 31), (0, 63), (1, 31), (1, 63)]
+                        .into_iter()
+                        .enumerate()
+                    {
+                        self.bit(3, reg, sh);
+                        self.insert(2, 3, bit_idx as u32, 1);
+                    }
+                } else {
+                    self.bit(3, 0, 63);
+                    self.insert(2, 3, 0, 1);
+                    self.bit(3, 1, 63);
+                    self.insert(2, 3, 1, 1);
+                }
+                self.put(2, o);
+                return Ok(());
+            }
             _ => (),
         }
         self.vload(0, dst, o, 128);
@@ -206,6 +242,56 @@ impl Asm {
             Paddb | Paddw | Paddd | Paddq => 0x4e218400 | lane,
             Psubb | Psubw | Psubd | Psubq => 0x6e218400 | lane,
             Pmullw => 0x4e619c00,
+            Pmuludq => {
+                self.emit(0x4e801802); // uzp1 v2.4s, v0.4s, v0.4s
+                self.emit(0x4e811823); // uzp1 v3.4s, v1.4s, v1.4s
+                self.emit(0x2ea3c040); // umull v0.2d, v2.2s, v3.2s
+                self.vstore(0, dst, o, 128);
+                return Ok(());
+            }
+            Pmaddwd => {
+                self.emit(0x0e61c002); // smull v2.4s, v0.4h, v1.4h
+                self.emit(0x4e61c003); // smull2 v3.4s, v0.8h, v1.8h
+                self.emit(0x4ea3bc40); // addp v0.4s, v2.4s, v3.4s
+                self.vstore(0, dst, o, 128);
+                return Ok(());
+            }
+            Pmulhw | Pmulhuw => {
+                let u = u32::from(m == Pmulhuw) << 29;
+                self.emit(0x0e61c002 | u); // [su]mull v2.4s, v0.4h, v1.4h
+                self.emit(0x4e61c003 | u); // [su]mull2 v3.4s, v0.8h, v1.8h
+                self.emit(0x0f108440); // shrn v0.4h, v2.4s, #16
+                self.emit(0x4f108460); // shrn2 v0.8h, v3.4s, #16
+                self.vstore(0, dst, o, 128);
+                return Ok(());
+            }
+            Pavgb => 0x6e211400, // urhadd v0.16b, v0.16b, v1.16b
+            Pavgw => 0x6e611400, // urhadd v0.8h, v0.8h, v1.8h
+            Psadbw => {
+                self.emit(0x6e217400); // uabd v0.16b, v0.16b, v1.16b
+                self.emit(0x6e202800); // uaddlp v0.8h, v0.16b
+                self.emit(0x6e602800); // uaddlp v0.4s, v0.8h
+                self.emit(0x6ea02800); // uaddlp v0.2d, v0.4s
+                self.vstore(0, dst, o, 128);
+                return Ok(());
+            }
+            Paddsb | Paddsw | Paddusb | Paddusw | Psubsb | Psubsw | Psubusb | Psubusw => {
+                let word = match m {
+                    Paddsb => 0x4e210c00,
+                    Paddsw => 0x4e610c00,
+                    Paddusb => 0x6e210c00,
+                    Paddusw => 0x6e610c00,
+                    Psubsb => 0x4e212c00,
+                    Psubsw => 0x4e612c00,
+                    Psubusb => 0x6e212c00,
+                    _ => 0x6e612c00,
+                };
+                self.emit(0xd53b4425); // preserve host FPSR.QC
+                self.emit(word);
+                self.emit(0xd51b4425);
+                self.vstore(0, dst, o, 128);
+                return Ok(());
+            }
             Pmaxsw => 0x4e616400,
             Pminsw => 0x4e616c00,
             Pmaxub => 0x6e216400,
@@ -389,6 +475,12 @@ impl Asm {
                 | Subpd
                 | Mulpd
                 | Divpd
+                | Sqrtpd
+                | Minpd
+                | Maxpd
+                | Haddpd
+                | Hsubpd
+                | Addsubpd
                 | Ucomisd
                 | Comisd
                 | Cvtsi2sd
@@ -398,7 +490,26 @@ impl Asm {
         );
         let packed = matches!(
             m,
-            Addps | Subps | Mulps | Divps | Addpd | Subpd | Mulpd | Divpd
+            Addps
+                | Subps
+                | Mulps
+                | Divps
+                | Sqrtps
+                | Minps
+                | Maxps
+                | Addpd
+                | Subpd
+                | Mulpd
+                | Divpd
+                | Sqrtpd
+                | Minpd
+                | Maxpd
+                | Haddps
+                | Hsubps
+                | Haddpd
+                | Hsubpd
+                | Addsubps
+                | Addsubpd
         );
         let ty = u32::from(double) << 22;
         let w = if packed {
@@ -468,7 +579,52 @@ impl Asm {
             }
             return Ok(());
         }
-        let sqrt = matches!(m, Sqrtss | Sqrtsd);
+        if matches!(m, Minps | Maxps | Minpd | Maxpd) {
+            if matches!(m, Minps | Minpd) {
+                self.emit(0x6ea0e422 | ty); // fcmgt v2, v1, v0 (v1 > v0 => v0 < v1)
+            } else {
+                self.emit(0x6ea1e402 | ty); // fcmgt v2, v0, v1 (v0 > v1)
+            }
+            // Select v0 where mask v2 is 1, else v1: v1 ^ ((v0 ^ v1) & v2) (max 2 live vectors for v2 lower)
+            self.emit(0x6e211c00); // eor v0, v0, v1
+            self.emit(0x4e221c00); // and v0, v0, v2
+            self.emit(0x6e211c00); // eor v0, v0, v1
+            self.vstore(0, STATE, o, 128);
+            return Ok(());
+        }
+        if matches!(m, Haddps | Hsubps | Haddpd | Hsubpd | Addsubps | Addsubpd) {
+            let (op_lhs, op_rhs) = if matches!(m, Haddps | Hsubps) {
+                self.emit(0x4e811802); // uzp1 v2.4s, v0.4s, v1.4s
+                self.emit(0x4e815803); // uzp2 v3.4s, v0.4s, v1.4s
+                (2u32, 3u32)
+            } else if matches!(m, Haddpd | Hsubpd) {
+                self.emit(0x4ec11802); // uzp1 v2.2d, v0.2d, v1.2d
+                self.emit(0x4ec15803); // uzp2 v3.2d, v0.2d, v1.2d
+                (2u32, 3u32)
+            } else {
+                // Addsubps / Addsubpd: negate even lanes of v1, then fadd!
+                if double {
+                    self.imm(4, 1u64 << 63);
+                    self.emit(0x4f00e403); // movi v3.16b, #0
+                    self.emit(0x4e081c83); // ins v3.d[0], x4
+                } else {
+                    self.imm(4, 0x8000_0000u64);
+                    self.emit(0x4e080c83); // dup v3.2d, x4 -> [0x80000000, 0, 0x80000000, 0]
+                }
+                self.emit(0x6e231c21); // eor v1.16b, v1.16b, v3.16b
+                self.emit(0x4ea01c02); // mov v2, v0
+                self.emit(0x4ea11c23); // mov v3, v1
+                (2u32, 3u32)
+            };
+            let is_sub = matches!(m, Hsubps | Hsubpd);
+            self.emit(0x4ea01c00 | (op_lhs << 16) | (op_lhs << 5) | 2);
+            self.emit(0x4ea01c00 | (op_rhs << 16) | (op_rhs << 5) | 1);
+            self.emit(ty | if is_sub { 0x4ea1d440 } else { 0x4e21d440 }); // fsub/fadd v0, v2, v1
+            self.indefinite_nan(double, false);
+            self.vstore(0, STATE, o, 128);
+            return Ok(());
+        }
+        let sqrt = matches!(m, Sqrtss | Sqrtsd | Sqrtps | Sqrtpd);
         if !sqrt {
             self.emit(0x4ea01c02)
         } // preserve operand one in v2
@@ -483,6 +639,7 @@ impl Asm {
                 Subps | Subpd => 0x4ea1d400,
                 Mulps | Mulpd => 0x6e21dc00,
                 Divps | Divpd => 0x6e21fc00,
+                Sqrtps | Sqrtpd => 0x6ea1f820,
                 _ => return Err(()),
             },
         );

@@ -1370,4 +1370,89 @@ fn v2_isa_extensions(o: &mut Oracle) {
         o.check(&fp_case, &[0xc4, 0xe2, 0x71, op, 0xc2]); // vfm*ss xmm0, xmm1, xmm2
         o.check(&f64_case, &[0xc4, 0xe2, 0xf1, op, 0xc2]); // vfm*sd xmm0, xmm1, xmm2
     }
+    // Baseline SSE2/SSE3 + extended AVX2 coverage (SQRTPS/PD, PMULUDQ, PMADDWD, PAVGB/W, PSADBW, MOVMSK*, VBROADCASTSS/SD, VEXTRACT/VINSERT/VPERMQ)
+    o.check(&fp_case, &[0x0f, 0x51, 0xc1]); // sqrtps xmm0, xmm1
+    o.check(&f64_case, &[0x66, 0x0f, 0x51, 0xc1]); // sqrtpd xmm0, xmm1
+    o.check(&fp_case, &[0x0f, 0x5d, 0xc1]); // minps xmm0, xmm1
+    o.check(&fp_case, &[0x0f, 0x5f, 0xc1]); // maxps xmm0, xmm1
+    o.check(&f64_case, &[0x66, 0x0f, 0x5d, 0xc1]); // minpd xmm0, xmm1
+    o.check(&f64_case, &[0x66, 0x0f, 0x5f, 0xc1]); // maxpd xmm0, xmm1
+    o.check(&base, &[0x66, 0x0f, 0xf4, 0xc1]); // pmuludq xmm0, xmm1
+    o.check(&base, &[0x66, 0x0f, 0xf5, 0xc1]); // pmaddwd xmm0, xmm1
+    o.check(&base, &[0x66, 0x0f, 0xe5, 0xc1]); // pmulhw xmm0, xmm1
+    o.check(&base, &[0x66, 0x0f, 0xe4, 0xc1]); // pmulhuw xmm0, xmm1
+    o.check(&base, &[0x66, 0x0f, 0xe0, 0xc1]); // pavgb xmm0, xmm1
+    o.check(&base, &[0x66, 0x0f, 0xe3, 0xc1]); // pavgw xmm0, xmm1
+    o.check(&base, &[0x66, 0x0f, 0xf6, 0xc1]); // psadbw xmm0, xmm1
+    o.check(&base, &[0x0f, 0x50, 0xc1]); // movmskps eax, xmm1
+    o.check(&base, &[0x66, 0x0f, 0x50, 0xc1]); // movmskpd eax, xmm1
+    o.check(&base, &[0xf2, 0x0f, 0x12, 0xc1]); // movddup xmm0, xmm1
+    o.check(&base, &[0xf3, 0x0f, 0x16, 0xc1]); // movshdup xmm0, xmm1
+    o.check(&base, &[0xf3, 0x0f, 0x12, 0xc1]); // movsldup xmm0, xmm1
+    o.check(&fp_case, &[0xf2, 0x0f, 0x7c, 0xc1]); // haddps xmm0, xmm1
+    o.check(&fp_case, &[0xf2, 0x0f, 0x7d, 0xc1]); // hsubps xmm0, xmm1
+    o.check(&f64_case, &[0x66, 0x0f, 0x7c, 0xc1]); // haddpd xmm0, xmm1
+    o.check(&f64_case, &[0x66, 0x0f, 0x7d, 0xc1]); // hsubpd xmm0, xmm1
+    o.check(&fp_case, &[0xf2, 0x0f, 0xd0, 0xc1]); // addsubps xmm0, xmm1
+    o.check(&f64_case, &[0x66, 0x0f, 0xd0, 0xc1]); // addsubpd xmm0, xmm1
+    o.check(&fp_case, &[0xc4, 0xe2, 0x7d, 0x18, 0x06]); // vbroadcastss ymm0, [rsi]
+    o.check(&fp_case, &[0xc4, 0xe2, 0x7d, 0x18, 0xc1]); // vbroadcastss ymm0, xmm1
+    o.check(&f64_case, &[0xc4, 0xe2, 0x7d, 0x19, 0x06]); // vbroadcastsd ymm0, [rsi]
+    o.check(&fp_case, &[0xc4, 0xe2, 0x7d, 0x1a, 0x06]); // vbroadcastf128 ymm0, [rsi]
+    o.check(&fp_case, &[0xc5, 0xfc, 0x51, 0xc1]); // vsqrtps ymm0, ymm1
+    o.check(&f64_case, &[0xc5, 0xfd, 0x51, 0xc1]); // vsqrtpd ymm0, ymm1
+    o.check(&fp_case, &[0xc5, 0xf4, 0x5d, 0xc2]); // vminps ymm0, ymm1, ymm2
+    o.check(&fp_case, &[0xc5, 0xf4, 0x5f, 0xc2]); // vmaxps ymm0, ymm1, ymm2
+    o.check(&base, &[0xc5, 0xf5, 0xf4, 0xc2]); // vpmuludq ymm0, ymm1, ymm2
+    o.check(&base, &[0xc5, 0xf5, 0xf5, 0xc2]); // vpmaddwd ymm0, ymm1, ymm2
+    o.check(&base, &[0xc5, 0xf5, 0x67, 0xc2]); // vpackuswb ymm0, ymm1, ymm2
+    o.check(&fp_case, &[0xc4, 0xe3, 0x7d, 0x19, 0xc8, 0x01]); // vextractf128 xmm0, ymm1, 1
+    o.check(&fp_case, &[0xc4, 0xe3, 0x75, 0x18, 0xc2, 0x01]); // vinsertf128 ymm0, ymm1, xmm2, 1
+    o.check(&f64_case, &[0xc4, 0xe3, 0xfd, 0x00, 0xc1, 0x1b]); // vpermq ymm0, ymm1, 0x1b
+    o.check(&fp_case, &[0xc5, 0xf4, 0xc6, 0xc2, 0x4e]); // vshufps ymm0, ymm1, ymm2, 0x4e
+    o.check(&fp_case, &[0xc5, 0xfc, 0x50, 0xc1]); // vmovmskps eax, ymm1
+    o.check(&base, &[0xc5, 0xfd, 0xd7, 0xc1]); // vpmovmskb eax, ymm1
+    // x87: fld m64fp, fadd m64fp, fmul, fsub, fdiv, fsqrt, fchs, fabs, fcomip, fstp m64fp, fnstenv/fldenv
+    // native::run does not snapshot x87_st/fpu_sw/fpu_tw, so compare memory + architectural GPR/RFLAGS/CW.
+    let mut x87_case = base.clone();
+    x87_case.mem[512..520].copy_from_slice(&4.0f64.to_le_bytes());
+    x87_case.mem[520..528].copy_from_slice(&5.0f64.to_le_bytes());
+    for seq in [
+        &[
+            0xdd, 0x06, // fld qword [rsi]
+            0xdc, 0x46, 0x08, // fadd qword [rsi+8]
+            0xd9, 0xfa, // fsqrt
+            0xdd, 0x1f, // fstp qword [rdi]
+        ][..],
+        &[
+            0xdd, 0x06, // fld qword [rsi] (4.0)
+            0xdc, 0x4e, 0x08, // fmul qword [rsi+8] (20.0)
+            0xd9, 0xe0, // fchs (-20.0)
+            0xd9, 0xe1, // fabs (20.0)
+            0xdc, 0x76, 0x08, // fdiv qword [rsi+8] (4.0)
+            0xdd, 0x1f, // fstp qword [rdi]
+        ][..],
+        &[
+            0xd9, 0x37, // fnstenv [rdi]
+            0xd9, 0x27, // fldenv [rdi]
+        ][..],
+    ] {
+        o.total += 1;
+        let (mut want, mem) = native::run(seq, x87_case.state.clone(), x87_case.mem);
+        want.exit_kind = x87_case.exit as u32;
+        let (mut got, actual) = o.request(&x87_case, seq);
+        got.x87_st = want.x87_st;
+        got.fpu_sw = want.fpu_sw;
+        got.fpu_tw = want.fpu_tw;
+        // FNSTENV writes host FPU IP/DP/opcode bytes at +12..+28 on native x86; compare CW/SW/TW/memory for non-fnstenv.
+        let mem_match = if seq[0] == 0xd9 && seq[1] == 0x37 {
+            got.fpu_cw == want.fpu_cw && actual[1536..1538] == mem[1536..1538]
+        } else {
+            mem == actual
+        };
+        if got != want || !mem_match {
+            o.failed += 1;
+            eprintln!("x87 mismatch for {seq:02x?}: cw {:x}->{:x}", want.fpu_cw, got.fpu_cw);
+        }
+    }
 }

@@ -165,7 +165,7 @@ impl Asm {
         match m {
             // Cache hints are non-faulting and have no architectural result.
             Prefetchw | Prefetchnta | Prefetcht0 | Prefetcht1 | Prefetcht2 => {}
-            Nop | Fnop | Endbr64 | Endbr32 => {}
+            Nop | Fnop | Wait | Endbr64 | Endbr32 => {}
             Stmxcsr | Fnstcw => {
                 let (offset, bits) = if m == Stmxcsr {
                     (off::MXCSR, 32)
@@ -378,7 +378,11 @@ impl Asm {
             Div | Idiv => self.divide(i, w)?,
             Sal | Shl | Shr | Sar | Rol | Ror | Shld | Shrd => self.shift(i, w)?,
             Bt | Bts | Btr | Btc | Bsf | Bsr | Tzcnt | Lzcnt | Popcnt => self.bit_op(i, w)?,
-            _ => self.simd(i)?,
+            _ => {
+                if self.x87(i).is_err() {
+                    self.simd(i)?;
+                }
+            }
         }
         Ok(None)
     }

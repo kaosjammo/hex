@@ -141,6 +141,7 @@ pub mod offsets {
     pub const EXIT_AUX: usize = offset_of!(GuestState, exit_aux);
     pub const FPU_CW: usize = offset_of!(GuestState, fpu_cw);
     pub const FPU_SW: usize = offset_of!(GuestState, fpu_sw);
+    pub const FPU_TW: usize = offset_of!(GuestState, fpu_tw);
     pub const XMM: usize = offset_of!(GuestState, xmm);
     pub const YMM_HI: usize = offset_of!(GuestState, ymm_hi);
     pub const X87_ST: usize = offset_of!(GuestState, x87_st);
