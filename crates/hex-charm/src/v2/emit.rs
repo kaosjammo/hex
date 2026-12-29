@@ -1683,6 +1683,38 @@ pub(super) fn try_fuse_simd_pair(
         a.emit(word);
         return true;
     }
+    if ctx.fast_fp
+        && matches!(m0, Movdqa | Movdqu | Movaps | Movapd | Movups | Movupd)
+        && matches!(
+            m1,
+            Addss | Subss | Mulss | Divss | Addsd | Subsd | Mulsd | Divsd
+        )
+        && i0.op0_kind() == OpKind::Register
+        && i0.op1_kind() == OpKind::Register
+        && i1.op0_kind() == OpKind::Register
+        && i1.op1_kind() == OpKind::Register
+        && i0.op0_register().number() >= 14
+        && i1.op0_register() == i0.op0_register()
+        && i1.op1_register() != i0.op0_register()
+        && let (Some(s), Some(m)) = (xmm_host(i0.op1_register()), xmm_host(i1.op1_register()))
+    {
+        let double = matches!(m1, Addsd | Subsd | Mulsd | Divsd);
+        let d_num = i0.op0_register().number();
+        let hi_dead = (ctx.xmm_hi_dead & (1u16 << d_num)) != 0;
+        if hi_dead {
+            let ty = u32::from(double) << 22;
+            let op = match m1 {
+                Addss | Addsd => 0x1e20_2800 | ty,
+                Subss | Subsd => 0x1e20_3800 | ty,
+                Mulss | Mulsd => 0x1e20_0800 | ty,
+                Divss | Divsd => 0x1e20_1800 | ty,
+                _ => unreachable!(),
+            };
+            a.emit(op | (m << 16) | (s << 5) | 15);
+            a.vstr_uimm(15, 17, off::xmm(d_num), if double { 64 } else { 32 });
+            return true;
+        }
+    }
     false
 }
 
@@ -4747,9 +4779,8 @@ fn emit_simd_fast(
             let unary = matches!(m, Sqrtss | Sqrtsd);
             let zero_hi = xmm_hi_zero[d_num] >= need_z || (ctx.xmm_hi_dead & (1u16 << d_num)) != 0;
             let Some(d) = xmm_host(i.op0_register()) else {
-                // Spilled XMM14/XMM15 destination: load into v15, compute, store back (0 SPELL fallback!).
-                if !zero_hi || !unary {
-                    a.vldr_uimm(15, 17, off::xmm(d_num), 128);
+                if !unary {
+                    a.vldr_uimm(15, 17, off::xmm(d_num), w);
                 }
                 let op = match m {
                     Addss | Addsd => 0x1e20_2800 | ty | (s << 16) | (15 << 5) | 15,
@@ -4760,13 +4791,8 @@ fn emit_simd_fast(
                     _ => unreachable!(),
                 };
                 if ctx.fast_fp {
-                    if zero_hi {
-                        a.emit(op);
-                        a.vstr_uimm(15, 17, off::xmm(d_num), 128);
-                    } else {
-                        a.emit(op);
-                        a.vstr_uimm(15, 17, off::xmm(d_num), w);
-                    }
+                    a.emit(op);
+                    a.vstr_uimm(15, 17, off::xmm(d_num), if zero_hi { 128 } else { w });
                     return Outcome::keep();
                 }
                 return Outcome::UNHANDLED;
@@ -6106,4 +6132,286 @@ fn emit_x87_fast(a: &mut Asm, i: &I, ctx: EmitCtx) -> Outcome {
         }
         _ => Outcome::UNHANDLED,
     }
+}
+
+pub(super) fn try_fuse_x87_chain(
+    a: &mut Asm,
+    insns: &[I],
+    k: usize,
+    fall_idx: &[Option<usize>],
+    can_fuse: impl Fn(usize) -> bool,
+    ctx: EmitCtx,
+) -> usize {
+    if !ctx.fast_fp {
+        return 0;
+    }
+    let mut stack = [0u32; 2];
+    let mut depth: usize = 0;
+    let mut needs_rm = false;
+    let mut saw_fp = false;
+    let mut end_step: Option<usize> = None;
+    let mut lead_loads: usize = 0;
+
+    let alloc_reg = |st: &[u32; 2], d: usize| -> u32 {
+        if d == 0 {
+            14
+        } else if st[0] == 14 {
+            15
+        } else {
+            14
+        }
+    };
+
+    for step in 0..16 {
+        let idx = k + step;
+        if idx >= insns.len() {
+            break;
+        }
+        if step > 0 && (fall_idx[idx - 1] != Some(idx) || !can_fuse(idx)) {
+            break;
+        }
+        let i = &insns[idx];
+        let m = i.mnemonic();
+        match m {
+            Fld => {
+                if depth >= 2 {
+                    break;
+                }
+                if i.op0_kind() == OpKind::Memory {
+                    let sz = i.memory_size().size();
+                    if saw_fp || (sz != 4 && sz != 8) {
+                        break;
+                    }
+                    lead_loads += 1;
+                } else if let Some(st_i) = x87_st_idx(i.op0_register()) {
+                    if (st_i as usize) >= depth {
+                        break;
+                    }
+                    saw_fp = true;
+                } else {
+                    break;
+                }
+                stack[depth] = alloc_reg(&stack, depth);
+                depth += 1;
+            }
+            Fldz | Fld1 => {
+                if depth >= 2 {
+                    break;
+                }
+                stack[depth] = alloc_reg(&stack, depth);
+                depth += 1;
+                saw_fp = true;
+            }
+            Fchs | Fabs | Fsqrt => {
+                if depth == 0 {
+                    break;
+                }
+                if m == Fsqrt {
+                    needs_rm = true;
+                }
+                saw_fp = true;
+            }
+            Fxch => {
+                let st_i = if i.op_count() == 0 {
+                    1
+                } else if i.op_count() >= 2 {
+                    let Some(idx) = x87_st_idx(i.op1_register()) else {
+                        break;
+                    };
+                    idx
+                } else {
+                    let Some(idx) = x87_st_idx(i.op0_register()) else {
+                        break;
+                    };
+                    idx
+                };
+                if st_i > 1 || (st_i == 1 && depth < 2) {
+                    break;
+                }
+                if st_i == 1 {
+                    stack.swap(0, 1);
+                }
+                saw_fp = true;
+            }
+            Fadd | Faddp | Fsub | Fsubp | Fsubr | Fsubrp | Fmul | Fmulp | Fdiv | Fdivp | Fdivr
+            | Fdivrp => {
+                if i.op0_kind() == OpKind::Memory {
+                    break;
+                }
+                let pop = matches!(m, Faddp | Fsubp | Fsubrp | Fmulp | Fdivp | Fdivrp);
+                let dst_st = if i.op_count() == 0 {
+                    1
+                } else {
+                    let Some(idx) = x87_st_idx(i.op0_register()) else {
+                        break;
+                    };
+                    idx
+                };
+                let src_st = if i.op_count() >= 2 {
+                    let Some(idx) = x87_st_idx(i.op1_register()) else {
+                        break;
+                    };
+                    idx
+                } else {
+                    0
+                };
+                if (dst_st as usize) >= depth || (src_st as usize) >= depth {
+                    break;
+                }
+                if pop && (depth < 2 || dst_st != 1 || src_st != 0) {
+                    break;
+                }
+                needs_rm = true;
+                saw_fp = true;
+                if pop {
+                    depth -= 1;
+                }
+            }
+            Fstp => {
+                if i.op0_kind() != OpKind::Memory || depth != 1 {
+                    break;
+                }
+                let sz = i.memory_size().size();
+                if sz != 4 && sz != 8 {
+                    break;
+                }
+                if sz == 4 {
+                    needs_rm = true;
+                }
+                if step >= 1 {
+                    end_step = Some(step + 1);
+                }
+                break;
+            }
+            _ => break,
+        }
+    }
+    let Some(consumed) = end_step else {
+        return 0;
+    };
+
+    stack = [0u32; 2];
+    depth = 0;
+    let mut rm_active = false;
+
+    for step in 0..consumed {
+        let i = &insns[k + step];
+        let m = i.mnemonic();
+        if step == lead_loads && needs_rm && !rm_active {
+            a.ldr_uimm(T2, 17, off::FPU_CW, 16);
+            a.bits(T2, T2, 10, 2);
+            a.ldr_uimm(T3, 17, off::MXCSR, 32);
+            a.emit(0x4a40_352a); // eor w10, w9, w10, lsr #13
+            a.bits(T3, T3, 0, 2);
+            let skip_set = a.cbz(T3, 32);
+            a.emit(0xd53b_4400 | T0); // mrs x6, fpcr
+            a.mov(T1, T0);
+            a.insert(T1, T2, 22, 2);
+            a.emit(0xd51b_4400 | T1); // msr fpcr, x7
+            a.patch(skip_set);
+            rm_active = true;
+        }
+        match m {
+            Fld => {
+                let reg = alloc_reg(&stack, depth);
+                if i.op0_kind() == OpKind::Memory {
+                    let sz = i.memory_size().size();
+                    let addr = mem_addr(a, i, (sz * 8) as u32, EmitCtx { ea: EaCache::None, ..ctx });
+                    emit_vload(a, reg, addr, (sz * 8) as u32, is_ordered_mem(i, ctx), ctx);
+                    if sz == 4 {
+                        a.emit(0x1e22_c000 | (reg << 5) | reg);
+                    }
+                } else {
+                    let st_i = x87_st_idx(i.op0_register()).unwrap() as usize;
+                    let src = stack[depth - 1 - st_i];
+                    a.emit(0x1e60_4000 | (src << 5) | reg);
+                }
+                stack[depth] = reg;
+                depth += 1;
+            }
+            Fldz | Fld1 => {
+                let reg = alloc_reg(&stack, depth);
+                if m == Fldz {
+                    a.emit(0x9e67_03e0 | reg);
+                } else {
+                    a.emit(0x1e6e_1000 | reg);
+                }
+                stack[depth] = reg;
+                depth += 1;
+            }
+            Fchs | Fabs | Fsqrt => {
+                let top = stack[depth - 1];
+                let opc = match m {
+                    Fchs => 0x1e61_4000,
+                    Fabs => 0x1e60_c000,
+                    Fsqrt => 0x1e61_c000,
+                    _ => unreachable!(),
+                };
+                a.emit(opc | (top << 5) | top);
+            }
+            Fxch => {
+                let st_i = if i.op_count() == 0 {
+                    1
+                } else if i.op_count() >= 2 {
+                    x87_st_idx(i.op1_register()).unwrap()
+                } else {
+                    x87_st_idx(i.op0_register()).unwrap()
+                };
+                if st_i == 1 {
+                    stack.swap(0, 1);
+                }
+            }
+            Fadd | Faddp | Fsub | Fsubp | Fsubr | Fsubrp | Fmul | Fmulp | Fdiv | Fdivp | Fdivr
+            | Fdivrp => {
+                let pop = matches!(m, Faddp | Fsubp | Fsubrp | Fmulp | Fdivp | Fdivrp);
+                let is_rev = matches!(m, Fsubr | Fsubrp | Fdivr | Fdivrp);
+                let dst_st = if i.op_count() == 0 {
+                    1
+                } else {
+                    x87_st_idx(i.op0_register()).unwrap()
+                } as usize;
+                let src_st = if i.op_count() >= 2 {
+                    x87_st_idx(i.op1_register()).unwrap()
+                } else {
+                    0
+                } as usize;
+                let d_reg = stack[depth - 1 - dst_st];
+                let s_reg = stack[depth - 1 - src_st];
+                let (rn, rm) = if is_rev { (s_reg, d_reg) } else { (d_reg, s_reg) };
+                let opc = match m {
+                    Fadd | Faddp => 0x1e60_2800u32,
+                    Fsub | Fsubp | Fsubr | Fsubrp => 0x1e60_3800,
+                    Fmul | Fmulp => 0x1e60_0800,
+                    Fdiv | Fdivp | Fdivr | Fdivrp => 0x1e60_1800,
+                    _ => unreachable!(),
+                };
+                a.emit(opc | (rm << 16) | (rn << 5) | d_reg);
+                if pop {
+                    depth -= 1;
+                }
+            }
+            Fstp => {
+                let sz = i.memory_size().size();
+                let top = stack[0];
+                if sz == 4 {
+                    a.emit(0x1e62_4000 | (top << 5) | top);
+                }
+                if rm_active {
+                    let skip_restore = a.cbz(T3, 32);
+                    a.emit(0xd51b_4400 | T0);
+                    a.patch(skip_restore);
+                    rm_active = false;
+                }
+                let addr = mem_addr(a, i, (sz * 8) as u32, EmitCtx { ea: EaCache::None, ..ctx });
+                emit_vstore(a, top, addr, (sz * 8) as u32, is_ordered_mem(i, ctx), ctx);
+            }
+            _ => unreachable!(),
+        }
+    }
+    if rm_active {
+        let skip_restore = a.cbz(T3, 32);
+        a.emit(0xd51b_4400 | T0);
+        a.patch(skip_restore);
+    }
+    consumed
 }

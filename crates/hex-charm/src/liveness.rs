@@ -787,6 +787,111 @@ pub(crate) fn analyse_v2(
         }
         faults_arr[k] = may_fault(i);
     }
+    // Eliminate spurious `may_fault` on plain `[rsp + disp]` accesses strictly bracketed
+    // by earlier dominating `[rsp + lo..hi)` accesses (< 4096 B span) in the same block.
+    // Two endpoints within 4096 B cover every intermediate byte on at most two proven pages.
+    {
+        use iced_x86::{FlowControl, Register as Reg};
+        let mut r_lo: i64 = 0;
+        let mut r_hi: i64 = 0;
+        let mut w_lo: i64 = 0;
+        let mut w_hi: i64 = 0;
+        for (k, i) in t.insns.iter().enumerate() {
+            if k > 0 && !linear && unique_pred[k] != Some((k as u16 - 1, false)) {
+                r_lo = 0;
+                r_hi = 0;
+                w_lo = 0;
+                w_hi = 0;
+            }
+            let m = i.mnemonic();
+            let plain_rsp = faults_arr[k]
+                && i.memory_base() == Reg::RSP
+                && i.memory_index() == Reg::None
+                && i.segment_prefix() == Reg::None
+                && !i.is_stack_instruction()
+                && !i.is_string_instruction()
+                && !i.has_lock_prefix()
+                && !matches!(
+                    m,
+                    Div | Idiv | Movaps | Movapd | Movdqa | Vmovaps | Vmovapd | Vmovdqa
+                        | Movntdq | Movntps | Movntpd | Movnti
+                );
+            if plain_rsp {
+                let sz = i.memory_size().size() as i64;
+                let disp = i.memory_displacement64() as i64;
+                if (1..=16).contains(&sz) && (-32768..=32768).contains(&disp) {
+                    let end = disp + sz;
+                    let is_write = i.op0_kind() == OpKind::Memory
+                        && !matches!(
+                            m,
+                            Cmp | Test | Bt | Fld | Fadd | Fsub | Fsubr | Fmul | Fdiv | Fdivr
+                                | Fcom | Fcomp | Ficom | Ficomp | Prefetcht0 | Prefetcht1
+                                | Prefetcht2 | Prefetchnta | Prefetchw
+                        );
+                    if is_write {
+                        if w_lo < w_hi && disp >= w_lo && end <= w_hi {
+                            faults_arr[k] = false;
+                        } else if w_lo == w_hi {
+                            w_lo = disp;
+                            w_hi = end;
+                        } else {
+                            let nlo = w_lo.min(disp);
+                            let nhi = w_hi.max(end);
+                            if nhi - nlo <= 4096 {
+                                w_lo = nlo;
+                                w_hi = nhi;
+                            }
+                        }
+                        if r_lo == r_hi {
+                            r_lo = disp;
+                            r_hi = end;
+                        } else {
+                            let nlo = r_lo.min(disp);
+                            let nhi = r_hi.max(end);
+                            if nhi - nlo <= 4096 {
+                                r_lo = nlo;
+                                r_hi = nhi;
+                            }
+                        }
+                    } else {
+                        if (r_lo < r_hi && disp >= r_lo && end <= r_hi)
+                            || (w_lo < w_hi && disp >= w_lo && end <= w_hi)
+                        {
+                            faults_arr[k] = false;
+                        } else if r_lo == r_hi {
+                            r_lo = disp;
+                            r_hi = end;
+                        } else {
+                            let nlo = r_lo.min(disp);
+                            let nhi = r_hi.max(end);
+                            if nhi - nlo <= 4096 {
+                                r_lo = nlo;
+                                r_hi = nhi;
+                            }
+                        }
+                    }
+                }
+            }
+            let touches_rsp = i.is_stack_instruction()
+                || (i.op0_kind() == OpKind::Register
+                    && i.op0_register().is_gpr()
+                    && i.op0_register().full_register() == Reg::RSP
+                    && !matches!(m, Cmp | Test | Bt))
+                || (m == Xchg
+                    && i.op1_kind() == OpKind::Register
+                    && i.op1_register().is_gpr()
+                    && i.op1_register().full_register() == Reg::RSP);
+            if touches_rsp
+                || i.flow_control() != FlowControl::Next
+                || t.unsupported == Some(i.ip())
+            {
+                r_lo = 0;
+                r_hi = 0;
+                w_lo = 0;
+                w_hi = 0;
+            }
+        }
+    }
     let mut has_cpsr_recipe = false;
     let mut has_any_recipe = false;
     let mut has_exit_recipe = false;

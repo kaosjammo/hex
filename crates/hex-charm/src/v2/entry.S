@@ -61,9 +61,9 @@
     adr x9, hex_v2_exit
     mov x10, sp
     stp x9, x10, [x16, #-0x48]
-    // Align sp down to 2 KiB boundary minus 16 -> sp & 0x7ff == 0x7f0 (bit 10 == 1).
-    // Up to 64 RAS pushes (1024 B) keep bit 10 == 1; depth 64 flips bit 10 -> 0.
-    and x10, x10, #-2048
+    // Align sp down to 4 KiB boundary minus 16 -> sp & 0xfff == 0xff0 (bit 11 == 1).
+    // Up to 128 RAS pushes (2048 B) keep bit 11 == 1; depth 128 flips bit 11 -> 0.
+    and x10, x10, #-4096
     sub sp, x10, #16
     mov x9, sp
     adr x10, hex_v2_ras_mismatch

@@ -159,10 +159,14 @@ pub fn compile_ec_stub(target_f: u64, entry_thunk: u64) -> Vec<u32> {
     a.emit(0x92000000 | align_enc | (15 << 5) | 7); // and x7, x15, #-16
     a.ldr_uimm(11, 18, 0x1788, 64); // ldr x11, [x18, #0x1788] (CHPE_V2_CPU_AREA_INFO*)
     a.str_uimm(ZR, 11, 0, 8); // strb wzr, [x11] (InSimulation = 0)
-    a.imm(9, target_f); // x9 = native EC function body
-    a.imm(16, entry_thunk); // x16 = native EC entry thunk
+    a.emit(0x5800_0089); // ldr x9, .+16 (target_f)
+    a.emit(0x5800_00b0); // ldr x16, .+20 (entry_thunk)
     a.emit(0x910000ff); // mov sp, x7 (add sp, x7, #0)
     a.emit(0xd61f0200); // br x16
+    a.emit(target_f as u32);
+    a.emit((target_f >> 32) as u32);
+    a.emit(entry_thunk as u32);
+    a.emit((entry_thunk >> 32) as u32);
     a.code
 }
 
@@ -1775,7 +1779,7 @@ pub fn compile_trace_into_scratch(
             if ibc {
                 if !ras_checked {
                     a.emit(0x9100_03e9); // mov x9, sp
-                    let tbz_at = a.tbz(9, 10);
+                    let tbz_at = a.tbz(9, 11);
                     cold_ras_full.push((tbz_at, a.pos()));
                     ras_checked = true;
                 }
@@ -1884,7 +1888,7 @@ pub fn compile_trace_into_scratch(
                     if ibc {
                         if !ras_checked {
                             a.emit(0x9100_03e9); // mov x9, sp
-                            let tbz_at = a.tbz(9, 10);
+                            let tbz_at = a.tbz(9, 11);
                             cold_ras_full.push((tbz_at, a.pos()));
                             ras_checked = true;
                         }
@@ -1972,7 +1976,7 @@ pub fn compile_trace_into_scratch(
                 cold_ibc_call.push((way0_miss, blr_entry));
                 if !ras_checked {
                     a.emit(0x9100_03e9); // mov x9, sp
-                    let tbz_at = a.tbz(9, 10);
+                    let tbz_at = a.tbz(9, 11);
                     cold_ras_full.push((tbz_at, a.pos()));
                     ras_checked = true;
                 }
@@ -2329,6 +2333,45 @@ pub fn compile_trace_into_scratch(
                 insn_map.push(((start * 4) as u32, i.ip(), i.len() as u8));
             }
             emitted_map = true;
+            for step in 1..consumed {
+                let ni = &t.insns[k + step];
+                offsets[k + step] = a.pos();
+                guest_len += ni.len();
+                match guest_ranges.last_mut() {
+                    Some((ip, n)) if ip.wrapping_add(*n as u64) == ni.ip() => *n += ni.len(),
+                    _ => guest_ranges.push((ni.ip(), ni.len())),
+                }
+            }
+            let last = &t.insns[k + consumed - 1];
+            k += consumed - 1;
+            fall = Some(last.next_ip());
+        } else if !cfg.strict_fp_nan
+            && k + 1 < t.insns.len()
+            && matches!(i.mnemonic(), Fld | Fldz | Fld1)
+            && let consumed @ 2.. = emit::try_fuse_x87_chain(
+                &mut a,
+                &t.insns,
+                k,
+                &t.fall_idx,
+                |idx| {
+                    (linear || !joins[idx])
+                        && !publish_alt[idx]
+                        && t.leaf_entry_push[idx].is_none()
+                        && t.inlined_ret[idx].is_none()
+                        && t.unsupported != Some(t.insns[idx].ip())
+                },
+                emit_ctx,
+            )
+        {
+            if a.pos() != start {
+                insn_map.push(((start * 4) as u32, i.ip(), i.len() as u8));
+                if recipe.op != FlagOp::None && can_fault(i) {
+                    flag_recipes.push(((start * 4) as u32, recipe));
+                }
+            }
+            emitted_map = true;
+            ea_cache = emit::EaCache::None;
+            mem_cache.clear();
             for step in 1..consumed {
                 let ni = &t.insns[k + step];
                 offsets[k + step] = a.pos();
@@ -2829,10 +2872,16 @@ fn xmm_hi_use_kill(i: &iced_x86::Instruction) -> (u16, u16) {
                 | Cvtps2pd | Cvtpd2ps | Movddup | Movshdup | Movsldup
         ) {
             kills |= bit;
+        } else if matches!(m, Shufps | Shufpd) {
+            kills |= bit;
+            let imm = i.immediate8();
+            if !(m == Shufps && imm == 0x00) && !(m == Shufpd && imm == 0x00) {
+                reads |= bit;
+            }
         } else if matches!(
             m,
             Addps | Subps | Mulps | Divps | Addpd | Subpd | Mulpd | Divpd | Minps | Maxps
-                | Minpd | Maxpd | Cmpps | Cmppd | Shufps | Shufpd | Xorps | Xorpd | Pxor | Por
+                | Minpd | Maxpd | Cmpps | Cmppd | Xorps | Xorpd | Pxor | Por
                 | Orps | Orpd | Pand | Andps | Andpd | Pandn | Andnps | Andnpd | Paddb | Paddw
                 | Paddd | Paddq | Psubb | Psubw | Psubd | Psubq | Pmullw | Pmuludq | Pmaddwd
                 | Packuswb | Packsswb | Packssdw | Unpcklps | Unpckhps | Unpcklpd | Unpckhpd
@@ -2845,12 +2894,14 @@ fn xmm_hi_use_kill(i: &iced_x86::Instruction) -> (u16, u16) {
             reads |= bit;
         }
     }
+    let shuf_lo0 = (m == Shufps || m == Shufpd) && i.immediate8() == 0x00;
     for op in 1..i.op_count() {
         if i.op_kind(op) == OpKind::Register
             && (i.op_register(op).is_xmm() || i.op_register(op).is_ymm())
             && !is_scalar_ss
             && !is_scalar_sd
             && !is_scalar_mov
+            && !shuf_lo0
         {
             reads |= 1u16 << i.op_register(op).number();
         }
