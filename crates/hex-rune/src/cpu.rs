@@ -27,6 +27,10 @@ impl HostArm64Features {
     pub fn has_crc32(self) -> bool {
         self.0.is_some_and(|b| b & (1u64 << 31) != 0)
     }
+    #[allow(dead_code)]
+    pub fn has_crypto(self) -> bool {
+        self.0.is_some_and(|b| b & (1u64 << 30) != 0)
+    }
 }
 
 #[cfg(target_arch = "arm64ec")]

@@ -10,9 +10,9 @@
 //!   packed integer/FP 3-operand ALU, `VPSHUFB`/`VPSHUFD`/`VPBROADCAST*`, shifts,
 //!   and single-rounding `VFMADD*`/`VFMSUB*`/`VFNMADD*`/`VFNMSUB*`)
 use super::emit::{
-    Addr, EA, EmitCtx, Nzcv, Outcome, T0, T1, T2, T3, emit_clear_lazy, emit_load, emit_store,
-    emit_store_lazy_logic, emit_vload, emit_vstore, gpr, is_high_byte, is_ordered_mem, mem_addr,
-    read_gpr_zext, xmm_host,
+    Addr, EA, EaCache, EmitCtx, Nzcv, Outcome, T0, T1, T2, T3, emit_clear_lazy, emit_load,
+    emit_store, emit_store_lazy_logic, emit_vload, emit_vstore, gpr, is_high_byte, is_ordered_mem,
+    mem_addr, read_gpr_zext, xmm_host,
 };
 use hex_spell::{
     arm64::{Asm, EQ, HS, LO, NE, ZR},
@@ -1104,7 +1104,15 @@ fn load_avx_lane(a: &mut Asm, i: &I, op: u32, hi: bool, scratch: u32, ctx: EmitC
         a.vldr_uimm(scratch, 17, o, 128);
         scratch
     } else {
-        let addr = mem_addr(a, i, 128, ctx);
+        let mem_ctx = if hi {
+            EmitCtx {
+                ea: EaCache::None,
+                ..ctx
+            }
+        } else {
+            ctx
+        };
+        let addr = mem_addr(a, i, 128, mem_ctx);
         let ord = is_ordered_mem(i, ctx);
         if !hi {
             emit_vload(a, scratch, addr, 128, ord, ctx);
@@ -1277,7 +1285,15 @@ fn emit_avx(
                         }
                     }
                     _ => {
-                        let a2 = mem_addr(a, i, 128, ctx);
+                        let a2 = mem_addr(
+                            a,
+                            i,
+                            128,
+                            EmitCtx {
+                                ea: EaCache::None,
+                                ..ctx
+                            },
+                        );
                         let base = match a2 {
                             Addr::Base(b) => b,
                             Addr::UImm12 { base, off: o } => {

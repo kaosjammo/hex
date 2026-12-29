@@ -37,6 +37,10 @@ pub struct CharmConfig {
     pub has_lse2: bool,
     /// Host supports Armv8.0-A CRC32 instructions (CRC32CB/H/W/X).
     pub has_crc32: bool,
+    /// Host supports Armv8.0-A Crypto extensions (AES + PMULL).
+    pub has_crypto: bool,
+    /// Preserve exact x86 -qNaN sign/payload bits on FP ops (true for OMEN/tests; false in runtime fast-FP).
+    pub strict_fp_nan: bool,
     /// On Windows ARM64EC, x18 holds GuestState.gs_base (TEB).
     pub gs_is_x18: bool,
     pub max_trace_blocks: usize,
@@ -60,6 +64,8 @@ impl Default for CharmConfig {
             has_lse: false,
             has_lse2: false,
             has_crc32: false,
+            has_crypto: false,
+            strict_fp_nan: true,
             gs_is_x18: false,
             max_trace_blocks: 8,
             max_trace_insns: 128,

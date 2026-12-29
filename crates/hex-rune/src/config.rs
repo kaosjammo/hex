@@ -13,6 +13,7 @@ pub struct Config {
     pub profile: bool,
     #[allow(dead_code)]
     pub strict_tso: bool,
+    pub strict_fp_nan: bool,
     pub host_arm64_features: crate::cpu::HostArm64Features,
     pub charm: hex_charm::CharmConfig,
     pub mb: usize,
@@ -35,6 +36,7 @@ impl Config {
             cache: true,
             profile: false,
             strict_tso: false,
+            strict_fp_nan: false,
             host_arm64_features,
             charm: Default::default(),
             mb: 64,
@@ -76,6 +78,8 @@ pub(crate) fn apply_engine<'a>(
             v2.charm.has_lse = cfg.host_arm64_features.has_lse();
             v2.charm.has_lse2 = cfg.host_arm64_features.has_lse2();
             v2.charm.has_crc32 = cfg.host_arm64_features.has_crc32();
+            v2.charm.has_crypto = cfg.host_arm64_features.has_crypto();
+            v2.charm.strict_fp_nan = cfg.strict_fp_nan;
             v2.charm.gs_is_x18 = gs_is_x18;
             v2.charm.escape_tso = true;
             v2.charm.max_trace_blocks = 16;
@@ -165,6 +169,10 @@ pub fn init() {
                 "HEX_STRICT_TSO" => {
                     v2.strict_tso = flag;
                     cfg.strict_tso = flag;
+                }
+                "HEX_STRICT_NAN" => {
+                    v2.strict_fp_nan = flag;
+                    cfg.strict_fp_nan = flag;
                 }
                 "HEX_V2_DIAG_UNSAFE_NO_BARRIERS" => v2.charm.v2_diag_no_barriers = flag,
                 "HEX_V2_CHAIN" => v2.chain = flag,

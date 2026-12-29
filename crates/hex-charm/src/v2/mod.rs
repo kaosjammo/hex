@@ -766,7 +766,40 @@ fn update_ea_cache(
             *ea = emit::EaCache::None;
             return;
         }
-    } else if i.op0_kind() == OpKind::Memory || i.op1_kind() == OpKind::Memory {
+    } else if matches!(
+        m,
+        Fld | Fldz
+            | Fld1
+            | Fst
+            | Fstp
+            | Fadd
+            | Faddp
+            | Fsub
+            | Fsubp
+            | Fsubr
+            | Fsubrp
+            | Fmul
+            | Fmulp
+            | Fdiv
+            | Fdivp
+            | Fdivr
+            | Fdivrp
+            | Fsqrt
+            | Fchs
+            | Fabs
+            | Fxch
+    ) {
+        *ea = emit::EaCache::None;
+        return;
+    } else if (0..i.op_count()).any(|op| i.op_kind(op) == OpKind::Memory) {
+        let is_ymm_mem = i.memory_size().size() >= 32
+            || (0..i.op_count()).any(|op| {
+                i.op_kind(op) == OpKind::Register && i.op_register(op).is_ymm()
+            });
+        if is_ymm_mem {
+            *ea = emit::EaCache::None;
+            return;
+        }
         let seg = i.segment_prefix();
         if i.is_ip_rel_memory_operand() {
             if seg == R::None && !matches!(m, Bt | Bts | Btr | Btc) {
@@ -1591,8 +1624,9 @@ pub fn compile_trace_into_scratch(
             use_lrcpc2,
             has_lse: cfg.has_lse && !unaligned_site,
             has_crc32: cfg.has_crc32,
+            has_crypto: cfg.has_crypto,
             gs_is_x18: cfg.gs_is_x18,
-            fast_fp: has_back_edge,
+            fast_fp: !cfg.strict_fp_nan || has_back_edge,
             img_anchor: cfg.img_anchor,
             ea: if may_flush_before_mem {
                 emit::EaCache::None

@@ -1439,6 +1439,19 @@ fn v2_isa_extensions(o: &mut Oracle) {
             0x75, 0xe4, // jnz -28
         ],
     );
+    // 3-operand AVX2+FMA3 memory sequence verifying EA cache invalidation across op2 memory ops
+    let mut avx_ea = fp_case.clone();
+    avx_ea.state.gpr[1] = avx_ea.state.gpr[7]; // rcx = rdi (dest)
+    avx_ea.state.gpr[2] = avx_ea.state.gpr[6]; // rdx = rsi (src)
+    avx_ea.state.gpr[9] = 0; // r9 = 0
+    o.check(
+        &avx_ea,
+        &[
+            0xc4, 0xa1, 0x7c, 0x29, 0x54, 0x89, 0x20, // vmovaps [rcx+r9*4+0x20], ymm2
+            0xc4, 0xa2, 0x65, 0xb8, 0x4c, 0x8a, 0x40, // vfmadd231ps ymm1, ymm3, [rdx+r9*4+0x40]
+            0xc4, 0xa1, 0x7c, 0x29, 0x4c, 0x89, 0x40, // vmovaps [rcx+r9*4+0x40], ymm1
+        ],
+    );
     // x87: fld m64fp, fadd m64fp, fmul, fsub, fdiv, fsqrt, fchs, fabs, fcomip, fstp m64fp, fnstenv/fldenv
     // native::run does not snapshot x87_st/fpu_sw/fpu_tw, so compare memory + architectural GPR/RFLAGS/CW.
     let mut x87_case = base.clone();
@@ -1457,6 +1470,18 @@ fn v2_isa_extensions(o: &mut Oracle) {
             0xd9, 0xe0, // fchs (-20.0)
             0xd9, 0xe1, // fabs (20.0)
             0xdc, 0x76, 0x08, // fdiv qword [rsi+8] (4.0)
+            0xdd, 0x1f, // fstp qword [rdi]
+        ][..],
+        &[
+            0xdd, 0x06, // fld qword [rsi] (4.0)
+            0xdd, 0x46, 0x08, // fld qword [rsi+8] (5.0)
+            0xde, 0xc1, // faddp st(1), st(0) -> 9.0
+            0xd9, 0xc0, // fld st(0) -> 9.0, 9.0
+            0xde, 0xc9, // fmulp st(1), st(0) -> 81.0
+            0xd9, 0xfa, // fsqrt -> 9.0
+            0xd9, 0xe8, // fld1 -> 1.0, 9.0
+            0xd9, 0xc9, // fxch st(1) -> 9.0, 1.0
+            0xde, 0xe1, // fsubrp st(1), st(0) -> 9.0 - 1.0 = 8.0
             0xdd, 0x1f, // fstp qword [rdi]
         ][..],
         &[
