@@ -1443,6 +1443,62 @@ fn v2_isa_extensions(o: &mut Oracle) {
     o.check(&base, &[0x66, 0x0f, 0x3a, 0x44, 0xc1, 0x10]); // pclmulqdq xmm0, xmm1, 0x10
     o.check(&base, &[0x66, 0x0f, 0x3a, 0x44, 0xc1, 0x11]); // pclmulqdq xmm0, xmm1, 0x11
     o.check(&base, &[0x66, 0x45, 0x0f, 0x38, 0xdc, 0xf7]); // aesenc xmm14, xmm15 (spilled)
+    // Fused AES round chains (PXOR + AESENC* + AESENCLAST, PXOR + AESDEC* + AESDECLAST)
+    o.check(
+        &base,
+        &[
+            0x66, 0x0f, 0xef, 0xc1, // pxor xmm0, xmm1
+            0x66, 0x0f, 0x38, 0xdc, 0xc2, // aesenc xmm0, xmm2
+            0x66, 0x0f, 0x38, 0xdc, 0xc3, // aesenc xmm0, xmm3
+            0x66, 0x0f, 0x38, 0xdd, 0xc4, // aesenclast xmm0, xmm4
+        ],
+    );
+    o.check(
+        &base,
+        &[
+            0x66, 0x0f, 0xef, 0xc1, // pxor xmm0, xmm1
+            0x66, 0x0f, 0x38, 0xde, 0xc2, // aesdec xmm0, xmm2
+            0x66, 0x0f, 0x38, 0xde, 0xc3, // aesdec xmm0, xmm3
+            0x66, 0x0f, 0x38, 0xdf, 0xc4, // aesdeclast xmm0, xmm4
+        ],
+    );
+    // Packed FP <-> int/double conversions & spilled XMM14/15 unpack/shufps
+    o.check(&fp_case, &[0xf3, 0x0f, 0x5b, 0xc1]); // cvttps2dq xmm0, xmm1
+    o.check(&fp_case, &[0x66, 0x0f, 0x5b, 0xc1]); // cvtps2dq xmm0, xmm1
+    o.check(&fp_case, &[0x0f, 0x5a, 0xc1]); // cvtps2pd xmm0, xmm1
+    o.check(&f64_case, &[0x66, 0x0f, 0x5a, 0xc1]); // cvtpd2ps xmm0, xmm1
+    o.check(&base, &[0x66, 0x45, 0x0f, 0x62, 0xf5]); // punpckldq xmm14, xmm13
+    o.check(&base, &[0x66, 0x45, 0x0f, 0x6c, 0xf4]); // punpcklqdq xmm14, xmm12
+    o.check(&fp_case, &[0x45, 0x0f, 0xc6, 0xf7, 0x23]); // shufps xmm14, xmm15, 0x23
+    // SSE4.2 PCMPESTRI / PCMPESTRM / PCMPISTRI / PCMPISTRM across all 4 agg modes & polarities
+    let to_xmm = |b: &[u8; 16]| {
+        [
+            u64::from_le_bytes(b[..8].try_into().unwrap()),
+            u64::from_le_bytes(b[8..].try_into().unwrap()),
+        ]
+    };
+    let mut str_case = base.clone();
+    str_case.state.xmm[0] = to_xmm(b"aeiou\0\0\0\0\0\0\0\0\0\0\0");
+    str_case.state.xmm[1] = to_xmm(b"hello world!\0xyz");
+    str_case.state.xmm[2] = to_xmm(b"azAZ09\0\0\0\0\0\0\0\0\0\0");
+    str_case.state.xmm[3] = to_xmm(b"wor\0\0\0\0\0\0\0\0\0\0\0\0\0");
+    str_case.state.gpr[0] = 5; // eax = len_a
+    str_case.state.gpr[2] = 12; // edx = len_b
+    for imm in [0x00u8, 0x01, 0x08, 0x0c, 0x10, 0x18, 0x30, 0x38, 0x40, 0x48, 0x70] {
+        o.check(&str_case, &[0x66, 0x0f, 0x3a, 0x61, 0xc1, imm]); // pcmpestri xmm0, xmm1, imm
+        o.check(&str_case, &[0x66, 0x0f, 0x3a, 0x60, 0xc1, imm]); // pcmpestrm xmm0, xmm1, imm
+        o.check(&str_case, &[0x66, 0x0f, 0x3a, 0x63, 0xc1, imm]); // pcmpistri xmm0, xmm1, imm
+        o.check(&str_case, &[0x66, 0x0f, 0x3a, 0x62, 0xc1, imm]); // pcmpistrm xmm0, xmm1, imm
+    }
+    // Ranges (agg=1) and EqualOrdered (agg=3) explicit + implicit
+    for imm in [0x04u8, 0x05, 0x14, 0x34, 0x44] {
+        o.check(&str_case, &[0x66, 0x0f, 0x3a, 0x61, 0xd1, imm]); // pcmpestri xmm2, xmm1, imm (ranges)
+        o.check(&str_case, &[0x66, 0x0f, 0x3a, 0x63, 0xd1, imm]); // pcmpistri xmm2, xmm1, imm (ranges)
+    }
+    for imm in [0x0cu8, 0x0d, 0x1c, 0x3c, 0x4c] {
+        o.check(&str_case, &[0x66, 0x0f, 0x3a, 0x61, 0xd9, imm]); // pcmpestri xmm3, xmm1, imm (ordered)
+        o.check(&str_case, &[0x66, 0x0f, 0x3a, 0x63, 0xd9, imm]); // pcmpistri xmm3, xmm1, imm (ordered)
+    }
     // Back-edge FP/SIMD loop exercising fast_fp, xmm14, shufps broadcast & movaps+shufps fusion
     let mut fp_loop = fp_case.clone();
     fp_loop.state.gpr[1] = 4; // rcx = 4

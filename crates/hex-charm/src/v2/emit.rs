@@ -4625,30 +4625,30 @@ fn emit_simd_fast(
             let w = if m == Movd { 32 } else { 64 };
             match (i.op0_kind(), i.op1_kind()) {
                 (OpKind::Register, OpKind::Register) if i.op0_register().is_xmm() && i.op1_register().is_gpr() => {
-                    let Some(d) = xmm_host(i.op0_register()) else {
-                        return Outcome::UNHANDLED;
-                    };
                     let s = gpr(i.op1_register());
-                    // FMOV S/D clears upper lanes!
-                    a.emit((if w == 32 { 0x1e270000 } else { 0x9e670000 }) | (s << 5) | d);
+                    let op = if w == 32 { 0x1e270000 } else { 0x9e670000 };
+                    if let Some(d) = xmm_host(i.op0_register()) {
+                        a.emit(op | (s << 5) | d);
+                    } else {
+                        a.emit(op | (s << 5) | 14);
+                        a.vstr_uimm(14, 17, off::xmm(i.op0_register().number()), 128);
+                    }
                     Outcome::keep()
                 }
                 (OpKind::Register, OpKind::Register) if i.op0_register().is_gpr() && i.op1_register().is_xmm() => {
-                    let Some(s) = xmm_host(i.op1_register()) else {
-                        return Outcome::UNHANDLED;
-                    };
+                    let s = load_xmm(a, i, 1, w, 14, ctx).unwrap();
                     let d = gpr(i.op0_register());
-                    // FMOV W/X from S/D (32-bit zero-extends upper 32 of GPR!).
                     a.emit((if w == 32 { 0x1e260000 } else { 0x9e660000 }) | (s << 5) | d);
                     Outcome::keep()
                 }
                 (OpKind::Register, OpKind::Register) if i.op0_register().is_xmm() && i.op1_register().is_xmm() => {
-                    let Some(d) = xmm_host(i.op0_register()) else {
-                        return Outcome::UNHANDLED;
-                    };
                     let s = load_xmm(a, i, 1, 64, 14, ctx).unwrap();
-                    // MOVQ xmm, xmm clears high 64 bits: fmov d_d, d_s (`0x1e604000`? No, fmov d_d, d_s preserves NaNs? Yes, FMOV Dd, Dn copies 64 bits and zeroes high 64 bits!)
-                    a.emit(0x1e604000 | (s << 5) | d);
+                    if let Some(d) = xmm_host(i.op0_register()) {
+                        a.emit(0x1e604000 | (s << 5) | d);
+                    } else {
+                        a.emit(0x1e604000 | (s << 5) | 15);
+                        a.vstr_uimm(15, 17, off::xmm(i.op0_register().number()), 128);
+                    }
                     Outcome::keep()
                 }
                 (OpKind::Register, OpKind::Memory) if i.op0_register().is_xmm() => {
@@ -5052,18 +5052,61 @@ fn emit_simd_fast(
             Outcome::clobber()
         }
         Cvtdq2ps | Cvtdq2pd => {
-            let Some(d) = xmm_host(i.op0_register()) else {
-                return Outcome::UNHANDLED;
-            };
             let load_w = if m == Cvtdq2pd { 64 } else { 128 };
             let Some(s) = load_xmm(a, i, 1, load_w, 14, ctx) else {
                 return Outcome::UNHANDLED;
             };
+            let d_num = i.op0_register().number();
+            let d = xmm_host(i.op0_register()).unwrap_or(15);
             if m == Cvtdq2ps {
                 a.emit(0x4e21_d800 | (s << 5) | d); // scvtf vd.4s, vs.4s
             } else {
                 a.emit(0x0f20_a400 | (s << 5) | d); // sxtl vd.2d, vs.2s
                 a.emit(0x4e61_d800 | (d << 5) | d); // scvtf vd.2d, vd.2d
+            }
+            if d_num >= 14 {
+                a.vstr_uimm(15, 17, off::xmm(d_num), 128);
+            }
+            Outcome::keep()
+        }
+        Cvttps2dq | Cvtps2dq => {
+            if !ctx.fast_fp {
+                return Outcome::UNHANDLED;
+            }
+            let Some(s) = load_xmm(a, i, 1, 128, 14, ctx) else {
+                return Outcome::UNHANDLED;
+            };
+            let d_num = i.op0_register().number();
+            let d = xmm_host(i.op0_register()).unwrap_or(15);
+            let src_v = if m == Cvtps2dq {
+                a.emit(0x6ea1_9800 | (s << 5) | 14); // frinti v14.4s, vs.4s
+                14
+            } else {
+                s
+            };
+            a.emit(0x4ea1_b800 | (src_v << 5) | d); // fcvtzs vd.4s, src_v.4s
+            if d_num >= 14 {
+                a.vstr_uimm(15, 17, off::xmm(d_num), 128);
+            }
+            Outcome::keep()
+        }
+        Cvtps2pd | Cvtpd2ps => {
+            if !ctx.fast_fp {
+                return Outcome::UNHANDLED;
+            }
+            let load_w = if m == Cvtps2pd { 64 } else { 128 };
+            let Some(s) = load_xmm(a, i, 1, load_w, 14, ctx) else {
+                return Outcome::UNHANDLED;
+            };
+            let d_num = i.op0_register().number();
+            let d = xmm_host(i.op0_register()).unwrap_or(15);
+            if m == Cvtps2pd {
+                a.emit(0x0e61_7800 | (s << 5) | d); // fcvtl vd.2d, vs.2s
+            } else {
+                a.emit(0x0e61_6800 | (s << 5) | d); // fcvtn vd.2s, vs.2d (zeroes upper 64)
+            }
+            if d_num >= 14 {
+                a.vstr_uimm(15, 17, off::xmm(d_num), 128);
             }
             Outcome::keep()
         }
@@ -5142,22 +5185,22 @@ fn emit_simd_fast(
             let d_num = i.op0_register().number();
             let imm = i.immediate8() as u32;
             let Some(d) = xmm_host(i.op0_register()) else {
-                // Spilled XMM14/XMM15 destination (e.g. raytrace `shufps xmm14, xmm4, 0`).
+                // Spilled XMM14/XMM15 destination (all shufps/shufpd immediates, zero SPELL fallback).
+                a.vstur(13, 16, lazy_flags::Q13_SPILL_OFF, 128);
                 a.vldr_uimm(15, 17, off::xmm(d_num), 128);
-                if m == Shufps && matches!(imm, 0x00 | 0x55 | 0xaa | 0xff) {
-                    let idx = imm & 3;
-                    let imm5 = (idx << 3) | 4;
-                    if s == 14 && i.op1_kind() == OpKind::Register && i.op1_register() == i.op0_register() {
-                        a.emit(0x4e00_0400 | (imm5 << 16) | (15 << 5) | 15);
-                    } else {
-                        a.emit(0x0e00_0400 | (imm5 << 16) | (15 << 5) | 15); // dup v15.2s, v15.s[idx]
-                        a.emit(0x0e00_0400 | (imm5 << 16) | (s << 5) | 14); // dup v14.2s, s.s[idx]
-                        a.emit(0x4ec0_3800 | (14 << 16) | (15 << 5) | 15); // zip1 v15.2d, v15.2d, v14.2d
+                if m == Shufps {
+                    for k in 0..4u32 {
+                        let src = if k < 2 { 15 } else { s };
+                        let idx = (imm >> (2 * k)) & 3;
+                        a.emit(0x6e04_0400 | (k << 19) | (idx << 13) | (src << 5) | 13);
                     }
-                    a.vstr_uimm(15, 17, off::xmm(d_num), 128);
-                    return Outcome::keep();
+                } else {
+                    a.emit(0x6e08_0400 | ((imm & 1) << 14) | (15 << 5) | 13);
+                    a.emit(0x6e18_0400 | (((imm >> 1) & 1) << 14) | (s << 5) | 13);
                 }
-                return Outcome::UNHANDLED;
+                a.vstr_uimm(13, 17, off::xmm(d_num), 128);
+                a.vldur(13, 16, lazy_flags::Q13_SPILL_OFF, 128);
+                return Outcome::keep();
             };
             if m == Shufps && d == s {
                 match imm {
@@ -5256,11 +5299,29 @@ fn emit_simd_fast(
         | Pcmpeqb | Pcmpeqw | Pcmpeqd | Pcmpgtb | Pcmpgtw | Pcmpgtd | Pmullw | Pmaxsw | Pminsw
         | Pmaxub | Pminub | Unpcklps | Unpcklpd | Punpcklbw | Punpcklwd | Punpckldq | Punpcklqdq
         | Unpckhps | Unpckhpd | Punpckhbw | Punpckhwd | Punpckhdq | Punpckhqdq => {
-            let Some(d) = xmm_host(i.op0_register()) else {
-                return Outcome::UNHANDLED;
-            };
             let Some(s) = load_xmm(a, i, 1, 128, 14, ctx) else {
                 return Outcome::UNHANDLED;
+            };
+            let d_num = i.op0_register().number();
+            let spilled = d_num >= 14;
+            let d = if spilled {
+                if !(matches!(m, Pxor | Xorps | Xorpd)
+                    && i.op1_kind() == OpKind::Register
+                    && i.op1_register() == i.op0_register())
+                {
+                    a.vldr_uimm(15, 17, off::xmm(d_num), 128);
+                }
+                15u32
+            } else {
+                d_num as u32
+            };
+            let s = if spilled
+                && i.op1_kind() == OpKind::Register
+                && i.op1_register() == i.op0_register()
+            {
+                15u32
+            } else {
+                s
             };
             let size = match m {
                 Punpckhwd | Punpcklwd | Pcmpeqw | Pcmpgtw | Paddw | Psubw => 1u32,
@@ -5303,6 +5364,9 @@ fn emit_simd_fast(
             };
             let (rn, rm) = if swap { (s, d) } else { (d, s) };
             a.emit(base | (rm << 16) | (rn << 5) | d);
+            if spilled {
+                a.vstr_uimm(15, 17, off::xmm(d_num), 128);
+            }
             Outcome::keep()
         }
         Pshufd => {
@@ -5838,8 +5902,8 @@ fn emit_x87_fp_op(a: &mut Asm, fop_word: u32) {
     a.ldr_uimm(T2, 17, off::FPU_CW, 16);
     a.bits(T2, T2, 10, 2);
     a.ldr_uimm(T3, 17, off::MXCSR, 32);
-    a.bits(T3, T3, 13, 2);
-    a.xor(T3, T2, T3);
+    a.emit(0x4a40_352a); // eor w10, w9, w10, lsr #13
+    a.bits(T3, T3, 0, 2);
     let slow = a.cbnz(T3, 32);
     a.emit(fop_word);
     let done = a.b_uncond();

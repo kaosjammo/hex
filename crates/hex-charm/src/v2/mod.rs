@@ -788,6 +788,10 @@ fn update_ea_cache(
             | Fchs
             | Fabs
             | Fxch
+            | Pcmpestri
+            | Pcmpestrm
+            | Pcmpistri
+            | Pcmpistrm
     ) {
         *ea = emit::EaCache::None;
         return;
@@ -2304,6 +2308,39 @@ pub fn compile_trace_into_scratch(
                 _ => guest_ranges.push((last.ip(), last.len())),
             }
             fall = Some(last.next_ip());
+        } else if cfg.has_crypto
+            && k + 1 < t.insns.len()
+            && let consumed @ 2.. = isa::try_fuse_aes_chain(
+                &mut a,
+                &t.insns,
+                k,
+                &t.fall_idx,
+                |idx| {
+                    (linear || !joins[idx])
+                        && !publish_alt[idx]
+                        && t.leaf_entry_push[idx].is_none()
+                        && t.inlined_ret[idx].is_none()
+                        && t.unsupported != Some(t.insns[idx].ip())
+                },
+                emit_ctx,
+            )
+        {
+            if a.pos() != start {
+                insn_map.push(((start * 4) as u32, i.ip(), i.len() as u8));
+            }
+            emitted_map = true;
+            for step in 1..consumed {
+                let ni = &t.insns[k + step];
+                offsets[k + step] = a.pos();
+                guest_len += ni.len();
+                match guest_ranges.last_mut() {
+                    Some((ip, n)) if ip.wrapping_add(*n as u64) == ni.ip() => *n += ni.len(),
+                    _ => guest_ranges.push((ni.ip(), ni.len())),
+                }
+            }
+            let last = &t.insns[k + consumed - 1];
+            k += consumed - 1;
+            fall = Some(last.next_ip());
         } else if k + 1 < t.insns.len()
             && matches!(
                 i.mnemonic(),
@@ -2788,8 +2825,8 @@ fn xmm_hi_use_kill(i: &iced_x86::Instruction) -> (u16, u16) {
         } else if matches!(
             m,
             Movaps | Movups | Movapd | Movupd | Movdqa | Movdqu | Lddqu | Sqrtps | Sqrtpd
-                | Pshufd | Pshuflw | Pshufhw | Cvtdq2ps | Cvtdq2pd | Movddup | Movshdup
-                | Movsldup
+                | Pshufd | Pshuflw | Pshufhw | Cvtdq2ps | Cvtdq2pd | Cvttps2dq | Cvtps2dq
+                | Cvtps2pd | Cvtpd2ps | Movddup | Movshdup | Movsldup
         ) {
             kills |= bit;
         } else if matches!(

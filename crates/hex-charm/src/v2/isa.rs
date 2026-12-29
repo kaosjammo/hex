@@ -116,6 +116,14 @@ pub(crate) fn supports(i: &I) -> bool {
                     || i.op1_kind() == OpKind::Memory)
                 && i.try_immediate(2).is_ok()
         }
+        Pcmpestri | Pcmpestrm | Pcmpistri | Pcmpistrm => {
+            i.op_count() == 3
+                && i.op0_kind() == OpKind::Register
+                && i.op0_register().is_xmm()
+                && ((i.op1_kind() == OpKind::Register && i.op1_register().is_xmm())
+                    || i.op1_kind() == OpKind::Memory)
+                && i.try_immediate(2).is_ok()
+        }
         // SSSE3 + SSE4.1 128-bit XMM ops (exclude MMX!)
         Pshufb | Phsubw | Phsubd | Psignb | Psignw | Psignd => {
             i.op_count() == 2
@@ -452,6 +460,7 @@ pub(super) fn emit_ext(
         Aesenc | Aesenclast | Aesdec | Aesdeclast | Aesimc | Aeskeygenassist | Pclmulqdq => {
             emit_crypto(a, i, ctx)
         }
+        Pcmpestri | Pcmpestrm | Pcmpistri | Pcmpistrm => emit_pcmpstr(a, i, ctx),
         Pshufb | Pabsb | Pabsw | Pabsd | Palignr | Phaddw | Phaddd | Phsubw | Phsubd | Psignb
         | Psignw | Psignd | Pmovsxbw | Pmovsxbd | Pmovsxbq | Pmovsxwd | Pmovsxwq | Pmovsxdq
         | Pmovzxbw | Pmovzxbd | Pmovzxbq | Pmovzxwd | Pmovzxwq | Pmovzxdq | Pmulld | Pmaxsb
@@ -1490,7 +1499,7 @@ fn emit_avx(
             a.emit(0x0f20_a400 | (s << 5) | d_lo); // sxtl d_lo.2d, s.2s
             a.emit(0x4e61_d800 | (d_lo << 5) | d_lo); // scvtf d_lo.2d, d_lo.2d
         } else {
-            a.emit(0x0e21_7800 | (s << 5) | d_lo); // fcvtl d_lo.2d, s.2s
+            a.emit(0x0e61_7800 | (s << 5) | d_lo); // fcvtl d_lo.2d, s.2s
         }
         if is_256 {
             let s_hi = if s == d_lo { 14 } else { s };
@@ -1498,7 +1507,7 @@ fn emit_avx(
                 a.emit(0x4f20_a400 | (s_hi << 5) | 15); // sxtl2 v15.2d, s.4s
                 a.emit(0x4e61_d800 | (15 << 5) | 15);
             } else {
-                a.emit(0x4e21_7800 | (s_hi << 5) | 15); // fcvtl2 v15.2d, s.4s
+                a.emit(0x4e61_7800 | (s_hi << 5) | 15); // fcvtl2 v15.2d, s.4s
             }
             store_avx_lane(a, d_num, false, d_lo);
             store_avx_lane(a, d_num, true, 15);
@@ -2489,4 +2498,445 @@ fn emit_crypto(a: &mut Asm, i: &I, ctx: EmitCtx) -> Outcome {
         a.vldur(13, 16, hex_state::lazy_flags::Q13_SPILL_OFF, 128);
     }
     Outcome::keep()
+}
+
+/// Fuse a contiguous register-register AES round chain:
+/// optional `PXOR/XORPS/XORPD d, k0` + one or more `AESENC`/`AESENCLAST` (or `AESDEC`/`AESDECLAST`)
+/// directly into ARMv8-A `AESE+AESMC` (or `AESD+AESIMC`) round pairs without intermediate `EOR`/`MOVI`.
+/// Returns the number of guest instructions consumed (0 if not fusible).
+pub(super) fn try_fuse_aes_chain(
+    a: &mut Asm,
+    insns: &[I],
+    k: usize,
+    fall_idx: &[Option<usize>],
+    can_merge: impl Fn(usize) -> bool,
+    ctx: EmitCtx,
+) -> usize {
+    if !ctx.has_crypto || k + 1 >= insns.len() {
+        return 0;
+    }
+    let i0 = &insns[k];
+    if i0.op0_kind() != OpKind::Register || !i0.op0_register().is_xmm() {
+        return 0;
+    }
+    let Some(d) = xmm_host(i0.op0_register()) else {
+        return 0;
+    };
+    let d_reg = i0.op0_register();
+    let mut has_lead_xor = false;
+    let first_aes = if matches!(i0.mnemonic(), Pxor | Xorps | Xorpd)
+        && i0.op1_kind() == OpKind::Register
+        && i0.op1_register().is_xmm()
+        && i0.op1_register() != d_reg
+        && fall_idx[k] == Some(k + 1)
+        && can_merge(k + 1)
+    {
+        has_lead_xor = true;
+        k + 1
+    } else if matches!(i0.mnemonic(), Aesenc | Aesdec)
+        && i0.op1_kind() == OpKind::Register
+        && i0.op1_register().is_xmm()
+        && i0.op1_register() != d_reg
+    {
+        k
+    } else {
+        return 0;
+    };
+    let first_m = insns[first_aes].mnemonic();
+    let is_enc = match first_m {
+        Aesenc | Aesenclast => true,
+        Aesdec | Aesdeclast => false,
+        _ => return 0,
+    };
+    let (round_m, last_m) = if is_enc {
+        (Aesenc, Aesenclast)
+    } else {
+        (Aesdec, Aesdeclast)
+    };
+    // Collect maximal contiguous reg-reg chain targeting `d_reg` with `op1 != d_reg`.
+    let mut end = first_aes;
+    loop {
+        let cur = &insns[end];
+        if cur.op0_kind() != OpKind::Register
+            || cur.op0_register() != d_reg
+            || cur.op1_kind() != OpKind::Register
+            || !cur.op1_register().is_xmm()
+            || cur.op1_register() == d_reg
+        {
+            return 0;
+        }
+        if cur.mnemonic() == last_m {
+            break;
+        }
+        if cur.mnemonic() != round_m {
+            return 0;
+        }
+        if end + 1 < insns.len()
+            && fall_idx[end] == Some(end + 1)
+            && can_merge(end + 1)
+            && matches!(insns[end + 1].mnemonic(), m if m == round_m || m == last_m)
+            && insns[end + 1].op0_kind() == OpKind::Register
+            && insns[end + 1].op0_register() == d_reg
+            && insns[end + 1].op1_kind() == OpKind::Register
+            && insns[end + 1].op1_register().is_xmm()
+            && insns[end + 1].op1_register() != d_reg
+        {
+            end += 1;
+        } else {
+            break;
+        }
+    }
+    let count = end - k + 1;
+    if count < 2 {
+        return 0;
+    }
+    let step_op = if is_enc { 0x4e28_4800u32 } else { 0x4e28_5800u32 }; // aese / aesd
+    let mix_op = if is_enc { 0x4e28_6800u32 } else { 0x4e28_7800u32 }; // aesmc / aesimc
+    if has_lead_xor {
+        let k0 = load_xmm_any(a, i0, 1, 128, 14, ctx);
+        a.emit(step_op | (k0 << 5) | d);
+    } else {
+        a.emit(0x4f00_e400 | 15); // movi v15.16b, #0
+        a.emit(step_op | (15 << 5) | d);
+    }
+    for idx in first_aes..end {
+        let rk = load_xmm_any(a, &insns[idx], 1, 128, 14, ctx);
+        a.emit(mix_op | (d << 5) | d);
+        a.emit(step_op | (rk << 5) | d);
+    }
+    let last_insn = &insns[end];
+    if last_insn.mnemonic() == round_m {
+        a.emit(mix_op | (d << 5) | d);
+    }
+    let rk_last = load_xmm_any(a, last_insn, 1, 128, 14, ctx);
+    a.emit(0x6e20_1c00 | (rk_last << 16) | (d << 5) | d); // eor vd, vd, rk_last
+    count
+}
+
+/// Extract a bitmask of non-zero lanes (16 bytes or 8 u16s) from `v14` into `out_gpr`.
+/// Clobbers `v14`, `v15`, `T1`, `T2`.
+fn pcmpstr_extract_mask(a: &mut Asm, is_word: bool, out_gpr: u32) {
+    if is_word {
+        a.imm(T1, 0x0008_0004_0002_0001u64);
+        a.imm(T2, 0x0080_0040_0020_0010u64);
+        a.emit(0x4e08_1c00 | (T1 << 5) | 15); // ins v15.d[0], x7
+        a.emit(0x4e18_1c00 | (T2 << 5) | 15); // ins v15.d[1], x9
+        a.emit(0x4e20_1c00 | (15 << 16) | (14 << 5) | 14); // and v14.16b, v14.16b, v15.16b
+        a.emit(0x4e71_b800 | (14 << 5) | 14); // addv h14, v14.8h
+        a.emit(0x0e02_3c00 | (14 << 5) | out_gpr); // umov w_out, v14.h[0]
+    } else {
+        a.imm(T1, 0x8040_2010_0804_0201u64);
+        a.emit(0x4e08_0c00 | (T1 << 5) | 15); // dup v15.2d, x7
+        a.emit(0x4e20_1c00 | (15 << 16) | (14 << 5) | 14); // and v14.16b, v14.16b, v15.16b
+        a.emit(0x4e20_bc00 | (14 << 16) | (14 << 5) | 14); // addp v14.16b, v14.16b, v14.16b
+        a.emit(0x4e20_bc00 | (14 << 16) | (14 << 5) | 14);
+        a.emit(0x4e20_bc00 | (14 << 16) | (14 << 5) | 14);
+        a.emit(0x0e02_3c00 | (14 << 5) | out_gpr); // umov w_out, v14.h[0]
+    }
+}
+
+/// Emit `valid = (1 << len) - 1` into `out` from `len_reg` (clobbers `out`).
+fn pcmpstr_valid_mask(a: &mut Asm, len_reg: u32, out: u32) {
+    a.imm(out, 1);
+    a.op(0x1ac0_2000, out, out, len_reg); // lslv w_out, w_out, w_len
+    a.sub_imm(out, out, 1, false, 32, false);
+}
+
+fn emit_b_back(a: &mut Asm, target_pos: usize) {
+    let disp = (target_pos as isize - a.pos() as isize) as i32;
+    a.emit(0x1400_0000 | ((disp as u32) & 0x03ff_ffff));
+}
+
+fn emit_pcmpstr(a: &mut Asm, i: &I, ctx: EmitCtx) -> Outcome {
+    use hex_spell::arm64::{HI, LT};
+    let m = i.mnemonic();
+    let explicit = matches!(m, Pcmpestri | Pcmpestrm);
+    let is_mask = matches!(m, Pcmpestrm | Pcmpistrm);
+    let is_rex_w = matches!(
+        i.code(),
+        iced_x86::Code::Pcmpestri64_xmm_xmmm128_imm8
+            | iced_x86::Code::Pcmpestrm64_xmm_xmmm128_imm8
+    );
+    let imm = i.immediate8();
+    let is_word = (imm & 1) != 0;
+    let signed = (imm & 2) != 0;
+    let agg = (imm >> 2) & 3;
+    let pol = (imm >> 4) & 3;
+    let msb_or_unit = (imm & 64) != 0;
+    let n_lanes: u32 = if is_word { 8 } else { 16 };
+    let full_mask: u64 = (1u64 << n_lanes) - 1;
+    let sz_bit = u32::from(is_word) << 22;
+
+    // Load op1 (may fault on memory) and op0 BEFORE adjusting sp.
+    let vb = load_xmm_any(a, i, 1, 128, 15, ctx);
+    if vb != 15 {
+        a.emit(0x4ea0_1c00 | (vb << 16) | (vb << 5) | 15);
+    }
+    let va = load_xmm_any(a, i, 0, 128, 14, ctx);
+    if va != 14 {
+        a.emit(0x4ea0_1c00 | (va << 16) | (va << 5) | 14);
+    }
+
+    // Scratch frame on emulator stack:
+    // [sp+0]=a(16B), [sp+16]=b(16B), [sp+32]=len_a(4B), [sp+36]=len_b(4B), [sp+40]=j(4B), [sp+44]=res1(4B)
+    a.emit(0xd100_c3ff); // sub sp, sp, #48
+    a.emit(0xad00_3fee); // stp q14, q15, [sp]
+
+    // 1. Compute len_a ([sp+32]) and len_b ([sp+36]) in 0..=n_lanes.
+    if explicit {
+        for (reg, slot_off) in [(Reg::RAX, 32u32), (Reg::RDX, 36u32)] {
+            let r = gpr(reg);
+            if is_rex_w {
+                a.mov(T0, r);
+            } else {
+                a.sext(T0, r, 32);
+            }
+            a.zero(T0);
+            a.emit(0xda80_a400 | (T0 << 16) | (T0 << 5) | T0); // cneg x6, x6, lt (csneg x6, x6, x6, ge)
+            a.imm(T1, n_lanes as u64);
+            a.cmp(T0, T1);
+            a.select(T0, T1, T0, HI);
+            a.emit(0xb900_03e0 | ((slot_off / 4) << 10) | T0); // str w6, [sp, #slot_off]
+        }
+    } else {
+        for (vec_off, slot_off) in [(0u32, 32u32), (16u32, 36u32)] {
+            a.emit(0x3dc0_03e0 | ((vec_off / 16) << 10) | 14); // ldr q14, [sp, #vec_off]
+            a.emit(0x4e20_9800 | sz_bit | (14 << 5) | 14); // cmeq v14, v14, #0
+            pcmpstr_extract_mask(a, is_word, T0);
+            a.imm(T1, 1u64 << n_lanes);
+            a.or(T0, T0, T1);
+            a.emit(0x5ac0_0000 | (T0 << 5) | T0); // rbit w6, w6
+            a.emit(0x5ac0_1000 | (T0 << 5) | T0); // clz w6, w6
+            a.emit(0xb900_03e0 | ((slot_off / 4) << 10) | T0); // str w6, [sp, #slot_off]
+        }
+    }
+
+    // 2. Compute IntRes1 into T0 (w6).
+    match agg {
+        2 => {
+            // EqualEach: (eq_mask & valid_a & valid_b) | (~(valid_a | valid_b) & full_mask)
+            a.emit(0xad40_3fee); // ldp q14, q15, [sp]
+            a.emit(0x6e20_8c00 | sz_bit | (15 << 16) | (14 << 5) | 14); // cmeq v14, v14, v15
+            pcmpstr_extract_mask(a, is_word, T0);
+            a.emit(0xb940_23e0 | T1); // ldr w7, [sp, #32] (len_a)
+            a.emit(0xb940_27e0 | T2); // ldr w9, [sp, #36] (len_b)
+            pcmpstr_valid_mask(a, T1, T3); // valid_a
+            pcmpstr_valid_mask(a, T2, EA); // valid_b
+            a.and(T1, T3, EA); // both_valid
+            a.and(T0, T0, T1);
+            a.or(T2, T3, EA);
+            a.imm(T1, full_mask);
+            a.op(0x0a20_0000, T1, T1, T2); // bic w7, full_mask, (valid_a | valid_b)
+            a.or(T0, T0, T1);
+        }
+        0 => {
+            // EqualAny: T0 = union over i < len_a of eq(b, a[i]), masked by valid_b.
+            a.mov(T0, ZR);
+            a.emit(0xb900_2be0 | ZR); // str wzr, [sp, #40] (i = 0)
+            let loop_top = a.pos();
+            a.emit(0xb940_2be0 | T3); // ldr w10, [sp, #40] (i)
+            a.emit(0xb940_23e0 | T1); // ldr w7, [sp, #32] (len_a)
+            a.cmp(T3, T1);
+            let done = a.branch(HS);
+            a.emit(0x9100_03ec); // mov x12 (EA), sp
+            if is_word {
+                a.emit(0x786a_798a); // ldrh w10, [x12, x10, lsl #1]
+                a.emit(0x4e02_0c00 | (T3 << 5) | 15); // dup v15.8h, w10
+            } else {
+                a.emit(0x386a_698a); // ldrb w10, [x12, x10]
+                a.emit(0x4e01_0c00 | (T3 << 5) | 15); // dup v15.16b, w10
+            }
+            a.emit(0x3dc0_07ee); // ldr q14, [sp, #16] (b)
+            a.emit(0x6e20_8c00 | sz_bit | (15 << 16) | (14 << 5) | 14); // cmeq v14, v14, v15
+            pcmpstr_extract_mask(a, is_word, EA);
+            a.or(T0, T0, EA);
+            a.emit(0xb940_2be0 | T3);
+            a.add_imm(T3, T3, 1, false, 32, false);
+            a.emit(0xb900_2be0 | T3);
+            emit_b_back(a, loop_top);
+            a.patch(done);
+            a.emit(0xb940_27e0 | T1); // len_b
+            pcmpstr_valid_mask(a, T1, T2);
+            a.and(T0, T0, T2);
+        }
+        1 => {
+            // Ranges: pairs (a[2k], a[2k+1]) with 2k+1 < len_a: b[j] >= lo && b[j] <= hi.
+            let ge_op = if signed { 0x4e20_3c00u32 } else { 0x6e20_3c00u32 } | sz_bit; // cmge / cmhs
+            a.mov(T0, ZR);
+            a.emit(0xb900_2be0 | ZR); // i = 0
+            let loop_top = a.pos();
+            a.emit(0xb940_2be0 | T3); // i
+            a.add_imm(T2, T3, 1, false, 32, false); // i + 1
+            a.emit(0xb940_23e0 | T1); // len_a
+            a.cmp(T2, T1);
+            let done = a.branch(HS);
+            a.emit(0x9100_03ec); // mov x12, sp
+            if is_word {
+                a.emit(0x786a_798a); // ldrh w10, [x12, x10, lsl #1] (lo)
+                a.emit(0x4e02_0c00 | (T3 << 5) | 15); // dup v15.8h, w10
+            } else {
+                a.emit(0x386a_698a); // ldrb w10, [x12, x10] (lo)
+                a.emit(0x4e01_0c00 | (T3 << 5) | 15); // dup v15.16b, w10
+            }
+            a.emit(0x3dc0_07ee); // ldr q14, [sp, #16] (b)
+            a.emit(ge_op | (15 << 16) | (14 << 5) | 14); // b >= lo
+            pcmpstr_extract_mask(a, is_word, T3);
+            a.emit(0xb900_2fe0 | T3); // str w10, [sp, #44] (m1)
+            a.emit(0xb940_2be0 | T3);
+            a.add_imm(T3, T3, 1, false, 32, false); // i + 1
+            a.emit(0x9100_03ec); // mov x12, sp
+            if is_word {
+                a.emit(0x786a_798a); // ldrh w10, [x12, x10, lsl #1] (hi)
+                a.emit(0x4e02_0c00 | (T3 << 5) | 15);
+            } else {
+                a.emit(0x386a_698a); // ldrb w10, [x12, x10] (hi)
+                a.emit(0x4e01_0c00 | (T3 << 5) | 15);
+            }
+            a.emit(0x3dc0_07ee); // ldr q14, [sp, #16] (b)
+            a.emit(ge_op | (14 << 16) | (15 << 5) | 14); // hi >= b
+            pcmpstr_extract_mask(a, is_word, EA);
+            a.emit(0xb940_2fe0 | T3); // m1
+            a.and(EA, EA, T3);
+            a.or(T0, T0, EA);
+            a.emit(0xb940_2be0 | T3);
+            a.add_imm(T3, T3, 2, false, 32, false);
+            a.emit(0xb900_2be0 | T3);
+            emit_b_back(a, loop_top);
+            a.patch(done);
+            a.emit(0xb940_27e0 | T1); // len_b
+            pcmpstr_valid_mask(a, T1, T2);
+            a.and(T0, T0, T2);
+        }
+        _ => {
+            // EqualOrdered: for j in 0..n_lanes, check all k < len_a with j+k < n_lanes match b[j+k].
+            a.emit(0xb900_2be0 | ZR); // j = 0
+            a.emit(0xb900_2fe0 | ZR); // res1 = 0
+            let outer = a.pos();
+            a.emit(0xb940_2be0 | T0); // j
+            a.imm(T1, n_lanes as u64);
+            a.cmp(T0, T1);
+            let outer_done = a.branch(HS);
+            a.mov(T1, ZR); // k = 0
+            let inner = a.pos();
+            a.emit(0xb940_23e0 | T2); // len_a
+            a.cmp(T1, T2);
+            let matched = a.branch(HS); // k >= len_a -> match!
+            a.add(T2, T0, T1); // j + k
+            a.imm(T3, n_lanes as u64);
+            a.cmp(T2, T3);
+            let matched2 = a.branch(HS); // j + k >= n_lanes -> match!
+            a.emit(0xb940_27e0 | T3); // len_b
+            a.cmp(T2, T3);
+            let mismatch = a.branch(HS); // j + k >= len_b -> mismatch!
+            a.emit(0x9100_03ec); // EA = sp
+            if is_word {
+                a.emit(0x7867_798a); // ldrh w10 (T3), [x12, x7 (k), lsl #1]
+                a.add_imm(EA, EA, 16, false, 64, false);
+                a.emit(0x7869_7989); // ldrh w9 (T2), [x12, x9 (j+k), lsl #1]
+            } else {
+                a.emit(0x3867_698a); // ldrb w10 (T3), [x12, x7 (k)]
+                a.add_imm(EA, EA, 16, false, 64, false);
+                a.emit(0x3869_6989); // ldrb w9 (T2), [x12, x9 (j+k)]
+            }
+            a.cmp(T3, T2);
+            let mismatch2 = a.branch(NE);
+            a.add_imm(T1, T1, 1, false, 32, false);
+            emit_b_back(a, inner);
+            a.patch(matched);
+            a.patch(matched2);
+            a.imm(T2, 1);
+            a.op(0x1ac0_2000, T2, T2, T0); // 1 << j
+            a.emit(0xb940_2fe0 | T3);
+            a.or(T3, T3, T2);
+            a.emit(0xb900_2fe0 | T3);
+            a.patch(mismatch);
+            a.patch(mismatch2);
+            a.add_imm(T0, T0, 1, false, 32, false);
+            a.emit(0xb900_2be0 | T0);
+            emit_b_back(a, outer);
+            a.patch(outer_done);
+            a.emit(0xb940_2fe0 | T0); // T0 = res1
+        }
+    }
+
+    // 3. Apply polarity to IntRes1 (T0) -> IntRes2 (T0).
+    a.imm(T3, full_mask);
+    match pol {
+        1 => {
+            a.xor(T0, T0, T3);
+        }
+        3 => {
+            a.emit(0xb940_27e0 | T1); // len_b
+            pcmpstr_valid_mask(a, T1, T2);
+            a.xor(T0, T0, T2);
+            a.and(T0, T0, T3);
+        }
+        _ => {
+            a.and(T0, T0, T3);
+        }
+    }
+
+    // 4. Write ECX (index) or XMM0 (mask).
+    if !is_mask {
+        let rcx = gpr(Reg::RCX);
+        if msb_or_unit {
+            a.emit(0x5ac0_1000 | (T0 << 5) | T1); // clz w7, w6
+            a.imm(T2, 31);
+            a.sub(T1, T2, T1); // 31 - clz
+        } else {
+            a.emit(0x5ac0_0000 | (T0 << 5) | T1); // rbit w7, w6
+            a.emit(0x5ac0_1000 | (T1 << 5) | T1); // clz w7, w7
+        }
+        a.imm(T2, n_lanes as u64);
+        a.zero(T0);
+        a.emit(0x1a80_0000 | (T1 << 16) | (T2 << 5) | rcx); // csel w_rcx, w_nlanes, w_idx, eq (zero-extends!)
+    } else if !msb_or_unit {
+        a.emit(0x9e67_0000 | (T0 << 5) | 0); // fmov d0, x6 (zeroes upper 64 bits)
+    } else if is_word {
+        a.emit(0x4e02_0c00 | (T0 << 5) | 14); // dup v14.8h, w6
+        a.imm(T1, 0x0008_0004_0002_0001u64);
+        a.imm(T2, 0x0080_0040_0020_0010u64);
+        a.emit(0x4e08_1c00 | (T1 << 5) | 15);
+        a.emit(0x4e18_1c00 | (T2 << 5) | 15);
+        a.emit(0x4e60_8c00 | (15 << 16) | (14 << 5) | 0); // cmtst v0.8h, v14.8h, v15.8h
+    } else {
+        a.emit(0x0e01_0c00 | (T0 << 5) | 14); // dup v14.8b, w6 (low 8 bytes)
+        a.lsr_imm(T1, T0, 8, 32);
+        a.emit(0x0e01_0c00 | (T1 << 5) | 15); // dup v15.8b, w7 (high 8 bytes)
+        a.emit(0x6e18_0400 | (15 << 5) | 14); // ins v14.d[1], v15.d[0]
+        a.imm(T1, 0x8040_2010_0804_0201u64);
+        a.emit(0x4e08_0c00 | (T1 << 5) | 15); // dup v15.2d, x7
+        a.emit(0x4e20_8c00 | (15 << 16) | (14 << 5) | 0); // cmtst v0.16b, v14.16b, v15.16b
+    }
+
+    // 5. Write exact RFLAGS: CF=(T0!=0), PF=0, AF=0, ZF=(len_b<n_lanes), SF=(len_a<n_lanes), OF=(T0&1).
+    a.ldr_uimm(T2, 17, off::RFLAGS, 64);
+    a.imm(T3, !0x8d5u64);
+    a.and(T2, T2, T3);
+    // CF (bit 0) = (T0 != 0)
+    a.zero(T0);
+    a.set(T1, NE);
+    a.or(T2, T2, T1);
+    // OF (bit 11) = (T0 & 1) << 11
+    a.bits(T1, T0, 0, 1);
+    a.lsl_imm(T1, T1, 11, 64);
+    a.or(T2, T2, T1);
+    // ZF (bit 6) = (len_b < n_lanes)
+    a.emit(0xb940_27e0 | T1); // len_b
+    a.imm(T3, n_lanes as u64);
+    a.cmp(T1, T3);
+    a.set(T1, LT);
+    a.lsl_imm(T1, T1, 6, 64);
+    a.or(T2, T2, T1);
+    // SF (bit 7) = (len_a < n_lanes)
+    a.emit(0xb940_23e0 | T1); // len_a
+    a.cmp(T1, T3);
+    a.set(T1, LT);
+    a.lsl_imm(T1, T1, 7, 64);
+    a.or(T2, T2, T1);
+    a.str_uimm(T2, 17, off::RFLAGS, 64);
+    emit_clear_lazy(a);
+
+    a.emit(0x9100_c3ff); // add sp, sp, #48
+    Outcome::clobber()
 }
