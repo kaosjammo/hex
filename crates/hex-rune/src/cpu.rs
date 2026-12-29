@@ -1,4 +1,7 @@
+use core::sync::atomic::{AtomicBool, Ordering};
 use hex_state::*;
+
+static HOST_CRYPTO: AtomicBool = AtomicBool::new(false);
 
 // Snapshot Wine's host PF_* bytes during ProcessInit, before the AMD64 probes.
 // Keep these separate from the guest feature table below.
@@ -39,11 +42,13 @@ pub fn probe_host() -> HostArm64Features {
     // unavailable mapping cannot fault the loader or masquerade as all zeroes.
     let mut pf = [0u8; 64];
     let n = crate::dispatch::read(0x7ffe_0274, &mut pf);
-    HostArm64Features((n == pf.len()).then(|| {
+    let feats = HostArm64Features((n == pf.len()).then(|| {
         pf.iter()
             .enumerate()
             .fold(0, |bits, (i, &v)| bits | (u64::from(v != 0) << i))
-    }))
+    }));
+    HOST_CRYPTO.store(feats.has_crypto(), Ordering::Release);
+    feats
 }
 
 impl core::fmt::Display for HostArm64Features {
@@ -78,11 +83,12 @@ impl core::fmt::Display for HostArm64Features {
 }
 
 // Windows PF_* indices for CX8, MMX, SSE, TSC, PAE, SSE2, DAZ, NX,
-// CX16, fast fail and RDTSCP. Do not advertise AVX or XSAVE.
+// SSE3 (13), CX16 (14), fast fail (23), RDTSCP (32), SSSE3 (36), SSE4.1 (37), SSE4.2 (38).
+// Do not advertise AVX (39), AVX2 (40), FMA, or XSAVE (17).
 pub fn feature(index: u32) -> u8 {
     u8::from(matches!(
         index,
-        2 | 3 | 6 | 8 | 9 | 10 | 11 | 12 | 14 | 23 | 32
+        2 | 3 | 6 | 8 | 9 | 10 | 11 | 12 | 13 | 14 | 23 | 32 | 36 | 37 | 38
     ))
 }
 
@@ -105,16 +111,45 @@ pub fn update(info: &mut Info) {
 }
 
 pub fn cpuid(state: &mut GuestState) {
-    let [a, b, c, d] = match state.gpr[RAX] as u32 {
-        0 => [
-            1,
+    let leaf = state.gpr[RAX] as u32;
+    let subleaf = state.gpr[RCX] as u32;
+    let crypto_bits = if HOST_CRYPTO.load(Ordering::Acquire) {
+        (1 << 1) | (1 << 25) // PCLMULQDQ | AES
+    } else {
+        0
+    };
+    let [a, b, c, d] = match (leaf, subleaf) {
+        (0, _) => [
+            7,
             u32::from_le_bytes(*b"Genu"),
             u32::from_le_bytes(*b"ntel"),
             u32::from_le_bytes(*b"ineI"),
         ],
-        1 => [0x6f6, 8 << 8, 1 << 13, 0x078b_fbff],
-        0x80000000 => [0x80000001, 0, 0, 0],
-        0x80000001 => [0, 0, 1, (1 << 11) | (1 << 20) | (1 << 27) | (1 << 29)],
+        // Leaf 1 ECX: SSE3(0), SSSE3(9), CX16(13), SSE4.1(19), SSE4.2(20), MOVBE(22), POPCNT(23)
+        // + PCLMULQDQ(1)/AES(25) when host crypto is present. FMA/XSAVE/OSXSAVE/AVX stay 0.
+        (1, _) => [
+            0x6f6,
+            8 << 8,
+            (1 << 0)
+                | (1 << 9)
+                | (1 << 13)
+                | (1 << 19)
+                | (1 << 20)
+                | (1 << 22)
+                | (1 << 23)
+                | crypto_bits,
+            0x078b_fbff,
+        ],
+        // Leaf 7 subleaf 0 EBX: BMI1(3), BMI2(8). AVX2(5) stays 0.
+        (7, 0) => [0, (1 << 3) | (1 << 8), 0, 0],
+        (0x80000000, _) => [0x80000001, 0, 0, 0],
+        // Extended leaf 0x80000001 ECX: LAHF_LM(0), ABM/LZCNT(5).
+        (0x80000001, _) => [
+            0,
+            0,
+            (1 << 0) | (1 << 5),
+            (1 << 11) | (1 << 20) | (1 << 27) | (1 << 29),
+        ],
         _ => [0; 4],
     };
     for (reg, value) in [(RAX, a), (RBX, b), (RCX, c), (RDX, d)] {
@@ -160,7 +195,9 @@ mod tests {
         s.gpr[RAX] = 7;
         s.gpr[RCX] = 0;
         cpuid(&mut s);
-        assert_eq!(s.gpr[RBX] & (1 << 5), 0); // AVX2
+        assert_eq!(s.gpr[RBX] & (1 << 5), 0); // AVX2 stays off
+        assert_ne!(s.gpr[RBX] & (1 << 3), 0); // BMI1
+        assert_ne!(s.gpr[RBX] & (1 << 8), 0); // BMI2
         s.gpr[RAX] = 1;
         cpuid(&mut s);
         for (index, reg, bit) in [
@@ -170,10 +207,16 @@ mod tests {
             (8, RDX, 4),
             (9, RDX, 6),
             (10, RDX, 26),
+            (13, RCX, 0),
             (14, RCX, 13),
+            (36, RCX, 9),
+            (37, RCX, 19),
+            (38, RCX, 20),
             (39, RCX, 28),
         ] {
             assert_eq!(feature(index), ((s.gpr[reg] >> bit) & 1) as u8);
         }
+        assert_ne!(s.gpr[RCX] & (1 << 22), 0); // MOVBE
+        assert_ne!(s.gpr[RCX] & (1 << 23), 0); // POPCNT
     }
 }

@@ -115,6 +115,7 @@ fn main() -> io::Result<()> {
                             has_lrcpc2: tier[0] == 2,
                             has_lse2: tier[0] == 2,
                             has_crc32: tier[0] == 2,
+                            has_crypto: tier[0] == 2,
                             escape_tso: tier[0] == 2,
                             ..Default::default()
                         };

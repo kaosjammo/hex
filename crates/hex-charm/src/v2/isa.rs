@@ -91,6 +91,31 @@ pub(crate) fn supports(i: &I) -> bool {
                 && matches!(width(i, 1), 8 | 16 | 32 | 64)
                 && matches!(i.op1_kind(), OpKind::Register | OpKind::Memory)
         }
+        Movbe => {
+            i.op_count() == 2
+                && matches!(w0, 16 | 32 | 64)
+                && ((i.op0_kind() == OpKind::Register
+                    && i.op0_register().is_gpr()
+                    && i.op1_kind() == OpKind::Memory)
+                    || (i.op0_kind() == OpKind::Memory
+                        && i.op1_kind() == OpKind::Register
+                        && i.op1_register().is_gpr()))
+        }
+        Aesenc | Aesenclast | Aesdec | Aesdeclast | Aesimc => {
+            i.op_count() == 2
+                && i.op0_kind() == OpKind::Register
+                && i.op0_register().is_xmm()
+                && ((i.op1_kind() == OpKind::Register && i.op1_register().is_xmm())
+                    || i.op1_kind() == OpKind::Memory)
+        }
+        Aeskeygenassist | Pclmulqdq => {
+            i.op_count() == 3
+                && i.op0_kind() == OpKind::Register
+                && i.op0_register().is_xmm()
+                && ((i.op1_kind() == OpKind::Register && i.op1_register().is_xmm())
+                    || i.op1_kind() == OpKind::Memory)
+                && i.try_immediate(2).is_ok()
+        }
         // SSSE3 + SSE4.1 128-bit XMM ops (exclude MMX!)
         Pshufb | Phsubw | Phsubd | Psignb | Psignw | Psignd => {
             i.op_count() == 2
@@ -423,6 +448,10 @@ pub(super) fn emit_ext(
             emit_bmi(a, i, w, mask, need_nzcv, ctx)
         }
         Crc32 => emit_crc32(a, i, ctx),
+        Movbe => emit_movbe(a, i, w, ctx),
+        Aesenc | Aesenclast | Aesdec | Aesdeclast | Aesimc | Aeskeygenassist | Pclmulqdq => {
+            emit_crypto(a, i, ctx)
+        }
         Pshufb | Pabsb | Pabsw | Pabsd | Palignr | Phaddw | Phaddd | Phsubw | Phsubd | Psignb
         | Psignw | Psignd | Pmovsxbw | Pmovsxbd | Pmovsxbq | Pmovsxwd | Pmovsxwq | Pmovsxdq
         | Pmovzxbw | Pmovzxbd | Pmovzxbq | Pmovzxwd | Pmovzxwq | Pmovzxdq | Pmulld | Pmaxsb
@@ -2342,6 +2371,122 @@ fn emit_avx(
     }
     if is_fp_arith {
         sync_fpsr_to_mxcsr(a);
+    }
+    Outcome::keep()
+}
+
+fn emit_movbe(a: &mut Asm, i: &I, w: u32, ctx: EmitCtx) -> Outcome {
+    let ord = is_ordered_mem(i, ctx);
+    let addr = mem_addr(a, i, w, ctx);
+    if i.op0_kind() == OpKind::Register {
+        let dst = gpr(i.op0_register());
+        emit_load(a, T0, addr, w, ord, ctx);
+        match w {
+            16 => {
+                a.emit(0x5ac0_0400 | (T0 << 5) | T0); // rev16 w6, w6
+                a.insert(dst, T0, 0, 16);
+            }
+            32 => a.emit(0x5ac0_0800 | (T0 << 5) | dst), // rev wd, w6
+            64 => a.emit(0xdac0_0c00 | (T0 << 5) | dst), // rev xd, x6
+            _ => return Outcome::UNHANDLED,
+        }
+    } else {
+        let src = gpr(i.op1_register());
+        match w {
+            16 => a.emit(0x5ac0_0400 | (src << 5) | T0),
+            32 => a.emit(0x5ac0_0800 | (src << 5) | T0),
+            64 => a.emit(0xdac0_0c00 | (src << 5) | T0),
+            _ => return Outcome::UNHANDLED,
+        }
+        emit_store(a, T0, addr, w, ord, ctx);
+    }
+    Outcome::keep()
+}
+
+fn emit_crypto(a: &mut Asm, i: &I, ctx: EmitCtx) -> Outcome {
+    if !ctx.has_crypto {
+        return Outcome::UNHANDLED;
+    }
+    let m = i.mnemonic();
+    let d_reg = i.op0_register();
+    let d_num = vec_reg_num(d_reg);
+    let s = load_xmm_any(a, i, 1, 128, 14, ctx);
+    let borrow_v13 = d_num >= 14;
+    let d = if borrow_v13 {
+        a.vstur(13, 16, hex_state::lazy_flags::Q13_SPILL_OFF, 128);
+        if !matches!(m, Aesimc | Aeskeygenassist) {
+            a.vldr_uimm(13, 17, off::xmm(d_num), 128);
+        }
+        13u32
+    } else {
+        d_num as u32
+    };
+    match m {
+        Aesenc | Aesenclast | Aesdec | Aesdeclast => {
+            // Preserve s if aliased with d (e.g. `aesenc xmm0, xmm0`) before AESE/AESD mutates d.
+            let rkey = if s == d {
+                a.emit(0x4ea0_1c00 | (s << 16) | (s << 5) | 14);
+                14
+            } else {
+                s
+            };
+            a.emit(0x4f00_e400 | 15); // movi v15.16b, #0
+            let step = if matches!(m, Aesenc | Aesenclast) {
+                0x4e28_4800u32 // aese
+            } else {
+                0x4e28_5800u32 // aesd
+            };
+            a.emit(step | (15 << 5) | d);
+            if m == Aesenc {
+                a.emit(0x4e28_6800 | (d << 5) | d); // aesmc
+            } else if m == Aesdec {
+                a.emit(0x4e28_7800 | (d << 5) | d); // aesimc
+            }
+            a.emit(0x6e20_1c00 | (rkey << 16) | (d << 5) | d); // eor vd, vd, rkey
+        }
+        Aesimc => {
+            a.emit(0x4e28_7800 | (s << 5) | d); // aesimc vd.16b, vs.16b
+        }
+        Aeskeygenassist => {
+            if s != 14 {
+                a.emit(0x4ea0_1c00 | (s << 16) | (s << 5) | 14);
+            }
+            a.emit(0x4f00_e400 | 15); // movi v15.16b, #0
+            a.emit(0x4e28_4800 | (15 << 5) | 14); // aese v14.16b, v15.16b (ShiftRows(SubBytes(src)))
+            a.imm(T0, 0x040b_0e01_0b0e_0104u64);
+            a.emit(0x4e08_1c00 | (T0 << 5) | 15); // ins v15.d[0], x6
+            a.imm(T1, 0x0c03_0609_0306_090cu64);
+            a.emit(0x4e18_1c00 | (T1 << 5) | 15); // ins v15.d[1], x7
+            a.emit(0x4e00_0000 | (15 << 16) | (14 << 5) | d); // tbl vd.16b, {v14.16b}, v15.16b
+            let rcon = i.immediate8() as u64;
+            if rcon != 0 {
+                a.imm(T0, rcon << 32);
+                a.emit(0x4e08_0c00 | (T0 << 5) | 15); // dup v15.2d, x6
+                a.emit(0x6e20_1c00 | (15 << 16) | (d << 5) | d); // eor vd.16b, vd.16b, v15.16b
+            }
+        }
+        Pclmulqdq => {
+            let imm = i.immediate8();
+            let lo_d = (imm & 1) == 0;
+            let lo_s = (imm & 0x10) == 0;
+            match (lo_d, lo_s) {
+                (true, true) => a.emit(0x0ee0_e000 | (s << 16) | (d << 5) | d), // pmull vd.1q, vd.1d, vs.1d
+                (false, false) => a.emit(0x4ee0_e000 | (s << 16) | (d << 5) | d), // pmull2 vd.1q, vd.2d, vs.2d
+                (false, true) => {
+                    a.emit(0x4e18_0400 | (d << 5) | 15); // dup v15.2d, vd.d[1]
+                    a.emit(0x0ee0_e000 | (s << 16) | (15 << 5) | d); // pmull vd.1q, v15.1d, vs.1d
+                }
+                (true, false) => {
+                    a.emit(0x4e18_0400 | (s << 5) | 15); // dup v15.2d, vs.d[1]
+                    a.emit(0x0ee0_e000 | (15 << 16) | (d << 5) | d); // pmull vd.1q, vd.1d, v15.1d
+                }
+            }
+        }
+        _ => unreachable!(),
+    }
+    if borrow_v13 {
+        a.vstr_uimm(13, 17, off::xmm(d_num), 128);
+        a.vldur(13, 16, hex_state::lazy_flags::Q13_SPILL_OFF, 128);
     }
     Outcome::keep()
 }
