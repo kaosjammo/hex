@@ -76,7 +76,9 @@ unsafe extern "system" fn ResetToConsistentState(rec: *mut u8, guest: *mut u8, h
             return;
         }
         let pc = host.add(0x108).cast::<usize>().read();
-        if let Some((rip, _, pins, recipe)) = hex_curse::lookup_fault_with_recipe(pc) {
+        if let Some((rip, _, pins, recipe, xmm_remap)) =
+            hex_curse::lookup_fault_with_recipe_xmm(pc)
+        {
             let exc_code = rec.cast::<u32>().read_unaligned();
             if persistent != (pins == hex_state::V2_GPRS) {
                 return;
@@ -116,6 +118,22 @@ unsafe extern "system" fn ResetToConsistentState(rec: *mut u8, guest: *mut u8, h
             context::repair(rec, guest, active, rip);
             if persistent {
                 core::ptr::copy_nonoverlapping(host.add(0x110), guest.add(0x1a0), 14 * 16);
+                for (i, &slot) in xmm_remap.iter().enumerate() {
+                    if slot < 14 {
+                        let s = slot as usize;
+                        // `host.V[s]` holds live guest `xmm[14+i]`; `(*active).xmm[s]` holds saved `xmm[s]`.
+                        core::ptr::copy_nonoverlapping(
+                            host.add(0x110 + s * 16),
+                            guest.add(0x1a0 + (14 + i) * 16),
+                            16,
+                        );
+                        core::ptr::copy_nonoverlapping(
+                            (&(*active).xmm[s] as *const [u64; 2]).cast::<u8>(),
+                            guest.add(0x1a0 + s * 16),
+                            16,
+                        );
+                    }
+                }
                 // Wine under QEMU can classify the faulting store as a read.
                 // The CURSE match and active epoch pin keep this PC mapped.
                 // Only correct known v2 store forms on access violations.
@@ -169,8 +187,15 @@ unsafe extern "system" fn ResetToConsistentState(rec: *mut u8, guest: *mut u8, h
             }
             if recipe.op != hex_state::FlagOp::None {
                 let host_x6 = host.add(8 + 8 * 6).cast::<u64>().read_unaligned();
+                let host_x7 = host.add(8 + 8 * 7).cast::<u64>().read_unaligned();
                 let host_cpsr = host.add(4).cast::<u32>().read_unaligned();
-                flags = recipe.reconstruct_with_ctx(flags, &recovered_gpr, host_x6, host_cpsr);
+                flags = recipe.reconstruct_with_t0_t1_cpsr(
+                    flags,
+                    &recovered_gpr,
+                    host_x6,
+                    host_x7,
+                    host_cpsr,
+                );
                 guest.add(0x44).cast::<u32>().write_unaligned(flags as u32);
             }
             trace!("fault pins={pins:?}");

@@ -142,7 +142,8 @@ impl PartialOrd for StartOff {
 }
 
 const FLAG_V2_PINS: u16 = 0x8000;
-const LEN_MASK: u16 = 0x7fff;
+const FLAG_XMM_REMAP: u16 = 0x4000;
+const LEN_MASK: u16 = 0x3fff;
 
 /// Compact 24-byte block metadata (down from 40 bytes; 40% less RAM across both RCU banks!).
 #[derive(Clone, Copy)]
@@ -173,6 +174,10 @@ impl BlockMeta {
     #[inline]
     fn is_v2(&self) -> bool {
         (self.pts_len_flags & FLAG_V2_PINS) != 0
+    }
+    #[inline]
+    fn has_xmm_remap(&self) -> bool {
+        (self.pts_len_flags & FLAG_XMM_REMAP) != 0
     }
     #[inline]
     fn pts_bytes(&self) -> usize {
@@ -797,6 +802,7 @@ fn commit_encoded(
     len: usize,
     epoch: Option<u64>,
     is_v2: bool,
+    has_xmm_remap: bool,
     point_count: u16,
     pts_bytes: &[u8],
     rec_bytes: &[u8],
@@ -831,7 +837,9 @@ fn commit_encoded(
     let Some(rec_loc) = (unsafe { RECIPES_ARENA.append(rec_bytes) }) else {
         return false;
     };
-    let pts_len_flags = (pts_bytes.len() as u16) | if is_v2 { FLAG_V2_PINS } else { 0 };
+    let pts_len_flags = (pts_bytes.len() as u16)
+        | if is_v2 { FLAG_V2_PINS } else { 0 }
+        | if has_xmm_remap { FLAG_XMM_REMAP } else { 0 };
     let meta = BlockMeta {
         start_off: StartOff((host & SLAB_MASK) as u32),
         host_len: host_len_u32,
@@ -860,11 +868,27 @@ pub fn register_trace_tuples(
     pins: [u8; 16],
     recipes: &[(u32, hex_state::FlagRecipe)],
 ) -> bool {
+    register_trace_tuples_xmm(host, len, epoch, map, pins, recipes, [0xff, 0xff])
+}
+
+pub fn register_trace_tuples_xmm(
+    host: usize,
+    len: usize,
+    epoch: u64,
+    map: &[(u32, u64, u8)],
+    pins: [u8; 16],
+    recipes: &[(u32, hex_state::FlagRecipe)],
+    xmm_remap: [u8; 2],
+) -> bool {
     let is_v2 = pins == hex_state::V2_GPRS;
     if !is_v2 && pins.iter().any(|&r| !matches!(r, 0 | 20..=22 | 25..=27)) {
         return false;
     }
+    let has_xmm_remap = is_v2 && (xmm_remap[0] < 14 || xmm_remap[1] < 14);
     let mut pts_buf = SmallBytes::<256>::new();
+    if has_xmm_remap {
+        pts_buf.extend_from_slice(&xmm_remap);
+    }
     let Some(point_count) = encode_points_into(
         &mut pts_buf,
         pins,
@@ -882,6 +906,7 @@ pub fn register_trace_tuples(
         len,
         Some(epoch),
         is_v2,
+        has_xmm_remap,
         point_count,
         pts_buf.as_slice(),
         rec_buf.as_slice(),
@@ -922,6 +947,7 @@ fn register(
         host_len,
         epoch,
         is_v2,
+        false,
         point_count,
         pts_buf.as_slice(),
         rec_buf.as_slice(),
@@ -971,6 +997,12 @@ pub fn lookup_fault(host_pc: usize) -> Option<(u64, u8, [u8; 16])> {
 pub fn lookup_fault_with_recipe(
     host_pc: usize,
 ) -> Option<(u64, u8, [u8; 16], hex_state::FlagRecipe)> {
+    lookup_fault_with_recipe_xmm(host_pc).map(|(ip, len, pins, rec, _)| (ip, len, pins, rec))
+}
+
+pub fn lookup_fault_with_recipe_xmm(
+    host_pc: usize,
+) -> Option<(u64, u8, [u8; 16], hex_state::FlagRecipe, [u8; 2])> {
     read(|index| {
         let (sid, block) = index.predecessor_inclusive(host_pc)?;
         if host_pc >= block.end(sid) {
@@ -978,15 +1010,22 @@ pub fn lookup_fault_with_recipe(
         }
         let offset = host_pc - block.start(sid);
         let raw = POINTS_ARENA.get_slice(block.pts_loc, block.pts_bytes());
-        let (pins, pts_data) = if block.is_v2() {
-            (hex_state::V2_GPRS, raw)
+        let (pins, xmm_remap, pts_data) = if block.is_v2() {
+            if block.has_xmm_remap() {
+                if raw.len() < 2 {
+                    return None;
+                }
+                (hex_state::V2_GPRS, [raw[0], raw[1]], &raw[2..])
+            } else {
+                (hex_state::V2_GPRS, [0xff, 0xff], raw)
+            }
         } else {
             if raw.len() < 16 {
                 return None;
             }
             let mut p = [0u8; 16];
             p.copy_from_slice(&raw[..16]);
-            (p, &raw[16..])
+            (p, [0xff, 0xff], &raw[16..])
         };
         let (point_host, point_guest, point_len) =
             decode_point_at(pts_data, block.point_count as usize, offset)?;
@@ -996,6 +1035,6 @@ pub fn lookup_fault_with_recipe(
             let rec_data = RECIPES_ARENA.get_slice(block.rec_loc, block.rec_len as usize);
             decode_recipe_at(rec_data, point_host)
         };
-        Some((point_guest, point_len, pins, recipe))
+        Some((point_guest, point_len, pins, recipe, xmm_remap))
     })
 }

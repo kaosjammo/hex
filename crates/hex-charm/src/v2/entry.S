@@ -31,6 +31,19 @@
     // Save outer frame's (ras_base_sp, ras_top_sp) for nested ExitToX64 callbacks.
     ldp x9, x10, [x16, #-0x40]
     stp x9, x10, [sp, #0x90]
+    // Save host FPCR and sync GuestState.mxcsr (rounding mode + FTZ) -> FPCR, clear FPSR.
+    mrs x9, fpcr
+    str x9, [sp, #0xa0]
+    ldr w9, [x17, #0x0a4]
+    mov x10, xzr
+    ubfx x12, x9, #13, #1
+    bfi x10, x12, #23, #1
+    ubfx x12, x9, #14, #1
+    bfi x10, x12, #22, #1
+    ubfx x12, x9, #15, #1
+    bfi x10, x12, #24, #1
+    msr fpcr, x10
+    msr fpsr, xzr
     stur xzr, [x16, #-0x80]
     adr x9, hex_v2_flush_flags
     adr x10, hex_v2_flush_cf
@@ -126,6 +139,21 @@ hex_v2_exit:
     str x6, [x17, #0x80]
     str w7, [x17, #0xa0]
     str x9, [x17, #0xa8]
+    // Fold hardware FPSR sticky flags into GuestState.mxcsr and restore host FPCR.
+    mrs x9, fpsr
+    cbz x9, .Lexit_no_fpsr
+    ldr w10, [x17, #0x0a4]
+    ubfx x6, x9, #0, #1
+    ubfx x7, x9, #1, #4
+    bfi x6, x7, #2, #4
+    ubfx x7, x9, #7, #1
+    bfi x6, x7, #1, #1
+    orr w10, w10, w6
+    str w10, [x17, #0x0a4]
+    msr fpsr, xzr
+.Lexit_no_fpsr:
+    ldr x9, [sp, #0xa0]
+    msr fpcr, x9
     ldur x9, [x16, #-0x80]
     cbz x9, .Lexit_no_lazy
     bl hex_v2_flush_flags
@@ -168,6 +196,8 @@ hex_v2_flush_flags:
     stp x6, x7, [x16, #-0x20]
     ldp x6, x7, [x16, #-0x78]
     stur xzr, [x16, #-0x80]
+    tbnz x9, #63, .Llf_with_ovr
+.Llf_no_ovr:
     lsr x10, x9, #6
     tst x9, #32
     csel x7, x10, x7, ne
@@ -370,10 +400,34 @@ hex_v2_flush_flags:
     ldp x6, x7, [x16, #-0x20]
     ret
 
+.Llf_with_ovr:
+    // Save original lazy_op (bits [63:60] = [ovr_en, cf_only, CF, OF]) and LR in
+    // dead lazy_lhs/lazy_rhs slots (lazy_op is already cleared to 0).
+    stp x9, x30, [x16, #-0x78]
+    and x9, x9, #0xffff
+    bl .Llf_no_ovr
+    ldp x9, x30, [x16, #-0x78]
+    ldr x10, [x17, #0x88]
+    ubfx x12, x9, #61, #1
+    bfxil x10, x12, #0, #1
+    tbnz x9, #62, .Llf_ovr_store
+    ubfx x12, x9, #60, #1
+    bfi x10, x12, #11, #1
+.Llf_ovr_store:
+    str x10, [x17, #0x88]
+    ret
+
 // Fast CF-only materialisation for non-faulting register INC/DEC and ADC/SBB.
 // Preserves all guest regs, x6, x7, x11, x16, x17, sp, v0..v15. Clobbers x9, x10, x12, NZCV.
 hex_v2_flush_cf:
     stur xzr, [x16, #-0x80]
+    tbz x9, #63, .Lcf_no_ovr
+    ldr x10, [x17, #0x88]
+    ubfx x12, x9, #61, #1
+    bfxil x10, x12, #0, #1
+    str x10, [x17, #0x88]
+    ret
+.Lcf_no_ovr:
     and w10, w9, #31
     cmp w10, #14
     b.ne .Lcf_not_sub32_fast

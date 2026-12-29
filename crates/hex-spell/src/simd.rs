@@ -67,9 +67,10 @@ impl Asm {
                 return Ok(());
             }
             Addss | Subss | Mulss | Divss | Sqrtss | Minss | Maxss | Addsd | Subsd | Mulsd
-            | Divsd | Sqrtsd | Minsd | Maxsd | Addps | Subps | Mulps | Divps | Addpd | Subpd
-            | Mulpd | Divpd | Ucomiss | Comiss | Ucomisd | Comisd | Cvtsi2ss | Cvtsi2sd
-            | Cvtss2si | Cvtsd2si | Cvttss2si | Cvttsd2si | Cvtss2sd | Cvtsd2ss => {
+            | Divsd | Sqrtsd | Minsd | Maxsd | Addps | Subps | Mulps | Divps | Sqrtps | Minps
+            | Maxps | Addpd | Subpd | Mulpd | Divpd | Sqrtpd | Minpd | Maxpd | Ucomiss | Comiss
+            | Ucomisd | Comisd | Cvtsi2ss
+            | Cvtsi2sd | Cvtss2si | Cvtsd2si | Cvttss2si | Cvttsd2si | Cvtss2sd | Cvtsd2ss => {
                 self.fp_begin();
                 self.floating(i, o, src, s)?;
                 self.fp_end();
@@ -176,6 +177,34 @@ impl Asm {
                 self.put(2, o);
                 return Ok(());
             }
+            Movmskps => {
+                self.vload(1, src, s, 128);
+                self.emit(0x4e083c20); // umov x0, v1.d[0]
+                self.emit(0x4e183c21); // umov x1, v1.d[1]
+                self.mov(2, ZR);
+                self.bit(3, 0, 31);
+                self.insert(2, 3, 0, 1);
+                self.bit(3, 0, 63);
+                self.insert(2, 3, 1, 1);
+                self.bit(3, 1, 31);
+                self.insert(2, 3, 2, 1);
+                self.bit(3, 1, 63);
+                self.insert(2, 3, 3, 1);
+                self.put(2, o);
+                return Ok(());
+            }
+            Movmskpd => {
+                self.vload(1, src, s, 128);
+                self.emit(0x4e083c20);
+                self.emit(0x4e183c21);
+                self.mov(2, ZR);
+                self.bit(3, 0, 63);
+                self.insert(2, 3, 0, 1);
+                self.bit(3, 1, 63);
+                self.insert(2, 3, 1, 1);
+                self.put(2, o);
+                return Ok(());
+            }
             _ => (),
         }
         self.vload(0, dst, o, 128);
@@ -206,6 +235,11 @@ impl Asm {
             Paddb | Paddw | Paddd | Paddq => 0x4e218400 | lane,
             Psubb | Psubw | Psubd | Psubq => 0x6e218400 | lane,
             Pmullw => 0x4e619c00,
+            Pmuludq => {
+                self.emit(0x4e801802); // uzp1 v2.4s, v0.4s, v0.4s
+                self.emit(0x4e811823); // uzp1 v3.4s, v1.4s, v1.4s
+                0x2ea3c040 // umull v0.2d, v2.2s, v3.2s
+            }
             Pmaxsw => 0x4e616400,
             Pminsw => 0x4e616c00,
             Pmaxub => 0x6e216400,
@@ -389,6 +423,9 @@ impl Asm {
                 | Subpd
                 | Mulpd
                 | Divpd
+                | Sqrtpd
+                | Minpd
+                | Maxpd
                 | Ucomisd
                 | Comisd
                 | Cvtsi2sd
@@ -398,7 +435,20 @@ impl Asm {
         );
         let packed = matches!(
             m,
-            Addps | Subps | Mulps | Divps | Addpd | Subpd | Mulpd | Divpd
+            Addps
+                | Subps
+                | Mulps
+                | Divps
+                | Sqrtps
+                | Minps
+                | Maxps
+                | Addpd
+                | Subpd
+                | Mulpd
+                | Divpd
+                | Sqrtpd
+                | Minpd
+                | Maxpd
         );
         let ty = u32::from(double) << 22;
         let w = if packed {
@@ -468,7 +518,17 @@ impl Asm {
             }
             return Ok(());
         }
-        let sqrt = matches!(m, Sqrtss | Sqrtsd);
+        if matches!(m, Minps | Minpd | Maxps | Maxpd) {
+            if matches!(m, Minps | Minpd) {
+                self.emit(0x6ea0_e422 | ty); // fcmgt v2, v1, v0
+            } else {
+                self.emit(0x6ea1_e402 | ty); // fcmgt v2, v0, v1
+            }
+            self.emit(0x6ee2_1c20); // bif v0.16b, v1.16b, v2.16b
+            self.vstore(0, STATE, o, 128);
+            return Ok(());
+        }
+        let sqrt = matches!(m, Sqrtss | Sqrtsd | Sqrtps | Sqrtpd);
         if !sqrt {
             self.emit(0x4ea01c02)
         } // preserve operand one in v2
@@ -483,6 +543,7 @@ impl Asm {
                 Subps | Subpd => 0x4ea1d400,
                 Mulps | Mulpd => 0x6e21dc00,
                 Divps | Divpd => 0x6e21fc00,
+                Sqrtps | Sqrtpd => 0x6ea1f820,
                 _ => return Err(()),
             },
         );

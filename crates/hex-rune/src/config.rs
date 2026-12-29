@@ -10,6 +10,8 @@ pub struct Config {
     pub chain: bool,
     pub ibc: bool,
     pub cache: bool,
+    #[cfg_attr(not(target_arch = "arm64ec"), allow(dead_code))]
+    pub single_thread: bool,
     pub profile: bool,
     pub host_arm64_features: crate::cpu::HostArm64Features,
     pub charm: hex_charm::CharmConfig,
@@ -31,6 +33,7 @@ impl Config {
             chain: true,
             ibc: true,
             cache: true,
+            single_thread: true,
             profile: false,
             host_arm64_features,
             charm: Default::default(),
@@ -75,8 +78,8 @@ pub(crate) fn apply_engine<'a>(
             v2.charm.has_crc32 = cfg.host_arm64_features.has_crc32();
             v2.charm.gs_is_x18 = gs_is_x18;
             v2.charm.escape_tso = true;
-            v2.charm.max_trace_blocks = 8;
-            v2.charm.max_trace_insns = 96;
+            v2.charm.max_trace_blocks = 12;
+            v2.charm.max_trace_insns = 192;
             v2.charm.img_anchor = if img_base >= 0x1_0000 {
                 img_base.wrapping_add(0x00a0_0000) & !0xfff
             } else {
@@ -159,6 +162,7 @@ pub fn init() {
                     explicit_cache = flag;
                 }
                 "HEX_V2_HOT" => v2.hot = flag,
+                "HEX_SINGLE_THREAD" => v2.single_thread = flag,
                 "HEX_V2_DIAG_UNSAFE_NO_BARRIERS" => v2.charm.v2_diag_no_barriers = flag,
                 "HEX_V2_CHAIN" => v2.chain = flag,
                 "HEX_V2_INLINE_IBC" => v2.ibc = flag,
@@ -225,8 +229,8 @@ mod tests {
         assert!(cfg.v2);
         assert!(cfg.cache);
         assert!(cfg.charm.escape_tso);
-        assert_eq!(cfg.charm.max_trace_blocks, 8);
-        assert_eq!(cfg.charm.max_trace_insns, 96);
+        assert_eq!(cfg.charm.max_trace_blocks, 12);
+        assert_eq!(cfg.charm.max_trace_insns, 192);
         assert_eq!(cfg.mb, 64);
         assert!(clear_pack);
     }

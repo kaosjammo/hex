@@ -61,6 +61,9 @@ pub enum ExitKind {
     Trap = 8,
     /// Guest `XGETBV` instruction.
     Xgetbv = 9,
+    /// Speculative hardware FP raised `FPSR.IOC`; XMM state restored to `state.rip`,
+    /// `exit_aux` holds the trace entry RIP to recompile in exact FP mode.
+    FpDeopt = 10,
 }
 
 /// Architectural x86-64 thread state passed to every SPELL/CHARM/MAGIC block
@@ -223,10 +226,22 @@ pub enum FlagOp {
     DecCpsrCInv = 16,
     /// `BT r, imm`: updates ONLY `CF = (lhs_reg >> imm) & 1`, preserving `OF/SF/ZF/AF/PF`.
     Bt = 17,
+    /// 2/3-op signed `IMUL` (`lhs * rhs`): updates `CF = OF = signed_overflow` (32/64-bit).
+    Imul = 18,
+    /// `SHL/SAL r, imm` (`1 <= imm < w`): pre-shift value in `lhs_reg` (`SCRATCH_T0`), count in `imm`.
+    Shl = 19,
+    /// `SHR r, imm` (`1 <= imm < w`): pre-shift value in `lhs_reg` (`SCRATCH_T0`), count in `imm`.
+    Shr = 20,
+    /// `SAR r, imm` (`1 <= imm < w`): pre-shift value in `lhs_reg` (`SCRATCH_T0`), count in `imm`.
+    Sar = 21,
+    /// ARM64 `fcmp` NZCV in `cpsr` -> x86 `UCOMIS`/`COMIS` flags (`CF=N^V`, `PF=V`, `ZF=Z|V`).
+    FpCmp = 22,
 }
 
 /// Sentinel `FlagRecipe::lhs_reg` value indicating host scratch register `T0` (`x6`).
 pub const SCRATCH_T0: u8 = 16;
+/// Sentinel `FlagRecipe::rhs_reg` value indicating host scratch register `T1` (`x7`).
+pub const SCRATCH_T1: u8 = 17;
 
 #[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
 pub struct FlagRecipe {
@@ -267,6 +282,19 @@ impl FlagRecipe {
         t0: u64,
         cpsr: u32,
     ) -> u64 {
+        self.reconstruct_with_t0_t1_cpsr(base_rflags, gpr, t0, 0, cpsr)
+    }
+
+    /// Reconstruct exact x86-64 RFLAGS, supplying host scratch `T0` (`x6`),
+    /// `T1` (`x7`), and ARM64 `Cpsr` (for hardware `NZCV.C` bit 29).
+    pub fn reconstruct_with_t0_t1_cpsr(
+        self,
+        base_rflags: u64,
+        gpr: &[u64; 16],
+        t0: u64,
+        t1: u64,
+        cpsr: u32,
+    ) -> u64 {
         if self.op == FlagOp::None {
             return base_rflags;
         }
@@ -275,6 +303,8 @@ impl FlagRecipe {
         let sign_bit = 1u64 << (w - 1);
         let rhs_val = if self.rhs_reg < 16 {
             gpr[self.rhs_reg as usize]
+        } else if self.rhs_reg == SCRATCH_T1 {
+            t1
         } else {
             self.imm as i64 as u64
         } & mask;
@@ -293,6 +323,41 @@ impl FlagRecipe {
             }
             return f;
         }
+        if self.op == FlagOp::FpCmp {
+            let n = (cpsr >> 31) & 1;
+            let z = (cpsr >> 30) & 1;
+            let v = (cpsr >> 28) & 1;
+            let cf = (n ^ v) as u64;
+            let pf = v as u64;
+            let zf = (z | v) as u64;
+            return (base_rflags & !rflags::ARITH_MASK) | cf | (pf << 2) | (zf << 6);
+        }
+        if self.op == FlagOp::Imul {
+            let ovf = if w == 64 {
+                let prod = (lhs_val as i64 as i128).wrapping_mul(rhs_val as i64 as i128);
+                prod != (prod as i64 as i128)
+            } else {
+                let prod = (lhs_val as i32 as i64).wrapping_mul(rhs_val as i32 as i64);
+                prod != (prod as i32 as i64)
+            };
+            let mut f = base_rflags & !(rflags::CF | rflags::OF);
+            if ovf {
+                f |= rflags::CF | rflags::OF;
+            }
+            return f;
+        }
+        if matches!(self.op, FlagOp::Shl | FlagOp::Shr | FlagOp::Sar) {
+            let op_code = match (self.op, w) {
+                (FlagOp::Shl, 32) => lazy_flags::OP_SHL32,
+                (FlagOp::Shl, 64) => lazy_flags::OP_SHL64,
+                (FlagOp::Shr, 32) => lazy_flags::OP_SHR32,
+                (FlagOp::Shr, 64) => lazy_flags::OP_SHR64,
+                (FlagOp::Sar, 32) => lazy_flags::OP_SAR32,
+                (FlagOp::Sar, 64) => lazy_flags::OP_SAR64,
+                _ => return base_rflags,
+            };
+            return lazy_flags::reconstruct(base_rflags, op_code, lhs_val, self.imm as u64);
+        }
 
         let mut flags = base_rflags & !rflags::ARITH_MASK;
         let set_szp = |f: &mut u64, res: u64| {
@@ -308,7 +373,10 @@ impl FlagRecipe {
         };
 
         match self.op {
-            FlagOp::None | FlagOp::Bt => return base_rflags,
+            FlagOp::None | FlagOp::Bt | FlagOp::Imul | FlagOp::Shl | FlagOp::Shr | FlagOp::Sar
+            | FlagOp::FpCmp => {
+                return base_rflags;
+            }
             FlagOp::ZeroConst => {
                 flags |= rflags::ZF | rflags::PF;
             }
@@ -473,6 +541,24 @@ pub mod lazy_flags {
     }
 
     pub fn reconstruct(base_rflags: u64, op: u64, lhs: u64, rhs: u64) -> u64 {
+        if op == 0 {
+            return base_rflags;
+        }
+        let ovr_en = (op >> 63) != 0;
+        let ovr_cf_only = ((op >> 62) & 1) != 0;
+        let ovr_cf = (op >> 61) & 1;
+        let ovr_of = (op >> 60) & 1;
+        let mut flags = reconstruct_inner(base_rflags, op & 0xffff, lhs, rhs);
+        if ovr_en {
+            flags = (flags & !rflags::CF) | (ovr_cf * rflags::CF);
+            if !ovr_cf_only {
+                flags = (flags & !rflags::OF) | (ovr_of * rflags::OF);
+            }
+        }
+        flags
+    }
+
+    fn reconstruct_inner(base_rflags: u64, op: u64, lhs: u64, rhs: u64) -> u64 {
         if op == 0 {
             return base_rflags;
         }
