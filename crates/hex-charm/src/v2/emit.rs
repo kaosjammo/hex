@@ -53,6 +53,7 @@ pub(super) enum EaCache {
     None,
     Const(u64),
     BaseDisp(u32, i64),
+    BaseIdxDisp(u32, u32, u8, i64),
 }
 
 #[derive(Clone, Copy)]
@@ -66,6 +67,7 @@ pub(super) struct EmitCtx {
     pub gs_is_x18: bool,
     pub img_anchor: u64,
     pub ea: EaCache,
+    pub rax_dead: bool,
 }
 
 #[derive(Clone, Copy)]
@@ -402,6 +404,42 @@ pub(super) fn mem_addr(a: &mut Asm, i: &I, access_w: u32, ctx: EmitCtx) -> Addr 
                 };
             }
             let shift = i.memory_index_scale().trailing_zeros();
+            if let EaCache::BaseIdxDisp(pb, pidx, pshift, pdisp) = ctx.ea
+                && pb == b
+                && pidx == idx
+                && pshift == shift as u8
+            {
+                if force_base && !ctx.use_lrcpc2 {
+                    let delta = disp.wrapping_sub(pdisp);
+                    if delta == 0 {
+                        return Addr::Base(EA);
+                    }
+                    if (0..4096).contains(&delta) {
+                        a.add_imm(EA, EA, delta as u32, false, 64, false);
+                        return Addr::Base(EA);
+                    }
+                    if (-4095..0).contains(&delta) {
+                        a.sub_imm(EA, EA, (-delta) as u32, false, 64, false);
+                        return Addr::Base(EA);
+                    }
+                } else if pdisp == 0 && !force_base {
+                    if disp == 0 {
+                        return Addr::Base(EA);
+                    }
+                    if disp >= 0 && (disp as usize) % bytes == 0 && (disp as usize) / bytes < 4096 {
+                        return Addr::UImm12 {
+                            base: EA,
+                            off: disp as usize,
+                        };
+                    }
+                    if (-256..=255).contains(&disp) {
+                        return Addr::SImm9 {
+                            base: EA,
+                            simm9: disp as i32,
+                        };
+                    }
+                }
+            }
             a.op(0x8b000000 | (shift << 10), EA, b, idx);
             if disp == 0 {
                 return Addr::Base(EA);
@@ -676,48 +714,50 @@ fn write_gpr(a: &mut Asm, r: Reg, w: u32, val: u32) {
     }
 }
 
-/// Flush any pending Global Lazy Flag op from `[sp, #0x190..0x1a8]` into `GuestState.rflags`.
-/// Preserves all guest GPRs, `T0` (`x6`), `T1` (`x7`), `x11` (`IMG_ANCHOR`), `x16`, `x17`, `sp`, and `v0..v15`.
+/// Flush any pending Global Lazy Flag op from `[x16, #-0x80..-0x68]` into `GuestState.rflags`.
+/// Preserves all guest GPRs, `T0` (`x6`), `T1` (`x7`), `x11` (`IMG_ANCHOR`), `x16`, `x17`, `x30`, `sp`, and `v0..v15`.
 /// Clobbers `T2` (`x9`), `T3` (`x10`), `EA` (`x12`), and `NZCV`.
 pub(super) fn emit_flush_lazy(a: &mut Asm) {
-    a.ldr_uimm(T2, 31, lazy_flags::OP_OFF, 64);
+    a.ldur(T2, 16, lazy_flags::OP_OFF, 64);
     let skip = a.cbz(T2, 64);
-    a.ldr_uimm(T3, 31, lazy_flags::FN_OFF, 64);
+    a.stur(30, 16, lazy_flags::LR_TMP_OFF, 64);
+    a.ldur(T3, 16, lazy_flags::FN_OFF, 64);
     a.emit(0xd63f0140); // blr x10 (hex_v2_flush_flags)
-    a.ldr_uimm(30, 31, lazy_flags::LR_SAVE_OFF, 64);
+    a.ldur(30, 16, lazy_flags::LR_TMP_OFF, 64);
     a.patch(skip);
 }
 
 /// Fast CF-only flush for non-faulting register `INC`/`DEC` that immediately overwrites `lazy_op`.
 fn emit_flush_lazy_cf(a: &mut Asm) {
-    a.ldr_uimm(T2, 31, lazy_flags::OP_OFF, 64);
+    a.ldur(T2, 16, lazy_flags::OP_OFF, 64);
     let skip = a.cbz(T2, 64);
-    a.ldr_uimm(T3, 31, lazy_flags::FN_CF_OFF, 64);
+    a.stur(30, 16, lazy_flags::LR_TMP_OFF, 64);
+    a.ldur(T3, 16, lazy_flags::FN_CF_OFF, 64);
     a.emit(0xd63f0140); // blr x10 (hex_v2_flush_cf)
-    a.ldr_uimm(30, 31, lazy_flags::LR_SAVE_OFF, 64);
+    a.ldur(30, 16, lazy_flags::LR_TMP_OFF, 64);
     a.patch(skip);
 }
 
 pub(super) fn emit_clear_lazy(a: &mut Asm) {
-    a.str_uimm(ZR, 31, lazy_flags::OP_OFF, 64);
+    a.stur(ZR, 16, lazy_flags::OP_OFF, 64);
 }
 
 pub(super) fn emit_store_lazy_logic(a: &mut Asm, w: u32, res: u32) {
     a.imm(T2, lazy_flags::encode(lazy_flags::KIND_LOGIC, w));
-    a.stp_off(T2, res, 31, lazy_flags::OP_OFF as i32);
+    a.stp_off(T2, res, 16, lazy_flags::OP_OFF);
 }
 
 fn emit_store_lazy_binop(a: &mut Asm, kind: u64, w: u32, lhs: u32, rhs: u32) {
     a.imm(T2, lazy_flags::encode(kind, w));
-    a.str_uimm(T2, 31, lazy_flags::OP_OFF, 64);
-    a.stp_off(lhs, rhs, 31, lazy_flags::LHS_OFF as i32);
+    a.stur(T2, 16, lazy_flags::OP_OFF, 64);
+    a.stp_off(lhs, rhs, 16, lazy_flags::LHS_OFF);
 }
 
 /// Compact 2-instruction, 1-`STP` lazy flag store for `Add`/`Sub`/`Cmp` with immediate `imm < 1024`.
 fn emit_store_lazy_binop_imm(a: &mut Asm, kind: u64, w: u32, lhs: u32, imm: u64) {
     if imm < 1024 {
         a.imm(T2, lazy_flags::encode_imm(kind, w, imm));
-        a.stp_off(T2, lhs, 31, lazy_flags::OP_OFF as i32);
+        a.stp_off(T2, lhs, 16, lazy_flags::OP_OFF);
     } else {
         a.imm(T1, imm);
         emit_store_lazy_binop(a, kind, w, lhs, T1);
@@ -726,7 +766,7 @@ fn emit_store_lazy_binop_imm(a: &mut Asm, kind: u64, w: u32, lhs: u32, imm: u64)
 
 fn emit_store_lazy_unary(a: &mut Asm, kind: u64, w: u32, lhs: u32) {
     a.imm(T2, lazy_flags::encode(kind, w));
-    a.stp_off(T2, lhs, 31, lazy_flags::OP_OFF as i32);
+    a.stp_off(T2, lhs, 16, lazy_flags::OP_OFF);
 }
 
 /// Sink a `FlagRecipe` into Global Lazy Flags `[sp, #0x190..0x1a8]` in a cold exit stub.
@@ -1823,6 +1863,17 @@ pub(super) fn load_indirect_target(a: &mut Asm, i: &I, ctx: EmitCtx) -> bool {
     }
 }
 
+#[derive(Clone, Copy)]
+pub(super) struct ColdDiv {
+    pub slow_zero: usize,
+    pub slow_hi: usize,
+    pub done_word: usize,
+    pub signed: bool,
+    pub div: u32,
+    pub ip: u64,
+    pub img_anchor: u64,
+}
+
 /// Direct native A64 emission for RUNE v2.
 pub(super) fn emit_insn(
     a: &mut Asm,
@@ -1835,6 +1886,7 @@ pub(super) fn emit_insn(
     ctx: EmitCtx,
     zext: &[u8; 16],
     cold_traps: &mut alloc::vec::Vec<(usize, u64)>,
+    cold_divs: &mut alloc::vec::Vec<ColdDiv>,
 ) -> Outcome {
     if i.has_lock_prefix() {
         return emit_lock_lse(a, i, width(i, 0), mask, live_out, need_nzcv, ctx);
@@ -1867,7 +1919,7 @@ pub(super) fn emit_insn(
         Cbw | Cwde | Cdqe | Cwd | Cdq | Cqo => emit_sign_extend_acc(a, m),
         Cmovb | Cmovae | Cmova | Cmovbe | Cmove | Cmovne | Cmovo | Cmovno | Cmovs | Cmovns
         | Cmovp | Cmovnp | Cmovl | Cmovge | Cmovle | Cmovg => {
-            emit_cmov(a, i, w, cur_nzcv, ctx)
+            emit_cmov(a, i, w, cur_nzcv, ctx, zext)
         }
         Setb | Setae | Seta | Setbe | Sete | Setne | Seto | Setno | Sets | Setns | Setp
         | Setnp | Setl | Setge | Setle | Setg => emit_setcc(a, i, cur_nzcv, ctx),
@@ -1886,7 +1938,7 @@ pub(super) fn emit_insn(
         Adc | Sbb => emit_adc_sbb(a, i, w, mask, cur_nzcv, cf_known, ctx),
         Sal | Shl | Shr | Sar | Rol | Ror => emit_shift(a, i, w, mask, live_out, ctx),
         Mul | Imul => emit_mul(a, i, w, mask, live_out, ctx),
-        Div | Idiv => emit_div(a, i, w, ctx),
+        Div | Idiv => emit_div(a, i, w, ctx, cold_traps, cold_divs),
         Bsf | Bsr | Tzcnt | Lzcnt | Popcnt => emit_bit_scan(a, i, w, mask, live_out, ctx),
         Movsb | Movsw | Movsd | Movsq | Stosb | Stosw | Stosd | Stosq if i.is_string_instruction() => {
             emit_string_fast(a, i, ctx)
@@ -2241,19 +2293,30 @@ fn resolve_cond(a: &mut Asm, i: &I, cur_nzcv: Option<Nzcv>) -> (u32, bool) {
     (condition_from_rflags(a, i.condition_code()), false)
 }
 
-fn emit_cmov(a: &mut Asm, i: &I, w: u32, cur_nzcv: Option<Nzcv>, ctx: EmitCtx) -> Outcome {
+fn emit_cmov(
+    a: &mut Asm,
+    i: &I,
+    w: u32,
+    cur_nzcv: Option<Nzcv>,
+    ctx: EmitCtx,
+    zext: &[u8; 16],
+) -> Outcome {
     if !matches!(w, 16 | 32 | 64) || i.op0_kind() != OpKind::Register {
         return Outcome::UNHANDLED;
     }
     let dst = i.op0_register();
     let d = gpr(dst);
     // Load memory source unconditionally BEFORE checking condition (x86 faults even if false!).
-    let s = match i.op1_kind() {
-        OpKind::Register => gpr(i.op1_register()),
+    let (s, src_zext16) = match i.op1_kind() {
+        OpKind::Register => {
+            let sr = i.op1_register();
+            let z = zext[sr.full_register().number()];
+            (gpr(sr), z > 0 && z <= 16)
+        }
         OpKind::Memory => {
             let addr = mem_addr(a, i, w, ctx);
             emit_load(a, T1, addr, w, is_ordered_mem(i, ctx), ctx);
-            T1
+            (T1, true)
         }
         _ => return Outcome::UNHANDLED,
     };
@@ -2263,8 +2326,14 @@ fn emit_cmov(a: &mut Asm, i: &I, w: u32, cur_nzcv: Option<Nzcv>, ctx: EmitCtx) -
     } else if w == 32 {
         a.op(0x1a800000 | (cc << 12), d, s, d); // csel wd, ws, wd, cc (zero-extends!)
     } else {
-        a.op(0x1a800000 | (cc << 12), T0, s, d);
-        a.insert(d, T0, 0, 16);
+        let dz = zext[dst.full_register().number()];
+        if dz > 0 && dz <= 16 && src_zext16 {
+            // Both operands have zero upper 48 bits -> 1-instruction csel!
+            a.op(0x1a800000 | (cc << 12), d, s, d);
+        } else {
+            a.op(0x1a800000 | (cc << 12), T0, s, d);
+            a.insert(d, T0, 0, 16);
+        }
     }
     if kept {
         Outcome::keep()
@@ -2483,11 +2552,14 @@ fn emit_alu(
         let l = if mem_dest {
             emit_load(a, T0, addr.unwrap(), w, ord, ctx);
             T0
-        } else if need_nzcv
-            && !is_high_byte(i.op0_register())
-            && !(write && mask != 0 && !matches!(m, And | Or | Xor | Test))
+        } else if !is_high_byte(i.op0_register())
+            && ((need_nzcv && !(write && mask != 0 && !matches!(m, And | Or | Xor | Test)))
+                || (!need_nzcv
+                    && mask == 0
+                    && matches!(m, Add | Sub | Inc | Dec | Neg | And | Or | Xor)))
         {
-            // `lsl #(32 - w)` and `hex_v2_flush_flags` ignore upper bits of low GPRs!
+            // Upper bits are ignored by `lsl #(32 - w)`, `hex_v2_flush_flags`, and
+            // flag-dead low-width arithmetic (`bfxil` writes only the low `w` bits!).
             gpr(i.op0_register())
         } else {
             read_gpr_zext(a, i.op0_register(), w, T0)
@@ -2500,7 +2572,16 @@ fn emit_alu(
                 }
                 Neg => ZR,
                 _ => match i.op1_kind() {
-                    OpKind::Register => read_gpr_zext(a, i.op1_register(), w, T1),
+                    OpKind::Register => {
+                        if mask == 0
+                            && !is_high_byte(i.op1_register())
+                            && matches!(m, Add | Sub | And | Or | Xor)
+                        {
+                            gpr(i.op1_register())
+                        } else {
+                            read_gpr_zext(a, i.op1_register(), w, T1)
+                        }
+                    }
                     OpKind::Memory => {
                         emit_load(a, T1, addr.unwrap(), w, ord, ctx);
                         T1
@@ -3367,8 +3448,8 @@ fn emit_shift(a: &mut Asm, i: &I, w: u32, mask: u32, live_out: u32, ctx: EmitCtx
                 emit_store(a, T2, addr.unwrap(), w, ord, ctx);
                 let skip_lazy = a.cbz(T1, 32);
                 a.imm(T2, op_code);
-                a.str_uimm(T2, 31, lazy_flags::OP_OFF, 64);
-                a.stp_off(T0, T1, 31, lazy_flags::LHS_OFF as i32);
+                a.stur(T2, 16, lazy_flags::OP_OFF, 64);
+                a.stp_off(T0, T1, 16, lazy_flags::LHS_OFF);
                 a.patch(skip_lazy);
             } else {
                 let r = gpr(i.op0_register());
@@ -3376,8 +3457,8 @@ fn emit_shift(a: &mut Asm, i: &I, w: u32, mask: u32, live_out: u32, ctx: EmitCtx
                 a.op(sf | shift_op, r, r, T1); // shifts by 0 also zero-extend 32-bit!
                 let skip_lazy = a.cbz(T1, 32);
                 a.imm(T2, op_code);
-                a.str_uimm(T2, 31, lazy_flags::OP_OFF, 64);
-                a.stp_off(T0, T1, 31, lazy_flags::LHS_OFF as i32);
+                a.stur(T2, 16, lazy_flags::OP_OFF, 64);
+                a.stp_off(T0, T1, 16, lazy_flags::LHS_OFF);
                 a.patch(skip_lazy);
             }
             return Outcome::keep();
@@ -3415,8 +3496,8 @@ fn emit_shift(a: &mut Asm, i: &I, w: u32, mask: u32, live_out: u32, ctx: EmitCtx
         }
         a.imm(T1, k as u64);
         a.imm(T2, op_code);
-        a.str_uimm(T2, 31, lazy_flags::OP_OFF, 64);
-        a.stp_off(T0, T1, 31, lazy_flags::LHS_OFF as i32);
+        a.stur(T2, 16, lazy_flags::OP_OFF, 64);
+        a.stp_off(T0, T1, 16, lazy_flags::LHS_OFF);
         return Outcome::keep();
     }
     // 8/16-bit shifts with dead flags: handle immediate count cleanly.
@@ -3533,13 +3614,22 @@ fn emit_mul(a: &mut Asm, i: &I, w: u32, mask: u32, _live_out: u32, ctx: EmitCtx)
             _ => return Outcome::UNHANDLED,
         };
         if w == 64 {
-            a.mul_w(T0, rax, rhs, 64);
-            a.op(if signed { 0x9b407c00 } else { 0x9bc07c00 }, T1, rax, rhs);
-            a.mov(rax, T0);
-            a.mov(rdx, T1);
-            if mask == 0 {
+            let hi_op = if signed { 0x9b407c00 } else { 0x9bc07c00 };
+            if mask == 0 && ctx.rax_dead {
+                // RAX is dead before any fault/exit/read -> 1-instruction smulh/umulh!
+                a.op(hi_op, rdx, rax, rhs);
                 return Outcome::keep();
             }
+            if mask == 0 {
+                a.mul_w(T0, rax, rhs, 64);
+                a.op(hi_op, rdx, rax, rhs);
+                a.mov(rax, T0);
+                return Outcome::keep();
+            }
+            a.mul_w(T0, rax, rhs, 64);
+            a.op(hi_op, T1, rax, rhs);
+            a.mov(rax, T0);
+            a.mov(rdx, T1);
             if signed {
                 // subs xzr, T1, T0, asr #63
                 a.emit(0xeb80fc1f | (T0 << 16) | (T1 << 5));
@@ -3632,8 +3722,16 @@ fn emit_mul(a: &mut Asm, i: &I, w: u32, mask: u32, _live_out: u32, ctx: EmitCtx)
 }
 
 /// Hardware UDIV/SDIV fast-path for 32-bit and 64-bit DIV/IDIV!
-/// Replaces SPELL's 1,500-instruction bit-by-bit restoring loop with ~8 instructions.
-fn emit_div(a: &mut Asm, i: &I, w: u32, ctx: EmitCtx) -> Outcome {
+/// Moves all trap stubs and the 128-by-64 restoring slow path into the cold section
+/// so hot L1i lines contain only the ~10-instruction hardware UDIV/SDIV fast path.
+fn emit_div(
+    a: &mut Asm,
+    i: &I,
+    w: u32,
+    ctx: EmitCtx,
+    cold_traps: &mut alloc::vec::Vec<(usize, u64)>,
+    cold_divs: &mut alloc::vec::Vec<ColdDiv>,
+) -> Outcome {
     if !matches!(w, 32 | 64) {
         return Outcome::UNHANDLED;
     }
@@ -3667,134 +3765,121 @@ fn emit_div(a: &mut Asm, i: &I, w: u32, ctx: EmitCtx) -> Outcome {
         a.insert(T1, rdx, 32, 32);
         let trap_ovf = if signed {
             a.sext_to(T2, div, 32, 64);
-            // Check INT64_MIN / -1 overflow (would not trap on ARM64 SDIV, returns INT64_MIN)
             a.sdiv_w(T3, T1, T2, 64);
-            // Quot fits in i32 iff sxtw(w_T3) == x_T3 AND !(T1 == INT64_MIN && T2 == -1)
-            // Note: for INT64_MIN / -1, T3 == INT64_MIN, and sxtw(w_T3) == 0 != T3! So ONE check suffices!!
             a.sext_to(T4, T3, 32, 64);
             a.cmp(T3, T4);
             a.branch(NE)
         } else {
             a.op(0x2a000000, T2, ZR, div);
             a.udiv_w(T3, T1, T2, 64);
-            // Quot fits in u32 iff (T3 >> 32) == 0.
             a.lsr_imm(T4, T3, 32, 64);
             a.cbnz(T4, 64)
         };
         a.msub_w(T4, T3, T2, T1, 64); // remainder = T1 - T3 * T2
         a.op(0x2a000000, rax, ZR, T3); // RAX = low 32 of quotient
         a.op(0x2a000000, rdx, ZR, T4); // RDX = low 32 of remainder
-        let done = a.b_uncond();
-        a.patch(trap_zero);
-        a.patch(trap_ovf);
-        a.imm(T0, i.ip());
-        a.imm(T1, ExitKind::Trap as u64);
-        a.imm(T2, 0);
-        a.emit(0xd65f03c0);
-        a.patch(done);
+        cold_traps.push((trap_zero, i.ip()));
+        cold_traps.push((trap_ovf, i.ip()));
         if ctx.img_anchor != 0 {
-            a.ldr_uimm(IMG_ANCHOR, 31, lazy_flags::ANCHOR_OFF, 64);
+            a.ldur(IMG_ANCHOR, 16, lazy_flags::ANCHOR_OFF, 64);
         }
         return Outcome::clobber();
     }
 
     // 64-bit DIV/IDIV: hardware fast path when RDX is 0 (unsigned) or sign-ext of RAX (signed)!
+    // Hot path never clobbers `IMG_ANCHOR` (`x11`); cold restoring loop reloads it before returning.
     let slow_zero = a.cbz(div, 64);
     let slow_hi = if signed {
         a.asr_imm(T1, rax, 63, 64);
         a.cmp(rdx, T1);
         let not_sext = a.branch(NE);
-        // Check INT64_MIN / -1 -> trap!
-        // Only if div == -1 && rax == INT64_MIN. Check (div + 1) == 0 -> check rax == INT64_MIN.
         a.add_imm(T1, div, 1, false, 64, false);
         let ok_div = a.cbnz(T1, 64);
         a.imm(T1, i64::MIN as u64);
         a.cmp(rax, T1);
-        let trap_min = a.branch(EQ);
+        cold_traps.push((a.branch(EQ), i.ip()));
         a.patch(ok_div);
         a.sdiv_w(T2, rax, div, 64);
         a.msub_w(rdx, T2, div, rax, 64);
         a.mov(rax, T2);
-        let done = a.b_uncond();
-        a.patch(trap_min);
-        a.imm(T0, i.ip());
-        a.imm(T1, ExitKind::Trap as u64);
-        a.imm(T2, 0);
-        a.emit(0xd65f03c0);
-        (not_sext, done)
+        not_sext
     } else {
         let not_zero = a.cbnz(rdx, 64);
         a.udiv_w(T2, rax, div, 64);
         a.msub_w(rdx, T2, div, rax, 64);
         a.mov(rax, T2);
-        let done = a.b_uncond();
-        (not_zero, done)
+        not_zero
     };
+    let done_word = a.pos();
+    cold_divs.push(ColdDiv {
+        slow_zero,
+        slow_hi,
+        done_word,
+        signed,
+        div,
+        ip: i.ip(),
+        img_anchor: ctx.img_anchor,
+    });
+    Outcome::clobber()
+}
 
-    // Slow path: genuine 128-by-64 restoring division (or divide by zero -> trap).
-    a.patch(slow_zero);
-    a.patch(slow_hi.0);
-    // Inline compact 128-by-64 restoring loop using T0(div), T1(lo), T2(hi), T3(cnt), T4, EA.
-    // Keep exact x86 semantics (handles div == 0 and overflow traps!).
+/// Emit out-of-line 128-by-64 restoring division slow path in the cold section.
+pub(super) fn emit_cold_div(a: &mut Asm, d: ColdDiv) {
+    let rax = V2_GPRS[RAX] as u32;
+    let rdx = V2_GPRS[RDX] as u32;
+    a.patch(d.slow_zero);
+    a.patch(d.slow_hi);
     a.mov(T1, rax);
     a.mov(T2, rdx);
-    if signed {
-        // Save signs in EA[0]=quot_sign, EA[1]=rem_sign
+    if d.signed {
         a.lsr_imm(T3, T2, 63, 64); // rem_sign
-        a.lsr_imm(T4, div, 63, 64);
+        a.lsr_imm(T4, d.div, 63, 64);
         a.xor(EA, T3, T4); // quot_sign in bit 0
         a.insert(EA, T3, 1, 1); // rem_sign in bit 1
-        // abs(div) -> T0
-        a.sub(T4, ZR, div);
-        a.cmp(div, ZR);
-        a.select(T0, T4, div, LT);
-        // abs(T2:T1) if rem_sign != 0
+        a.sub(T4, ZR, d.div);
+        a.cmp(d.div, ZR);
+        a.select(T0, T4, d.div, LT);
         let pos = a.cbz(T3, 64);
-        a.op(0xeb000000, T1, ZR, T1); // subs T1, xzr, T1 (sets C = !borrow)
-        a.op(0xda000000, T2, ZR, T2); // sbc T2, xzr, T2
+        a.op(0xeb000000, T1, ZR, T1);
+        a.op(0xda000000, T2, ZR, T2);
         a.patch(pos);
-    } else if div != T0 {
-        a.mov(T0, div);
+    } else if d.div != T0 {
+        a.mov(T0, d.div);
     }
-    // Trap if hi >= divisor (covers divisor == 0 and unsigned overflow!)
     a.cmp(T2, T0);
     let ok = a.branch(LO);
     let trap_at = a.pos();
-    a.imm(T0, i.ip());
+    a.imm(T0, d.ip);
     a.imm(T1, ExitKind::Trap as u64);
     a.imm(T2, 0);
-    a.emit(0xd65f03c0);
+    a.ldur(T3, 16, lazy_flags::EXIT_FN_OFF, 64);
+    a.emit(0xd61f0140);
     a.patch(ok);
     a.imm(T3, 64);
     let loop_hd = a.pos();
-    // carry = T2 >> 63; T2 = (T2 << 1) | (T1 >> 63); T1 <<= 1
     a.lsr_imm(T4, T2, 63, 64);
     a.lsl_imm(T2, T2, 1, 64);
     a.cmp(T1, ZR);
-    a.op(0x9a800400 | (LT ^ 1) << 12, T2, T2, T2); // cinc T2, T2, lt
+    a.op(0x9a800400 | (LT ^ 1) << 12, T2, T2, T2);
     a.lsl_imm(T1, T1, 1, 64);
-    // Subtract T0 if T4 != 0 || T2 >= T0.
     a.cmp(T2, T0);
     let do_sub = a.branch(HS);
     let skip_sub = a.cbz(T4, 64);
     a.patch(do_sub);
     a.sub(T2, T2, T0);
-    a.emit(0xb2400000 | (T1 << 5) | T1); // orr T1, T1, #1
+    a.emit(0xb2400000 | (T1 << 5) | T1);
     a.patch(skip_sub);
     a.sub_imm(T3, T3, 1, false, 64, true);
     a.back(NE, loop_hd);
-    if signed {
-        // Max magnitude: (1<<63)-1 + quot_sign
+    if d.signed {
         a.imm(T4, i64::MAX as u64);
         a.bit(T3, EA, 0);
         a.add(T4, T4, T3);
         a.cmp(T1, T4);
         a.back(HI, trap_at);
-        // Negate quot if quot_sign
         a.sub(T4, ZR, T1);
         a.zero(T3);
         a.select(T1, T4, T1, NE);
-        // Negate rem if rem_sign
         a.bit(T3, EA, 1);
         a.sub(T4, ZR, T2);
         a.zero(T3);
@@ -3802,11 +3887,11 @@ fn emit_div(a: &mut Asm, i: &I, w: u32, ctx: EmitCtx) -> Outcome {
     }
     a.mov(rax, T1);
     a.mov(rdx, T2);
-    if ctx.img_anchor != 0 {
-        a.ldr_uimm(IMG_ANCHOR, 31, lazy_flags::ANCHOR_OFF, 64);
+    if d.img_anchor != 0 {
+        a.ldur(IMG_ANCHOR, 16, lazy_flags::ANCHOR_OFF, 64);
     }
-    a.patch(slow_hi.1);
-    Outcome::clobber()
+    let back = a.b_uncond();
+    a.target(back, d.done_word);
 }
 
 fn emit_bit_scan(a: &mut Asm, i: &I, w: u32, mask: u32, _live_out: u32, ctx: EmitCtx) -> Outcome {

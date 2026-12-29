@@ -282,6 +282,9 @@ fn target(k: usize, w: u32) -> usize {
     k.wrapping_add_signed(((w << 8) as i32 >> 13) as isize)
 }
 pub(super) fn emit(a: &mut Asm, words: &[u32], returns_target: bool) {
+    // Reserve 512 bytes below the active Hardware RAS stack for SPELL temporary spills.
+    // `sub`/`add sp` preserves NZCV flags (required by `v.branch_condition`).
+    a.emit(0xd108_03ff); // sub sp, sp, #0x200
     let mut t = Temps {
         a,
         owner: [NONE; 8],
@@ -322,7 +325,8 @@ pub(super) fn emit(a: &mut Asm, words: &[u32], returns_target: bool) {
                 t.a.mov(6, h);
                 t.a.imm(7, (w & 255) as u64);
                 t.a.imm(9, words[k + 1] as u64 | (words[k + 2] as u64) << 32);
-                t.a.emit(0xd65f03c0);
+                t.a.ldur(10, 16, hex_state::lazy_flags::EXIT_FN_OFF, 64);
+                t.a.emit(0xd61f0140);
                 t.owner.fill(NONE);
                 k += 2;
             }
@@ -338,4 +342,5 @@ pub(super) fn emit(a: &mut Asm, words: &[u32], returns_target: bool) {
     for (at, j) in branches {
         t.a.target(at, labels.iter().find(|&&(i, _)| i == j).unwrap().1)
     }
+    t.a.emit(0x9108_03ff); // add sp, sp, #0x200
 }

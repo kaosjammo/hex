@@ -183,6 +183,54 @@ impl<T> Lock<T> {
 }
 
 #[cfg(windows)]
+fn reserve_va(mut size: usize) -> usize {
+    unsafe extern "system" {
+        fn NtAllocateVirtualMemory(
+            process: isize,
+            base: *mut usize,
+            zero: usize,
+            size: *mut usize,
+            flags: u32,
+            protection: u32,
+        ) -> i32;
+    }
+    let mut base = 0;
+    if unsafe { NtAllocateVirtualMemory(-1, &mut base, 0, &mut size, 0x2000, 0x01) } < 0 {
+        0
+    } else {
+        base
+    }
+}
+
+#[cfg(windows)]
+fn commit_va(mut base: usize, mut size: usize) -> bool {
+    unsafe extern "system" {
+        fn NtAllocateVirtualMemory(
+            process: isize,
+            base: *mut usize,
+            zero: usize,
+            size: *mut usize,
+            flags: u32,
+            protection: u32,
+        ) -> i32;
+    }
+    unsafe { NtAllocateVirtualMemory(-1, &mut base, 0, &mut size, 0x1000, 0x40) >= 0 }
+}
+
+#[cfg(windows)]
+fn decommit_va(mut base: usize, mut size: usize) -> bool {
+    unsafe extern "system" {
+        fn NtFreeVirtualMemory(
+            process: isize,
+            base: *mut usize,
+            size: *mut usize,
+            flags: u32,
+        ) -> i32;
+    }
+    unsafe { NtFreeVirtualMemory(-1, &mut base, &mut size, 0x4000) >= 0 }
+}
+
+#[cfg(windows)]
 fn map(mut size: usize) -> usize {
     unsafe extern "system" {
         fn NtAllocateVirtualMemory(
@@ -202,6 +250,19 @@ fn map(mut size: usize) -> usize {
     } else {
         base
     }
+}
+
+#[cfg(any(target_os = "linux", target_os = "android"))]
+fn reserve_va(_size: usize) -> usize {
+    0
+}
+#[cfg(any(target_os = "linux", target_os = "android"))]
+fn commit_va(_base: usize, _size: usize) -> bool {
+    false
+}
+#[cfg(any(target_os = "linux", target_os = "android"))]
+fn decommit_va(_base: usize, _size: usize) -> bool {
+    false
 }
 
 #[cfg(any(target_os = "linux", target_os = "android"))]
@@ -237,6 +298,18 @@ fn unmap(base: usize, size: usize) -> bool {
 
 // Keep the lookup APIs available on hosts without an executable allocator.
 #[cfg(not(any(windows, target_os = "linux", target_os = "android")))]
+fn reserve_va(_: usize) -> usize {
+    0
+}
+#[cfg(not(any(windows, target_os = "linux", target_os = "android")))]
+fn commit_va(_: usize, _: usize) -> bool {
+    false
+}
+#[cfg(not(any(windows, target_os = "linux", target_os = "android")))]
+fn decommit_va(_: usize, _: usize) -> bool {
+    false
+}
+#[cfg(not(any(windows, target_os = "linux", target_os = "android")))]
 fn map(_: usize) -> usize {
     0
 }
@@ -270,6 +343,64 @@ pub struct WardStats {
 const SLAB: usize = 1 << 20;
 const CHUNK: usize = 32 * 1024;
 const BUCKETS: usize = 1 << 16;
+
+// Contiguous 64 MiB VA reservation so all JIT slabs stay strictly within
+// ARM64's ±128 MiB B/BL direct-branch range (0 bytes physical RAM until committed).
+const VA_ARENA_SIZE: usize = 64 * SLAB;
+static VA_BASE: AtomicUsize = AtomicUsize::new(0);
+static VA_END: AtomicUsize = AtomicUsize::new(0);
+static VA_CURSOR: AtomicUsize = AtomicUsize::new(0);
+
+fn map_slab(cap: usize) -> usize {
+    if cfg!(windows) && cap <= VA_ARENA_SIZE {
+        let mut base = VA_BASE.load(Ordering::Acquire);
+        if base == 0 {
+            let r = reserve_va(VA_ARENA_SIZE);
+            if r != 0 {
+                if VA_BASE
+                    .compare_exchange(0, r, Ordering::AcqRel, Ordering::Acquire)
+                    .is_ok()
+                {
+                    VA_END.store(r + VA_ARENA_SIZE, Ordering::Release);
+                    VA_CURSOR.store(r, Ordering::Release);
+                    base = r;
+                } else {
+                    unmap(r, VA_ARENA_SIZE);
+                    base = VA_BASE.load(Ordering::Acquire);
+                }
+            }
+        }
+        if base != 0 {
+            let end = VA_END.load(Ordering::Acquire);
+            loop {
+                let cur = VA_CURSOR.load(Ordering::Acquire);
+                if cur == 0 || cur + cap > end {
+                    break;
+                }
+                if VA_CURSOR
+                    .compare_exchange_weak(cur, cur + cap, Ordering::AcqRel, Ordering::Relaxed)
+                    .is_ok()
+                {
+                    if commit_va(cur, cap) {
+                        return cur;
+                    }
+                    break;
+                }
+            }
+        }
+    }
+    map(cap)
+}
+
+fn unmap_slab(base: usize, cap: usize) -> bool {
+    let va_base = VA_BASE.load(Ordering::Acquire);
+    let va_end = VA_END.load(Ordering::Acquire);
+    if va_base != 0 && base >= va_base && base + cap <= va_end {
+        decommit_va(base, cap)
+    } else {
+        unmap(base, cap)
+    }
+}
 
 struct Slab {
     base: usize,
@@ -336,6 +467,15 @@ impl Edge {
 }
 
 const RET: u32 = 0xd65f03c0;
+const SLAB_REVOKE_BYTES: usize = 16;
+// Shared per-slab revocation stub written at `slab.base + 0`: exits via `hex_v2_exit`
+// regardless of active Hardware RAS depth (`x30`).
+const REVOKE_STUB: [u32; 4] = [
+    0xd280_0007, // mov x7, #0 (ExitKind::Continue)
+    0xd280_0009, // mov x9, #0 (aux = 0)
+    0xf85b_820a, // ldur x10, [x16, #-0x48] (&hex_v2_exit in V2ThreadCtx)
+    0xd61f_0140, // br x10
+];
 
 fn patch_branch_word(original: u32, pc: usize, dest: usize) -> Option<u32> {
     let d = dest as i128 - pc as i128;
@@ -419,94 +559,195 @@ impl FlushBatch {
 
 struct OverflowRanges {
     data: Box<[(u64, usize)]>,
+    pad_gates: Box<[u32]>,
     next: Option<Box<OverflowRanges>>,
 }
 
-struct InlineRanges {
-    inline: [(u64, usize); 2],
-    len: u8,
-    overflow: Option<Box<OverflowRanges>>,
-}
+struct CompactRanges(Option<Box<OverflowRanges>>);
 
-impl InlineRanges {
+impl CompactRanges {
     const fn empty() -> Self {
-        Self {
-            inline: [(0, 0); 2],
-            len: 0,
-            overflow: None,
-        }
+        Self(None)
     }
-    fn from_slice(s: &[(u64, usize)]) -> Self {
-        if s.len() <= 2 {
-            let mut inline = [(0, 0); 2];
-            for (dst, &src) in inline.iter_mut().zip(s.iter()) {
-                *dst = src;
+    fn from_slice(s: &[(u64, usize)], primary: (u64, usize)) -> Self {
+        Self::from_slice_with_gates(s, primary, &[])
+    }
+    fn from_slice_with_gates(s: &[(u64, usize)], primary: (u64, usize), pad_gates: &[u32]) -> Self {
+        // Normalize & merge overlapping/adjacent ranges on the stack (zero heap alloc if it
+        // collapses to `primary` with no pad gates!).
+        let mut merged_stack = [(0u64, 0usize); 16];
+        let mut merged_heap = Vec::new();
+        let mut mlen = 0usize;
+        if s.len() <= merged_stack.len() {
+            for &r in s {
+                if r.1 != 0 {
+                    merged_stack[mlen] = r;
+                    mlen += 1;
+                }
             }
-            Self {
-                inline,
-                len: s.len() as u8,
-                overflow: None,
+            merged_stack[..mlen].sort_unstable_by_key(|&(ip, _)| ip);
+            let mut w = 0usize;
+            for r in 0..mlen {
+                let (ip, len) = merged_stack[r];
+                if w > 0 {
+                    let (pip, plen) = merged_stack[w - 1];
+                    let pend = pip.saturating_add(plen as u64);
+                    if ip <= pend {
+                        let nend = pend.max(ip.saturating_add(len as u64));
+                        merged_stack[w - 1].1 = (nend - pip) as usize;
+                        continue;
+                    }
+                }
+                merged_stack[w] = (ip, len);
+                w += 1;
             }
+            mlen = w;
         } else {
-            Self {
-                inline: [(0, 0); 2],
-                len: 0,
-                overflow: Some(Box::new(OverflowRanges {
-                    data: s.to_vec().into_boxed_slice(),
-                    next: None,
-                })),
+            merged_heap.extend(s.iter().copied().filter(|&(_, l)| l != 0));
+            merged_heap.sort_unstable_by_key(|&(ip, _)| ip);
+            let mut w = 0usize;
+            for r in 0..merged_heap.len() {
+                let (ip, len) = merged_heap[r];
+                if w > 0 {
+                    let (pip, plen) = merged_heap[w - 1];
+                    let pend = pip.saturating_add(plen as u64);
+                    if ip <= pend {
+                        let nend = pend.max(ip.saturating_add(len as u64));
+                        merged_heap[w - 1].1 = (nend - pip) as usize;
+                        continue;
+                    }
+                }
+                merged_heap[w] = (ip, len);
+                w += 1;
             }
+            merged_heap.truncate(w);
+        }
+        let norm: &[(u64, usize)] = if merged_heap.is_empty() {
+            &merged_stack[..mlen]
+        } else {
+            &merged_heap
+        };
+        let needs_ranges = !(norm.is_empty() || (norm.len() == 1 && norm[0] == primary));
+        if !needs_ranges && pad_gates.is_empty() {
+            Self(None)
+        } else {
+            Self(Some(Box::new(OverflowRanges {
+                data: if needs_ranges {
+                    norm.to_vec().into_boxed_slice()
+                } else {
+                    Box::default()
+                },
+                pad_gates: if pad_gates.is_empty() {
+                    Box::default()
+                } else {
+                    pad_gates.to_vec().into_boxed_slice()
+                },
+                next: None,
+            })))
         }
     }
     #[inline]
     fn as_slice(&self) -> &[(u64, usize)] {
-        if let Some(ref ov) = self.overflow {
-            &ov.data
-        } else {
-            &self.inline[..self.len as usize]
+        match self.0 {
+            Some(ref ov) => &ov.data,
+            None => &[],
+        }
+    }
+    #[inline]
+    fn pad_gates(&self) -> &[u32] {
+        match self.0 {
+            Some(ref ov) => &ov.pad_gates,
+            None => &[],
         }
     }
     #[inline]
     fn is_empty(&self) -> bool {
-        self.overflow.is_none() && self.len == 0
+        self.as_slice().is_empty()
     }
     #[inline]
     fn detach_into(&mut self, removed: &mut Removed) {
-        if let Some(mut ov) = self.overflow.take() {
+        if let Some(mut ov) = self.0.take() {
             ov.next = removed.0.take();
             removed.0 = Some(ov);
         }
-        self.len = 0;
     }
 }
 
+const NODE_GATED: u32 = 1 << 30;
+const NODE_PERSISTENT: u32 = 1 << 31;
+const HOST_LEN_MASK: u32 = 0x3fff_ffff;
+
 struct Node {
-    // If set, the first word is an invalidation gate. A pinned L1 can
-    // continue to point at this address until its next quiescent point.
-    gated: bool,
-    persistent: bool,
+    // Compact 48-byte node with inline `pad_gate0` word offset (zero heap alloc for 1-call traces!).
+    guest_rip: u64,
+    host_start: usize,
     direct_pc: usize,
-    ranges: InlineRanges,
-    entry: CompiledEntry,
+    ranges: CompactRanges,
+    host_len_flags: u32,
+    guest_len: u32,
     next: u32,
+    instructions: u16,
+    pad_gate0: u16,
 }
 
 impl Node {
     const fn empty() -> Self {
         Self {
-            gated: false,
-            persistent: false,
+            guest_rip: 0,
+            host_start: 0,
             direct_pc: 0,
-            ranges: InlineRanges::empty(),
-            entry: CompiledEntry {
-                guest_rip: 0,
-                guest_len: 0,
-                instructions: 0,
-                host_start: 0,
-                host_len: 0,
-            },
+            ranges: CompactRanges::empty(),
+            host_len_flags: 0,
+            guest_len: 0,
             next: NONE,
+            instructions: 0,
+            pad_gate0: 0,
         }
+    }
+    #[inline]
+    fn host_len(&self) -> usize {
+        (self.host_len_flags & HOST_LEN_MASK) as usize
+    }
+    #[inline]
+    fn is_gated(&self) -> bool {
+        (self.host_len_flags & NODE_GATED) != 0
+    }
+    #[inline]
+    fn is_persistent(&self) -> bool {
+        (self.host_len_flags & NODE_PERSISTENT) != 0
+    }
+    #[inline]
+    fn has_any_gate(&self) -> bool {
+        self.is_gated() || self.pad_gate0 != 0 || !self.ranges.pad_gates().is_empty()
+    }
+    #[inline]
+    fn entry(&self) -> CompiledEntry {
+        CompiledEntry {
+            guest_rip: self.guest_rip,
+            guest_len: self.guest_len as usize,
+            instructions: self.instructions as usize,
+            host_start: self.host_start,
+            host_len: self.host_len(),
+        }
+    }
+    #[inline]
+    fn set_entry(
+        &mut self,
+        e: CompiledEntry,
+        gated: bool,
+        persistent: bool,
+        direct_pc: usize,
+        pad_gate0: u16,
+    ) {
+        self.guest_rip = e.guest_rip;
+        self.host_start = e.host_start;
+        self.direct_pc = direct_pc;
+        self.host_len_flags = (e.host_len as u32 & HOST_LEN_MASK)
+            | if gated { NODE_GATED } else { 0 }
+            | if persistent { NODE_PERSISTENT } else { 0 };
+        self.guest_len = e.guest_len as u32;
+        self.instructions = e.instructions.min(u16::MAX as usize) as u16;
+        self.pad_gate0 = pad_gate0;
     }
 }
 
@@ -527,7 +768,7 @@ impl PageNode {
     }
 }
 
-const POOL_MAX_CHUNKS: usize = 256;
+const POOL_MAX_CHUNKS: usize = 512;
 
 struct SlabPool<T, const SHIFT: usize> {
     chunks: [Option<Box<[T]>>; POOL_MAX_CHUNKS],
@@ -636,9 +877,9 @@ struct Table {
     incoming: [u32; BUCKETS],
     heads: [u32; BUCKETS],
     page_heads: [u32; PAGE_BUCKETS],
-    nodes: SlabPool<Node, 10>,
-    edges: SlabPool<Edge, 11>,
-    pages: SlabPool<PageNode, 11>,
+    nodes: SlabPool<Node, 9>,
+    edges: SlabPool<Edge, 10>,
+    pages: SlabPool<PageNode, 10>,
     low: u64,
     high: u128,
     budget: usize,
@@ -821,19 +1062,55 @@ impl Node {
     fn direct(&self) -> usize {
         self.direct_pc
     }
-    fn stop_deferred(&self) -> Option<usize> {
-        if self.gated {
-            unsafe {
-                let pc = self.entry.host_start;
-                AtomicU32::from_ptr(pc as *mut u32).store(RET, Ordering::Release);
-                return Some(pc);
+    fn stop_deferred(&self, slab_base: Option<usize>, batch: &mut FlushBatch) {
+        let word_for = |pc: usize| -> u32 {
+            if self.is_persistent()
+                && let Some(base) = slab_base
+            {
+                let d = base as isize - pc as isize;
+                let words = d >> 2;
+                if d % 4 == 0 && (-(1 << 25)..(1 << 25)).contains(&words) {
+                    return 0x1400_0000 | (words as u32 & 0x03ff_ffff);
+                }
             }
+            RET
+        };
+        if self.is_gated() {
+            let pc = self.host_start;
+            unsafe {
+                AtomicU32::from_ptr(pc as *mut u32).store(word_for(pc), Ordering::Release);
+            }
+            batch.push(pc);
         }
-        None
+        if self.pad_gate0 != 0 {
+            let pc = self.host_start + (self.pad_gate0 as usize) * 4;
+            unsafe {
+                AtomicU32::from_ptr(pc as *mut u32).store(word_for(pc), Ordering::Release);
+            }
+            batch.push(pc);
+        }
+        for &gate_off in self.ranges.pad_gates() {
+            let pc = self.host_start + gate_off as usize;
+            unsafe {
+                AtomicU32::from_ptr(pc as *mut u32).store(word_for(pc), Ordering::Release);
+            }
+            batch.push(pc);
+        }
     }
 }
 
 impl Table {
+    fn slab_base_of(&self, pc: usize) -> Option<usize> {
+        let mut cur = self.slabs.as_deref();
+        while let Some(s) = cur {
+            if pc >= s.base + SLAB_REVOKE_BYTES && pc < s.base + s.cap {
+                return Some(s.base);
+            }
+            cur = s.next.as_deref();
+        }
+        None
+    }
+
     fn invalidate(&mut self, addr: u64, size: usize, removed: &mut Removed) {
         // Even an empty table can have a translation in flight.
         GENERATION.fetch_add(1, Ordering::Release);
@@ -869,21 +1146,22 @@ impl Table {
                     while cur_n != NONE {
                         let n_ref = self.nodes.get(cur_n);
                         let n_next = n_ref.next;
-                        if n_ref.entry.guest_rip != rip {
+                        if n_ref.guest_rip != rip {
                             prev_n = cur_n;
                             cur_n = n_next;
                             continue;
                         }
-                        let e = n_ref.entry;
+                        let e = n_ref.entry();
                         let hit = if n_ref.ranges.is_empty() {
                             overlaps(&(e.guest_rip, e.guest_len))
                         } else {
                             n_ref.ranges.as_slice().iter().any(overlaps)
                         };
                         if hit {
-                            if let Some(pc) = n_ref.stop_deferred() {
-                                batch.push(pc);
-                            }
+                            let sb = (n_ref.is_persistent() && n_ref.has_any_gate())
+                                .then(|| self.slab_base_of(n_ref.host_start))
+                                .flatten();
+                            self.nodes.get(cur_n).stop_deferred(sb, &mut batch);
                             hint_clear(e.guest_rip);
                             let mut ei = self.incoming[key];
                             while ei != NONE {
@@ -945,7 +1223,7 @@ impl Table {
             while cur_n != NONE {
                 let n_ref = self.nodes.get(cur_n);
                 let n_next = n_ref.next;
-                let e = n_ref.entry;
+                let e = n_ref.entry();
                 let overlaps = |&(ip, len): &(u64, usize)| {
                     (ip as u128) < end && (addr as u128) < ip as u128 + len as u128
                 };
@@ -956,9 +1234,10 @@ impl Table {
                         n_ref.ranges.as_slice().iter().any(overlaps)
                     }
                 {
-                    if let Some(pc) = n_ref.stop_deferred() {
-                        batch.push(pc);
-                    }
+                    let sb = (n_ref.is_persistent() && n_ref.has_any_gate())
+                        .then(|| self.slab_base_of(n_ref.host_start))
+                        .flatten();
+                    self.nodes.get(cur_n).stop_deferred(sb, &mut batch);
                     if size != 0 {
                         hint_clear(e.guest_rip);
                     }
@@ -1117,10 +1396,16 @@ fn drain() {
     while let Some(mut slab) = slabs {
         slabs = slab.next.take();
         debug_assert_eq!(slab.epoch, old);
-        if unmap(slab.base, slab.cap) {
+        if unmap_slab(slab.base, slab.cap) {
             CACHE.with(|t| {
                 t.stats.total_mapped_bytes -= slab.cap;
                 t.stats.reclaimed_slabs += 1;
+                if t.stats.total_mapped_bytes == 0 && t.mapping == 0 {
+                    let va_base = VA_BASE.load(Ordering::Acquire);
+                    if va_base != 0 {
+                        VA_CURSOR.store(va_base, Ordering::Release);
+                    }
+                }
             });
         } else {
             // Keep a failed release charged to the budget.
@@ -1268,8 +1553,8 @@ fn try_emit_split_inner(
     let cold_bytes = if split { body_bytes - cold_offset } else { 0 };
     let hot_size = hot_bytes.checked_add(3).ok_or(EmitError::TooLarge)? & !3;
     let cold_size = cold_bytes.checked_add(3).ok_or(EmitError::TooLarge)? & !3;
-    let oversize = hot_size + cold_size > CHUNK;
-    let cap = (hot_size + cold_size)
+    let oversize = hot_size + cold_size + SLAB_REVOKE_BYTES > CHUNK;
+    let cap = (hot_size + cold_size + if oversize { 0 } else { SLAB_REVOKE_BYTES })
         .checked_add(SLAB - 1)
         .ok_or(EmitError::TooLarge)?
         & !(SLAB - 1);
@@ -1325,10 +1610,20 @@ fn try_emit_split_inner(
                 continue;
             }
             Reservation::Map(cap) => {
-                let base = map(cap);
+                let base = map_slab(cap);
                 if base == 0 {
                     CACHE.with(|t| t.mapping -= cap);
                     return Err(EmitError::MapFailed);
+                }
+                if !oversize {
+                    unsafe {
+                        core::ptr::copy_nonoverlapping(
+                            REVOKE_STUB.as_ptr(),
+                            base as *mut u32,
+                            REVOKE_STUB.len(),
+                        );
+                        icache::flush(base as *const u8, SLAB_REVOKE_BYTES);
+                    }
                 }
                 let mut slab = if oversize {
                     Box::new(Slab {
@@ -1345,14 +1640,19 @@ fn try_emit_split_inner(
                         base,
                         cap,
                         used: 0,
-                        hot_used: hot_size,
+                        hot_used: SLAB_REVOKE_BYTES + hot_size,
                         cold_used: CHUNK - cold_size,
                         epoch: guard.epoch(),
                         next: None,
                     })
                 };
+                let hot_addr = if oversize {
+                    base
+                } else {
+                    base + SLAB_REVOKE_BYTES
+                };
                 let cold_addr = if oversize {
-                    base + hot_size
+                    hot_addr + hot_size
                 } else {
                     base + CHUNK - cold_size
                 };
@@ -1372,7 +1672,7 @@ fn try_emit_split_inner(
                 if !accepted {
                     return Err(EmitError::Retry);
                 }
-                (base, cold_addr)
+                (hot_addr, cold_addr)
             }
         };
         if !split {
@@ -1442,8 +1742,8 @@ pub fn lookup(rip: u64) -> Result<CompiledEntry, u64> {
         let mut idx = t.heads[bucket(rip)];
         while idx != NONE {
             let node = t.nodes.get(idx);
-            if node.entry.guest_rip == rip {
-                return Ok(node.entry);
+            if node.guest_rip == rip {
+                return Ok(node.entry());
             }
             idx = node.next;
         }
@@ -1709,33 +2009,75 @@ unsafe fn publish_inner(
         &page_heap
     };
 
-    // Prepare inline/overflow ranges OUTSIDE the CACHE lock!
-    let mut primary_ranges = InlineRanges::from_slice(ranges);
-    let mut alt_specs_stack = [(0u64, 0usize, 0usize); 16];
+    // Prepare overflow ranges & inline landing-pad gates OUTSIDE the CACHE lock!
+    // Post-call landing-pad gates (`direct_off == u32::MAX`) attach directly to the parent
+    // trace Node (4 B each) instead of allocating separate Nodes/PageNodes/range clones!
+    let mut pad_gates_stack = [0u32; 16];
+    let mut pad_gates_len = 0usize;
+    let mut pad_gates_heap = Vec::new();
+    let mut alt_specs_stack = [(0u64, 0usize, 0usize); 32];
     let mut alt_specs_len = 0usize;
-    let mut alt_overflow: Vec<InlineRanges> = Vec::new();
+    let mut alt_overflow: Vec<CompactRanges> = Vec::new();
     if persistent && !alt_entries.is_empty() {
         for &(alt_rip, gate_off, direct_off) in alt_entries {
-            let gate_in_bounds = (gate_off as usize) + 4 * (1 + usize::from(gated)) <= entry.host_len
-                || (persistent && (gate_off as usize) + 4 * (1 + usize::from(gated)) <= CHUNK);
+            let is_pad_gate = direct_off == u32::MAX;
+            let gate_len = if is_pad_gate {
+                4
+            } else {
+                4 * (1 + usize::from(gated))
+            };
+            let gate_in_bounds = (gate_off as usize) + gate_len <= entry.host_len
+                || (persistent && (gate_off as usize) + gate_len <= CHUNK);
+            if !gate_in_bounds {
+                continue;
+            }
+            if is_pad_gate {
+                if pad_gates_heap.is_empty() {
+                    if pad_gates_len < pad_gates_stack.len() {
+                        pad_gates_stack[pad_gates_len] = gate_off;
+                        pad_gates_len += 1;
+                    } else {
+                        pad_gates_heap.extend_from_slice(&pad_gates_stack);
+                        pad_gates_heap.push(gate_off);
+                    }
+                } else {
+                    pad_gates_heap.push(gate_off);
+                }
+                continue;
+            }
             if alt_rip == entry.guest_rip
-                || !gate_in_bounds
                 || (direct_off as usize) + 4 > entry.host_len
                 || alt_specs_len >= alt_specs_stack.len()
             {
                 continue;
             }
-            alt_specs_stack[alt_specs_len] = (
-                alt_rip,
-                entry.host_start + gate_off as usize,
-                entry.host_start + direct_off as usize,
-            );
+            let alt_host_start = entry.host_start + gate_off as usize;
+            let alt_direct = entry.host_start + direct_off as usize;
+            alt_specs_stack[alt_specs_len] = (alt_rip, alt_host_start, alt_direct);
             alt_specs_len += 1;
-            if ranges.len() > 2 {
-                alt_overflow.push(InlineRanges::from_slice(ranges));
-            }
+            alt_overflow.push(CompactRanges::from_slice(ranges, (alt_rip, 1)));
         }
     }
+    let pad_gates: &[u32] = if pad_gates_heap.is_empty() {
+        &pad_gates_stack[..pad_gates_len]
+    } else {
+        &pad_gates_heap
+    };
+    let (primary_pad_gate0, overflow_pad_gates): (u16, &[u32]) =
+        if let Some(&first) = pad_gates.first()
+            && first != 0
+            && first % 4 == 0
+            && (first / 4) <= u16::MAX as u32
+        {
+            ((first / 4) as u16, &pad_gates[1..])
+        } else {
+            (0, pad_gates)
+        };
+    let mut primary_ranges = CompactRanges::from_slice_with_gates(
+        ranges,
+        (entry.guest_rip, entry.guest_len),
+        overflow_pad_gates,
+    );
     let alt_specs = &alt_specs_stack[..alt_specs_len];
     let primary_direct = entry.host_start + usize::from(persistent && gated) * 4;
     let need_nodes = 1 + alt_specs.len();
@@ -1792,7 +2134,7 @@ unsafe fn publish_inner(
             let mut found = NONE;
             while cur != NONE {
                 let n = t.nodes.get(cur);
-                if n.entry.guest_rip == entry.guest_rip {
+                if n.guest_rip == entry.guest_rip {
                     found = cur;
                     break;
                 }
@@ -1800,14 +2142,15 @@ unsafe fn publish_inner(
             }
             let mut batch = FlushBatch::new();
             if found != NONE {
+                let sb = {
+                    let prev = t.nodes.get(found);
+                    (prev.is_persistent() && prev.has_any_gate())
+                        .then(|| t.slab_base_of(prev.host_start))
+                        .flatten()
+                };
                 let prev = t.nodes.get_mut(found);
-                if let Some(pc) = prev.stop_deferred() {
-                    batch.push(pc);
-                }
-                prev.gated = gated;
-                prev.persistent = persistent;
-                prev.direct_pc = primary_direct;
-                prev.entry = entry;
+                prev.stop_deferred(sb, &mut batch);
+                prev.set_entry(entry, gated, persistent, primary_direct, primary_pad_gate0);
                 prev.ranges.detach_into(&mut removed);
                 core::mem::swap(&mut prev.ranges, &mut primary_ranges);
                 GENERATION.fetch_add(1, Ordering::Release);
@@ -1815,24 +2158,23 @@ unsafe fn publish_inner(
                 let nidx = t.nodes.alloc_slot(|n| n.next);
                 let head = t.heads[key];
                 let slot = t.nodes.get_mut(nidx);
-                slot.gated = gated;
-                slot.persistent = persistent;
-                slot.direct_pc = primary_direct;
-                slot.entry = entry;
+                slot.set_entry(entry, gated, persistent, primary_direct, primary_pad_gate0);
                 core::mem::swap(&mut slot.ranges, &mut primary_ranges);
                 slot.next = head;
                 t.heads[key] = nidx;
                 t.stats.live_entries += 1;
             }
-            let mut inserted_alts: [(u64, usize, usize); 16] = [(0, 0, 0); 16];
+            let mut inserted_alts: [(u64, usize, usize); 32] = [(0, 0, 0); 32];
             let mut inserted_alt_len = 0usize;
-            for (ai, &(alt_rip, alt_host_start, alt_direct)) in alt_specs.iter().enumerate() {
+            for (ai, &(alt_rip, alt_host_start, alt_direct)) in
+                alt_specs.iter().enumerate()
+            {
                 let alt_key = bucket(alt_rip);
                 let mut acur = t.heads[alt_key];
                 let mut exists = false;
                 while acur != NONE {
                     let n = t.nodes.get(acur);
-                    if n.entry.guest_rip == alt_rip {
+                    if n.guest_rip == alt_rip {
                         exists = true;
                         break;
                     }
@@ -1844,23 +2186,21 @@ unsafe fn publish_inner(
                 let nidx = t.nodes.alloc_slot(|n| n.next);
                 let ahead = t.heads[alt_key];
                 let slot = t.nodes.get_mut(nidx);
-                slot.gated = gated;
-                slot.persistent = persistent;
-                slot.direct_pc = alt_direct;
-                slot.entry = CompiledEntry {
-                    instructions: 1,
-                    guest_rip: alt_rip,
-                    guest_len: 1,
-                    host_start: alt_host_start,
-                    host_len: 4 * (1 + usize::from(gated)),
-                };
+                slot.set_entry(
+                    CompiledEntry {
+                        instructions: 1,
+                        guest_rip: alt_rip,
+                        guest_len: 1,
+                        host_start: alt_host_start,
+                        host_len: 4 * (1 + usize::from(gated)),
+                    },
+                    gated,
+                    persistent,
+                    alt_direct,
+                    0,
+                );
                 if ai < alt_overflow.len() {
                     core::mem::swap(&mut slot.ranges, &mut alt_overflow[ai]);
-                } else {
-                    slot.ranges.len = ranges.len() as u8;
-                    for (dst, &src) in slot.ranges.inline.iter_mut().zip(ranges.iter()) {
-                        *dst = src;
-                    }
                 }
                 slot.next = ahead;
                 t.heads[alt_key] = nidx;
@@ -1888,7 +2228,7 @@ unsafe fn publish_inner(
                 let mut found_direct = None;
                 while ncur != NONE {
                     let n = t.nodes.get(ncur);
-                    if n.entry.guest_rip == target {
+                    if n.guest_rip == target {
                         found_direct = Some(n.direct());
                         break;
                     }
@@ -1971,15 +2311,15 @@ unsafe fn publish_inner(
             } => {
                 // Allocate pool chunks strictly OUTSIDE the CACHE lock!
                 let mut n_chunk = nodes.then(|| {
-                    let mut v = Vec::with_capacity(SlabPool::<Node, 10>::CHUNK_LEN);
-                    v.resize_with(SlabPool::<Node, 10>::CHUNK_LEN, Node::empty);
+                    let mut v = Vec::with_capacity(SlabPool::<Node, 9>::CHUNK_LEN);
+                    v.resize_with(SlabPool::<Node, 9>::CHUNK_LEN, Node::empty);
                     v.into_boxed_slice()
                 });
                 let mut e_chunk = edges.then(|| {
-                    vec![Edge::empty(); SlabPool::<Edge, 11>::CHUNK_LEN].into_boxed_slice()
+                    vec![Edge::empty(); SlabPool::<Edge, 10>::CHUNK_LEN].into_boxed_slice()
                 });
                 let mut p_chunk = pages.then(|| {
-                    vec![PageNode::empty(); SlabPool::<PageNode, 11>::CHUNK_LEN].into_boxed_slice()
+                    vec![PageNode::empty(); SlabPool::<PageNode, 10>::CHUNK_LEN].into_boxed_slice()
                 });
                 CACHE.with(|t| {
                     if let Some(c) = n_chunk.take() {

@@ -28,10 +28,8 @@ pub struct Local {
     pub misses: u64,
     pub insns: u64,
     pub returns: u64,
-    pub alloc_heads: [usize; 12],
-    pub alloc_counts: [u8; 12],
-    pub bump_cur: usize,
-    pub bump_end: usize,
+    pub alloc_heads: [usize; 6],
+    pub alloc_counts: [u8; 6],
     last: u64,
     phase: Phase,
     times: [u64; 4],
@@ -86,11 +84,11 @@ fn slot() -> *mut *mut Local {
 }
 pub fn init() {
     let cfg = config::get();
-    let inline: Option<hex_charm::v2::Ibc> = (cfg.v2 && cfg.ibc).then(Default::default);
-    let ibc_ptr = inline.as_ref().map_or(0usize, |c| c.ptr() as usize);
+    // Allocate v2 `Ibc` lazily on first JIT entry in `dispatch.rs` so idle / short-lived
+    // threads that never run translated x64 code allocate zero IBC RAM!
     let local = Box::new(Local {
-        inline,
-        cache: cfg.ibc.then(hex_ward::ThreadCache::new),
+        inline: None,
+        cache: (cfg.ibc && !cfg.v2).then(hex_ward::ThreadCache::new),
         scratch: hex_charm::v2::V2Scratch::default(),
         guard: None,
         turns: 0,
@@ -100,10 +98,8 @@ pub fn init() {
         misses: 0,
         insns: 0,
         returns: 0,
-        alloc_heads: [0; 12],
-        alloc_counts: [0; 12],
-        bump_cur: 0,
-        bump_end: 0,
+        alloc_heads: [0; 6],
+        alloc_counts: [0; 6],
         last: 0,
         phase: Dispatch,
         times: [0; 4],
@@ -111,8 +107,8 @@ pub fn init() {
     });
     unsafe {
         slot().write(Box::into_raw(local));
-        // EmulatorData[3] holds the thread's inline IBC base pointer for fast EC returns.
-        *((area() + 0x48) as *mut usize) = ibc_ptr;
+        // EmulatorData[3] holds the thread's inline IBC base pointer (populated lazily).
+        *((area() + 0x48) as *mut usize) = 0;
     }
 }
 pub fn local() -> *mut Local {

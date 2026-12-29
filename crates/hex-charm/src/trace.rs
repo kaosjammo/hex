@@ -399,7 +399,7 @@ fn try_decode_leaf(
     let mut wrote_mem = false;
     let mut rsp_delta: i64 = 0;
     let mut fast_taken_idx: Option<usize> = None;
-    let max_len = if allow_mem_write { 12 } else { 14 };
+    let max_len = if allow_mem_write { 12 } else { 22 };
     let mut step = 0usize;
     let mut i = I::default();
     while step < max_len {
@@ -637,9 +637,10 @@ fn try_decode_leaf(
     None
 }
 
-/// Try to decode a tiny straight-line pre-EC wrapper (`<= 6` insns, e.g. `_Query_perf_counter`:
-/// `sub rsp, 0x28; lea rcx, [rsp+0x30]; call [ro_iat -> EC]`).
-/// Returns the instruction sequence ending in the indirect RO IAT `CALL` if it targets an EC function.
+/// Try to decode a tiny straight-line EC wrapper (e.g. `_Query_perf_counter`:
+/// `sub rsp, 0x28; lea rcx, [rsp+0x30]; call [ro_iat -> EC]; mov rax, [rsp+0x30]; add rsp, 0x28; ret`).
+/// Returns the full wrapper ending in a balanced `RET` so Hardware RAS stays 100% balanced;
+/// returns `None` if the post-EC epilogue is not a tiny straight-line `RET`.
 fn try_decode_pre_ec_wrapper(
     callee_ip: u64,
     probe: &mut Asm,
@@ -651,6 +652,8 @@ fn try_decode_pre_ec_wrapper(
     let mut ip = callee_ip;
     let mut bytes = [0u8; 15];
     let mut ptr_bytes = [0u8; 8];
+    let mut rsp_delta: i64 = 0;
+    let mut saw_ec_call = false;
     for _ in 0..6 {
         let count = read(ip, &mut bytes).min(bytes.len());
         if count == 0 {
@@ -705,13 +708,79 @@ fn try_decode_pre_ec_wrapper(
                     }
                     if is_ec(tgt) {
                         seq.push(i);
-                        return Some(seq);
+                        ip = i.next_ip();
+                        saw_ec_call = true;
+                        break;
                     }
                 }
             }
             return None;
         }
         if i.flow_control() != iced_x86::FlowControl::Next || i.is_string_instruction() {
+            return None;
+        }
+        if let Some(d) = leaf_rsp_adjust(&i) {
+            rsp_delta = rsp_delta.checked_add(d)?;
+        } else if matches!(i.mnemonic(), Push | Pop)
+            && i.stack_pointer_increment().unsigned_abs() == 8
+            && i.op0_kind() == iced_x86::OpKind::Register
+            && i.op0_register() != iced_x86::Register::RSP
+        {
+            rsp_delta = rsp_delta.checked_add(i.stack_pointer_increment() as i64)?;
+        } else if leaf_touches_rsp(&i)
+            && (i.is_stack_instruction()
+                || i.mnemonic() == Leave
+                || (i.op0_kind() == iced_x86::OpKind::Register
+                    && i.op0_register().full_register() == iced_x86::Register::RSP))
+        {
+            return None;
+        }
+        seq.push(i);
+        ip = i.next_ip();
+    }
+    if !saw_ec_call {
+        return None;
+    }
+    // Decode tiny straight-line post-EC epilogue ending in balanced `RET` (e.g. `mov rax, [rsp+0x30]; add rsp, 0x28; ret`).
+    for _ in 0..6 {
+        let count = read(ip, &mut bytes).min(bytes.len());
+        if count == 0 {
+            return None;
+        }
+        let i = Decoder::with_ip(64, &bytes[..count], ip, DecoderOptions::NONE).decode();
+        if i.is_invalid() || i.has_lock_prefix() {
+            return None;
+        }
+        if fast_preflight(&i).is_none() {
+            probe.code.clear();
+            if probe.lift(&i).is_err() {
+                return None;
+            }
+        }
+        if i.mnemonic() == Ret && i.op_count() == 0 {
+            if rsp_delta != 0 {
+                return None;
+            }
+            seq.push(i);
+            return Some(seq);
+        }
+        if i.flow_control() != iced_x86::FlowControl::Next || i.is_string_instruction() {
+            return None;
+        }
+        if let Some(d) = leaf_rsp_adjust(&i) {
+            rsp_delta = rsp_delta.checked_add(d)?;
+        } else if matches!(i.mnemonic(), Push | Pop)
+            && i.stack_pointer_increment().unsigned_abs() == 8
+            && i.op0_kind() == iced_x86::OpKind::Register
+            && i.op0_register() != iced_x86::Register::RSP
+        {
+            rsp_delta = rsp_delta.checked_add(i.stack_pointer_increment() as i64)?;
+        } else if leaf_touches_rsp(&i)
+            && (i.is_stack_instruction()
+                || i.mnemonic() == Leave
+                || (i.op0_kind() == iced_x86::OpKind::Register
+                    && i.op0_register().full_register() == iced_x86::Register::RSP))
+        {
             return None;
         }
         seq.push(i);
@@ -973,7 +1042,7 @@ impl Trace {
 
                     // Try small read-only leaf CALL inlining!
                     let max_inlines = 4;
-                    let inline_headroom = 14;
+                    let inline_headroom = 22;
                     if i.mnemonic() == Call
                         && i.op0_kind() == iced_x86::OpKind::NearBranch64
                         && inlined_count < max_inlines
@@ -990,7 +1059,7 @@ impl Trace {
                             trace.blocks += usize::from(new_block);
                             let leaf_start = trace.insns.len();
                             trace.labels.insert_new(ip, leaf_start);
-                            let mut local_labels = [(0u64, 0u16); 24];
+                            let mut local_labels = [(0u64, 0u16); 32];
                             let ll_len = leaf.len().min(local_labels.len());
                             for (li, lins) in leaf.iter().take(ll_len).enumerate() {
                                 local_labels[li] = (lins.ip(), (leaf_start + li) as u16);
@@ -1051,6 +1120,7 @@ impl Trace {
                             let w_start = trace.insns.len();
                             trace.labels.insert_new(ip, w_start);
                             for (wi, wins) in wrapper.into_iter().enumerate() {
+                                let is_ret = wins.mnemonic() == Ret;
                                 trace.has_flag_writer |= crate::liveness::writes(&wins) != 0;
                                 if wins.mnemonic() == Call
                                     && wins.op0_kind() == iced_x86::OpKind::Memory
@@ -1064,13 +1134,18 @@ impl Trace {
                                 } else {
                                     None
                                 });
-                                trace.inlined_ret.push(None);
+                                trace.inlined_ret.push(if is_ret {
+                                    Some(InlinedRet::Checked { ret_ip })
+                                } else {
+                                    None
+                                });
                                 is_caller_insn.push(false);
                                 leaf_internal_targets.push(u16::MAX);
                                 leaf_cold_fall.push(false);
                             }
-                            need_pop = true;
-                            continue 'win;
+                            new_block = false;
+                            ip = ret_ip;
+                            continue;
                         }
                     }
 
@@ -1162,6 +1237,20 @@ impl Trace {
                             need_pop = true;
                             continue 'win;
                         }
+                    } else if i.mnemonic() == Call
+                        && (i.op0_kind() == iced_x86::OpKind::NearBranch64
+                            || (hex_spell::width(&i, 0) == 64
+                                && ((i.op0_kind() == iced_x86::OpKind::Register
+                                    && i.op0_register().is_gpr64())
+                                    || i.op0_kind() == iced_x86::OpKind::Memory)))
+                        && trace.blocks < max_blocks
+                        && trace.insns.len() + 2 < max_insns
+                        && !trace.labels.contains_key(&i.next_ip())
+                        && !is_compiled(i.next_ip())
+                    {
+                        // Hardware RAS post-call fall-through: continue decoding directly into
+                        // `i.next_ip()` right after the landing pad!
+                        ip = i.next_ip();
                     } else if new_block {
                         need_pop = true;
                         continue 'win;

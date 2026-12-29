@@ -1,38 +1,53 @@
-// Shared by the ELF oracle and the ARM64EC trampoline. 0..0xff reserved
-// for temporary values in complex instructions. SP never moves in JIT code.
-// 0x190..0x1bf holds Global Lazy Flags state:
-//   [sp, #0x190] = lazy_op (0 = canonical GuestState.rflags)
-//   [sp, #0x198] = lazy_lhs (or result for Logic)
-//   [sp, #0x1a0] = lazy_rhs
-//   [sp, #0x1a8] = &hex_v2_flush_flags
-//   [sp, #0x1b0] = scratch spill (x6, x7) inside hex_v2_flush_flags / hex_v2_flush_cf
-//   [sp, #0x1c0] = &hex_v2_flush_cf (CF-only fast flush for register INC/DEC and ADC/SBB)
-//   [sp, #0x1c8] = img_anchor (also resident in x11 throughout JIT code)
-//   [sp, #0x1d0] = &hex_v2_exit (initialized once in prologue; restored into x30 after flush calls)
-//   [sp, #0x1e0] = 1-slot L1d last_ec_ret cache (guest_rip, host_pc) for RetToEntryThunk
-    sub sp, sp, #0x200
-    stp x19, x20, [sp, #0x100]
-    stp x21, x22, [sp, #0x110]
-    stp x25, x26, [sp, #0x120]
-    stp x27, x29, [sp, #0x130]
-    str x30, [sp, #0x140]
-    stp d8, d9, [sp, #0x150]
-    stp d10, d11, [sp, #0x160]
-    stp d12, d13, [sp, #0x170]
-    stp d14, d15, [sp, #0x180]
-    str xzr, [sp, #0x190]
-    adr x10, hex_v2_flush_flags
-    str x10, [sp, #0x1a8]
-    adr x10, hex_v2_flush_cf
-    str x10, [sp, #0x1c0]
-    mov x11, x3
-    str x3, [sp, #0x1c8]
-    adr x10, hex_v2_exit
-    str x10, [sp, #0x1d0]
-    stp xzr, xzr, [sp, #0x1e0]
+// Shared by the ELF oracle and the ARM64EC trampoline.
+// x16 points to ibc[0]; [x16, #-0x80 .. #-0x01] holds the 128-byte V2ThreadCtx header:
+//   [x16, #-0x80] = lazy_op (0 = canonical GuestState.rflags)
+//   [x16, #-0x78] = lazy_lhs (or result for Logic)
+//   [x16, #-0x70] = lazy_rhs
+//   [x16, #-0x68] = &hex_v2_flush_flags
+//   [x16, #-0x60] = &hex_v2_flush_cf
+//   [x16, #-0x58] = img_anchor (also resident in x11 throughout JIT code)
+//   [x16, #-0x50] = &hex_v2_ret_ibc
+//   [x16, #-0x48] = &hex_v2_exit
+//   [x16, #-0x40] = ras_base_sp (saved callee-save sp for hex_v2_exit)
+//   [x16, #-0x38] = ras_top_sp (initial 2 KiB-aligned - 16 RAS sp)
+//   [x16, #-0x30] = &hex_v2_ras_mismatch
+//   [x16, #-0x28] = scratch LR save across flush calls
+//   [x16, #-0x20] = x6, x7 spill inside hex_v2_flush_flags
+//   [x16, #-0x10] = 16-byte aligned q13 spill (isa.rs)
+// SP is reserved exclusively for a 64-deep Hardware RAS stack (BL/BLR -> RET).
+    sub sp, sp, #0x100
+    stp x19, x20, [sp, #0x00]
+    stp x21, x22, [sp, #0x10]
+    stp x25, x26, [sp, #0x20]
+    stp x27, x29, [sp, #0x30]
+    str x30, [sp, #0x40]
+    stp d8, d9, [sp, #0x50]
+    stp d10, d11, [sp, #0x60]
+    stp d12, d13, [sp, #0x70]
+    stp d14, d15, [sp, #0x80]
     mov x17, x0
     mov x16, x2
     mov x6, x1
+    // Save outer frame's (ras_base_sp, ras_top_sp) for nested ExitToX64 callbacks.
+    ldp x9, x10, [x16, #-0x40]
+    stp x9, x10, [sp, #0x90]
+    stur xzr, [x16, #-0x80]
+    adr x9, hex_v2_flush_flags
+    adr x10, hex_v2_flush_cf
+    stp x9, x10, [x16, #-0x68]
+    mov x11, x3
+    adr x10, hex_v2_ret_ibc
+    stp x3, x10, [x16, #-0x58]
+    adr x9, hex_v2_exit
+    mov x10, sp
+    stp x9, x10, [x16, #-0x48]
+    // Align sp down to 2 KiB boundary minus 16 -> sp & 0x7ff == 0x7f0 (bit 10 == 1).
+    // Up to 64 RAS pushes (1024 B) keep bit 10 == 1; depth 64 flips bit 10 -> 0.
+    and x10, x10, #-2048
+    sub sp, x10, #16
+    mov x9, sp
+    adr x10, hex_v2_ras_mismatch
+    stp x9, x10, [x16, #-0x38]
     ldp x8, x0, [x17]
     ldp x1, x27, [x17, #0x10]
     ldp x15, x29, [x17, #0x20]
@@ -48,21 +63,76 @@
     ldp q8, q9, [x17, #0x140]
     ldp q10, q11, [x17, #0x160]
     ldp q12, q13, [x17, #0x180]
-    blr x6
-hex_v2_exit:
-    // A revoked inline IBC gate returns immediately after `cmp x9, x6; b.ne`,
-    // so `x9 == x6` (valid guest RIP, impossible for normal exit `aux` <= 15).
-    // Force a dispatcher lookup (`ExitKind::Continue`, `aux = 0`).
+    adr x30, hex_v2_ret_ibc
+    br x6
+
+// Depth-0 / fallback guest RET target (`x30` at base of RAS stack).
+// Input: x6 = popped guest return RIP. Preserves x30 == &hex_v2_ret_ibc.
+hex_v2_ret_ibc:
+    eor x9, x6, x6, lsr #12
+    and x9, x9, #0x7ff
+    add x12, x16, x9, lsl #5
+    ldp x9, x10, [x12]
     cmp x9, x6
-    csel x7, xzr, x7, eq
-    csel x9, xzr, x9, eq
+    b.ne .Lret_ibc_way1
+    br x10
+.Lret_ibc_way1:
+    ldp x9, x10, [x12, #16]
+    cmp x9, x6
+    b.ne .Lret_ibc_miss
+    br x10
+.Lret_ibc_miss:
+    mov x7, #2
+    mov x9, #0
+    b hex_v2_exit
+
+// Hardware RAS mismatch handler: invoked when a caller landing pad pops
+// (x30, x9) and sees guest return RIP x6 != x9 (e.g. `call +0; pop`, longjmp,
+// or recursion > 64). Scan up to 3 enclosing RAS frames to re-sync cheaply,
+// otherwise reset RAS to depth 0 and dispatch via IBC.
+hex_v2_ras_mismatch:
+    ldur x12, [x16, #-0x38]
+    mov x9, sp
+    cmp x9, x12
+    b.hs .Lras_reset
+    ldr x10, [sp, #8]
+    cmp x10, x6
+    b.eq .Lras_resync
+    ldp x30, x9, [sp], #16
+    mov x9, sp
+    cmp x9, x12
+    b.hs .Lras_reset
+    ldr x10, [sp, #8]
+    cmp x10, x6
+    b.eq .Lras_resync
+    ldp x30, x9, [sp], #16
+    mov x9, sp
+    cmp x9, x12
+    b.hs .Lras_reset
+    ldr x10, [sp, #8]
+    cmp x10, x6
+    b.eq .Lras_resync
+.Lras_reset:
+    mov sp, x12
+    adr x30, hex_v2_ret_ibc
+    b hex_v2_ret_ibc
+.Lras_resync:
+    br x30
+
+hex_v2_exit:
+    // Unwind any active RAS frames instantaneously by restoring saved callee-save sp.
+    ldur x10, [x16, #-0x40]
+    mov sp, x10
     str x6, [x17, #0x80]
     str w7, [x17, #0xa0]
     str x9, [x17, #0xa8]
-    ldr x9, [sp, #0x190]
+    ldur x9, [x16, #-0x80]
     cbz x9, .Lexit_no_lazy
     bl hex_v2_flush_flags
 .Lexit_no_lazy:
+    // Restore outer frame's (ras_base_sp, ras_top_sp) in case of nested callback.
+    ldp x9, x10, [sp, #0x90]
+    stp x9, x10, [x16, #-0x40]
     stp x8, x0, [x17]
     stp x1, x27, [x17, #0x10]
     stp x15, x29, [x17, #0x20]
@@ -78,26 +148,26 @@ hex_v2_exit:
     stp q8, q9, [x17, #0x140]
     stp q10, q11, [x17, #0x160]
     stp q12, q13, [x17, #0x180]
-    ldp x19, x20, [sp, #0x100]
-    ldp x21, x22, [sp, #0x110]
-    ldp x25, x26, [sp, #0x120]
-    ldp x27, x29, [sp, #0x130]
-    ldr x30, [sp, #0x140]
-    ldp d8, d9, [sp, #0x150]
-    ldp d10, d11, [sp, #0x160]
-    ldp d12, d13, [sp, #0x170]
-    ldp d14, d15, [sp, #0x180]
-    add sp, sp, #0x200
+    ldp x19, x20, [sp, #0x00]
+    ldp x21, x22, [sp, #0x10]
+    ldp x25, x26, [sp, #0x20]
+    ldp x27, x29, [sp, #0x30]
+    ldr x30, [sp, #0x40]
+    ldp d8, d9, [sp, #0x50]
+    ldp d10, d11, [sp, #0x60]
+    ldp d12, d13, [sp, #0x70]
+    ldp d14, d15, [sp, #0x80]
+    add sp, sp, #0x100
     ret
 
-// Materialise deferred x86 arithmetic flags from [sp, #0x190..0x1a8] into [x17, #0x88].
+// Materialise deferred x86 arithmetic flags from [x16, #-0x80..-0x68] into [x17, #0x88].
 // Input: x9 = lazy_op ((kind << 2) | size_code, 4..=29, optional IMM_FLAG bit 5).
 // Preserves all guest regs, x6, x7, x11, x16, x17, sp, v0..v15.
 // Clobbers: x9, x10, x12, NZCV. Zero indirect jump table (`br x10`), compact 4-line L1i footprint.
 hex_v2_flush_flags:
-    stp x6, x7, [sp, #0x1b0]
-    ldp x6, x7, [sp, #0x198]
-    str xzr, [sp, #0x190]
+    stp x6, x7, [x16, #-0x20]
+    ldp x6, x7, [x16, #-0x78]
+    stur xzr, [x16, #-0x80]
     lsr x10, x9, #6
     tst x9, #32
     csel x7, x10, x7, ne
@@ -161,7 +231,7 @@ hex_v2_flush_flags:
     bfi x9, x7, #2, #1
     bfi x9, x6, #4, #1
     str x9, [x17, #0x88]
-    ldp x6, x7, [sp, #0x1b0]
+    ldp x6, x7, [x16, #-0x20]
     ret
 .Llf_not_sub:
     cmp w9, #1
@@ -261,7 +331,7 @@ hex_v2_flush_flags:
     bfi x6, x12, #7, #1
     bfi x6, x7, #2, #1
     str x6, [x17, #0x88]
-    ldp x6, x7, [sp, #0x1b0]
+    ldp x6, x7, [x16, #-0x20]
     ret
 
 .Llf_pack_logic:
@@ -278,7 +348,7 @@ hex_v2_flush_flags:
     bfi x9, xzr, #4, #1
     bfi x9, xzr, #11, #1
     str x9, [x17, #0x88]
-    ldp x6, x7, [sp, #0x1b0]
+    ldp x6, x7, [x16, #-0x20]
     ret
 
 .Llf_pack_common:
@@ -297,18 +367,17 @@ hex_v2_flush_flags:
     bfi x9, x7, #2, #1
     bfi x9, x6, #4, #1
     str x9, [x17, #0x88]
-    ldp x6, x7, [sp, #0x1b0]
+    ldp x6, x7, [x16, #-0x20]
     ret
 
 // Fast CF-only materialisation for non-faulting register INC/DEC and ADC/SBB.
-// Zero x6/x7 stack spill and zero-shift Sub32/Sub64/Sub8/Sub16/Logic/Inc/Dec fast paths!
 // Preserves all guest regs, x6, x7, x11, x16, x17, sp, v0..v15. Clobbers x9, x10, x12, NZCV.
 hex_v2_flush_cf:
-    str xzr, [sp, #0x190]
+    stur xzr, [x16, #-0x80]
     and w10, w9, #31
     cmp w10, #14
     b.ne .Lcf_not_sub32_fast
-    ldp x10, x12, [sp, #0x198]
+    ldp x10, x12, [x16, #-0x78]
     tst w9, #32
     b.eq .Lcf_sub32_cmp
     lsr x12, x9, #6
@@ -330,7 +399,7 @@ hex_v2_flush_cf:
     // Logic (4..7) always clears CF = 0!
     cmp w10, #8
     b.lo .Lcf_zero
-    ldp x10, x12, [sp, #0x198]
+    ldp x10, x12, [x16, #-0x78]
     tst w9, #32
     b.eq .Lcf_no_imm
     lsr x12, x9, #6
@@ -383,8 +452,8 @@ hex_v2_flush_cf:
     str x9, [x17, #0x88]
     ret
 .Lcf_shift:
-    stp x6, x7, [sp, #0x1b0]
-    ldp x6, x7, [sp, #0x198]
+    stp x6, x7, [x16, #-0x20]
+    ldp x6, x7, [x16, #-0x78]
     lsr x10, x9, #6
     tst x9, #32
     csel x7, x10, x7, ne

@@ -25,7 +25,7 @@ use hex_state::{FlagOp, FlagRecipe};
 pub const MAGIC: [u8; 8] = *b"HEXGRIM2";
 pub const FORMAT_VERSION: u32 = 1;
 /// Bump whenever RUNE v2 codegen, register mapping, or ABI layout changes.
-pub const CODEGEN_REV: u32 = 3;
+pub const CODEGEN_REV: u32 = 11;
 pub const HEADER_SIZE: usize = 88;
 pub const DIR_ENTRY_SIZE: usize = 16;
 pub const TRACE_HDR_SIZE: usize = 24;
@@ -72,25 +72,70 @@ pub struct DirEntry {
 }
 
 /// Fast 64-bit word-wise FNV/wy-style hash over arbitrary bytes (~1 ms per 10 MiB on ARM64).
-pub fn fast_hash64(mut acc: u64, data: &[u8]) -> u64 {
+pub struct FastHasher64 {
+    acc: u64,
+    total_len: usize,
+    tail: [u8; 8],
+    tail_len: usize,
+}
+
+impl FastHasher64 {
     const K1: u64 = 0x9e37_79b9_7f4a_7c15;
     const K2: u64 = 0xbf58_476d_1ce4_e5b9;
-    let mut chunks = data.chunks_exact(8);
-    for c in &mut chunks {
-        let w = u64::from_le_bytes([c[0], c[1], c[2], c[3], c[4], c[5], c[6], c[7]]);
-        acc = (acc ^ w).wrapping_mul(K1);
-        acc ^= acc >> 31;
+
+    pub const fn new(seed: u64) -> Self {
+        Self {
+            acc: seed,
+            total_len: 0,
+            tail: [0; 8],
+            tail_len: 0,
+        }
     }
-    let rem = chunks.remainder();
-    if !rem.is_empty() {
-        let mut tail = [0u8; 8];
-        tail[..rem.len()].copy_from_slice(rem);
-        let w = u64::from_le_bytes(tail) ^ ((rem.len() as u64) << 56);
-        acc = (acc ^ w).wrapping_mul(K2);
-        acc ^= acc >> 29;
+
+    pub fn update(&mut self, mut data: &[u8]) {
+        self.total_len += data.len();
+        if self.tail_len > 0 {
+            let need = (8 - self.tail_len).min(data.len());
+            self.tail[self.tail_len..self.tail_len + need].copy_from_slice(&data[..need]);
+            self.tail_len += need;
+            data = &data[need..];
+            if self.tail_len == 8 {
+                let w = u64::from_le_bytes(self.tail);
+                self.acc = (self.acc ^ w).wrapping_mul(Self::K1);
+                self.acc ^= self.acc >> 31;
+                self.tail_len = 0;
+            }
+        }
+        let mut chunks = data.chunks_exact(8);
+        for c in &mut chunks {
+            let w = u64::from_le_bytes([c[0], c[1], c[2], c[3], c[4], c[5], c[6], c[7]]);
+            self.acc = (self.acc ^ w).wrapping_mul(Self::K1);
+            self.acc ^= self.acc >> 31;
+        }
+        let rem = chunks.remainder();
+        if !rem.is_empty() {
+            self.tail[..rem.len()].copy_from_slice(rem);
+            self.tail_len = rem.len();
+        }
     }
-    acc = (acc ^ (data.len() as u64)).wrapping_mul(K2);
-    acc ^ (acc >> 32)
+
+    pub fn finish(mut self) -> u64 {
+        if self.tail_len > 0 {
+            let mut t = [0u8; 8];
+            t[..self.tail_len].copy_from_slice(&self.tail[..self.tail_len]);
+            let w = u64::from_le_bytes(t) ^ ((self.tail_len as u64) << 56);
+            self.acc = (self.acc ^ w).wrapping_mul(Self::K2);
+            self.acc ^= self.acc >> 29;
+        }
+        self.acc = (self.acc ^ (self.total_len as u64)).wrapping_mul(Self::K2);
+        self.acc ^ (self.acc >> 32)
+    }
+}
+
+pub fn fast_hash64(acc: u64, data: &[u8]) -> u64 {
+    let mut h = FastHasher64::new(acc);
+    h.update(data);
+    h.finish()
 }
 
 pub fn compute_abi_flags(
@@ -417,6 +462,7 @@ impl<'a> LoadedGrimoire<'a> {
         })
     }
 
+    #[allow(dead_code)]
     pub fn unaligned_sites(&self, out: &mut Vec<u64>) {
         let base = self.header.unaligned_off as usize;
         let count = self.header.unaligned_count as usize;
@@ -443,6 +489,7 @@ impl<'a> LoadedGrimoire<'a> {
     }
 
     /// O(log N) binary search by `guest_rva`.
+    #[allow(dead_code)]
     pub fn find_payload(&self, guest_rva: u32) -> Option<&'a [u8]> {
         let mut lo = 0usize;
         let mut hi = self.header.entry_count as usize;
@@ -462,6 +509,7 @@ impl<'a> LoadedGrimoire<'a> {
         None
     }
 
+    #[allow(dead_code)]
     pub fn lookup_into(&self, rip: u64, scratch: &mut V2Scratch) -> Option<(usize, usize)> {
         let rva = u32::try_from(rip.checked_sub(self.header.image_base)?).ok()?;
         if rva >= self.header.size_of_image {
@@ -592,7 +640,7 @@ mod runtime_cache {
     };
     use alloc::{boxed::Box, format};
     use core::cell::UnsafeCell;
-    use core::sync::atomic::{AtomicPtr, AtomicUsize, Ordering::*};
+    use core::sync::atomic::Ordering::*;
 
     struct SpinLock<T> {
         locked: AtomicBool,
@@ -673,6 +721,17 @@ mod runtime_cache {
             ea_buf: usize,
             ea_len: u32,
         ) -> i32;
+        fn NtReadFile(
+            file: usize,
+            event: usize,
+            apc: usize,
+            ctx: usize,
+            io: *mut usize,
+            buf: *mut u8,
+            len: u32,
+            offset: *const i64,
+            key: usize,
+        ) -> i32;
         fn NtWriteFile(
             file: usize,
             event: usize,
@@ -727,6 +786,80 @@ mod runtime_cache {
         }
     }
 
+    const STREAM_WIN_SIZE: usize = 64 * 1024;
+
+    struct StreamedGrimoire {
+        file: Handle,
+        header: Header,
+        file_len: usize,
+        dir: Vec<(u32, u32, u32)>,
+        win_off: usize,
+        win_len: usize,
+        win_buf: Vec<u8>,
+        tmp_buf: Vec<u8>,
+    }
+
+    impl StreamedGrimoire {
+        fn read_exact_at(file: usize, offset: usize, dst: &mut [u8]) -> bool {
+            let mut done = 0usize;
+            let mut io = [0usize; 2];
+            while done < dst.len() {
+                let off = (offset + done) as i64;
+                let chunk = (dst.len() - done).min(4 * 1024 * 1024);
+                let st = unsafe {
+                    NtReadFile(
+                        file,
+                        0,
+                        0,
+                        0,
+                        io.as_mut_ptr(),
+                        dst.as_mut_ptr().add(done),
+                        chunk as u32,
+                        &off as *const i64,
+                        0,
+                    )
+                };
+                if st < 0 || io[1] == 0 {
+                    return false;
+                }
+                done += io[1];
+            }
+            true
+        }
+
+        fn lookup_into(&mut self, rip: u64, scratch: &mut V2Scratch) -> Option<(usize, usize)> {
+            let base = self.header.image_base;
+            let rva = u32::try_from(rip.checked_sub(base)?).ok()?;
+            let idx = self.dir.binary_search_by_key(&rva, |&(k, _, _)| k).ok()?;
+            let (_, off_u32, len_u32) = self.dir[idx];
+            let off = off_u32 as usize;
+            let len = len_u32 as usize;
+            let end = off.checked_add(len)?;
+            if end > self.file_len {
+                return None;
+            }
+            if off >= self.win_off && end <= self.win_off + self.win_len {
+                let s = off - self.win_off;
+                return decode_trace_payload(&self.win_buf[s..s + len], base, scratch);
+            }
+            if len <= self.win_buf.len() {
+                let want = self.win_buf.len().min(self.file_len - off);
+                if !Self::read_exact_at(self.file.0, off, &mut self.win_buf[..want]) {
+                    self.win_len = 0;
+                    return None;
+                }
+                self.win_off = off;
+                self.win_len = want;
+                return decode_trace_payload(&self.win_buf[..len], base, scratch);
+            }
+            self.tmp_buf.resize(len, 0);
+            if !Self::read_exact_at(self.file.0, off, &mut self.tmp_buf) {
+                return None;
+            }
+            decode_trace_payload(&self.tmp_buf, base, scratch)
+        }
+    }
+
     struct RecordState {
         identity: Option<ImageIdentity>,
         nt_path: Vec<u16>,
@@ -735,9 +868,13 @@ mod runtime_cache {
         initial_unaligned_count: usize,
     }
 
-    static LOADED: AtomicPtr<LoadedGrimoire<'static>> = AtomicPtr::new(core::ptr::null_mut());
-    static VIEW_ADDR: AtomicUsize = AtomicUsize::new(0);
+    static STREAM: SpinLock<Option<StreamedGrimoire>> = SpinLock::new(None);
     static ACTIVE: AtomicBool = AtomicBool::new(false);
+    static VIEW_CLOSING: AtomicBool = AtomicBool::new(false);
+    static ENTRY_COUNT: AtomicU64 = AtomicU64::new(0);
+    static LAST_HIT_TICK: AtomicU64 = AtomicU64::new(0);
+    static HIT_COUNT: AtomicU64 = AtomicU64::new(0);
+    static CNTFRQ_CACHED: AtomicU64 = AtomicU64::new(0);
     static REC: SpinLock<RecordState> = SpinLock::new(RecordState {
         identity: None,
         nt_path: Vec::new(),
@@ -745,6 +882,30 @@ mod runtime_cache {
         buf: Vec::new(),
         initial_unaligned_count: 0,
     });
+
+    #[inline]
+    fn cntvct() -> u64 {
+        let v: u64;
+        unsafe {
+            core::arch::asm!("mrs {}, cntvct_el0", out(reg) v, options(nostack, preserves_flags));
+        }
+        v
+    }
+
+    #[inline]
+    fn cntfrq() -> u64 {
+        let cached = CNTFRQ_CACHED.load(Relaxed);
+        if cached != 0 {
+            return cached;
+        }
+        let hz: u64;
+        unsafe {
+            core::arch::asm!("mrs {}, cntfrq_el0", out(reg) hz, options(nostack, preserves_flags));
+        }
+        let hz = hz.max(1);
+        CNTFRQ_CACHED.store(hz, Relaxed);
+        hz
+    }
 
     fn probe_main_pe(cfg: Config) -> Option<(ImageIdentity, u64, u64)> {
         let base = unsafe { *((peb() + 0x10) as *const u64) };
@@ -860,6 +1021,160 @@ mod runtime_cache {
         name
     }
 
+    fn try_open_streamed(nt_path: &[u16], id: ImageIdentity) -> Option<(StreamedGrimoire, Vec<u64>)> {
+        let len = u16::try_from(nt_path.len() * 2).ok()?;
+        let unicode = Unicode {
+            len,
+            cap: len,
+            data: nt_path.as_ptr(),
+        };
+        let attr = Attributes {
+            len: size_of::<Attributes>() as u32,
+            root: 0,
+            name: &unicode,
+            flags: 64,
+            sd: 0,
+            qos: 0,
+        };
+        let mut io = [0usize; 2];
+        let mut file = Handle(0);
+        unsafe {
+            if NtOpenFile(&mut file.0, 0x100081, &attr, io.as_mut_ptr(), 5, 0x60) < 0 {
+                return None;
+            }
+            let mut info = [0u64; 3];
+            if NtQueryInformationFile(file.0, io.as_mut_ptr(), info.as_mut_ptr(), 24, 5) < 0 {
+                return None;
+            }
+            let size = info[1] as usize;
+            if size < HEADER_SIZE || size > 256 * 1024 * 1024 {
+                return None;
+            }
+            let mut win_buf = alloc::vec![0u8; STREAM_WIN_SIZE];
+            let first_len = size.min(STREAM_WIN_SIZE);
+            if !StreamedGrimoire::read_exact_at(file.0, 0, &mut win_buf[..first_len]) {
+                return None;
+            }
+            let hdr_bytes = &win_buf[..HEADER_SIZE];
+            if hdr_bytes[..8] != MAGIC {
+                return None;
+            }
+            let version = read_u32(hdr_bytes, 8)?;
+            let codegen_rev = read_u32(hdr_bytes, 12)?;
+            if version != FORMAT_VERSION || codegen_rev != CODEGEN_REV {
+                return None;
+            }
+            let file_checksum = read_u64(hdr_bytes, 16)?;
+            let image_base = read_u64(hdr_bytes, 24)?;
+            let img_anchor = read_u64(hdr_bytes, 32)?;
+            let timestamp = read_u32(hdr_bytes, 40)?;
+            let size_of_image = read_u32(hdr_bytes, 44)?;
+            let entry_rva = read_u32(hdr_bytes, 48)?;
+            let unaligned_count = read_u32(hdr_bytes, 52)?;
+            let text_hash = read_u64(hdr_bytes, 56)?;
+            let abi_flags = read_u64(hdr_bytes, 64)?;
+            let unaligned_off = read_u32(hdr_bytes, 72)?;
+            let entry_count = read_u32(hdr_bytes, 76)?;
+            let dir_off = read_u32(hdr_bytes, 80)?;
+            let reserved = read_u32(hdr_bytes, 84)?;
+            if image_base != id.image_base
+                || img_anchor != id.img_anchor
+                || timestamp != id.timestamp
+                || size_of_image != id.size_of_image
+                || entry_rva != id.entry_rva
+                || text_hash != id.text_hash
+                || abi_flags != id.abi_flags
+            {
+                return None;
+            }
+            let unaligned_end = (unaligned_off as usize)
+                .checked_add((unaligned_count as usize).checked_mul(8)?)?;
+            let dir_end = (dir_off as usize)
+                .checked_add((entry_count as usize).checked_mul(DIR_ENTRY_SIZE)?)?;
+            if unaligned_off as usize > size
+                || unaligned_end > size
+                || dir_off as usize > size
+                || dir_end > size
+            {
+                return None;
+            }
+            // Stream-verify the full-file checksum in 64 KiB chunks (0 bytes mmap!).
+            let mut hasher = FastHasher64::new(0xcbf2_9ce4_8422_2325);
+            hasher.update(&win_buf[24..first_len]);
+            let mut pos = first_len;
+            while pos < size {
+                let want = STREAM_WIN_SIZE.min(size - pos);
+                if !StreamedGrimoire::read_exact_at(file.0, pos, &mut win_buf[..want]) {
+                    return None;
+                }
+                hasher.update(&win_buf[..want]);
+                pos += want;
+            }
+            if hasher.finish() != file_checksum {
+                return None;
+            }
+            // Read unaligned sites and compact directory into small heap buffers (~260 KiB).
+            let mut unaligned = Vec::with_capacity(unaligned_count as usize);
+            if unaligned_count > 0 {
+                let mut ubuf = alloc::vec![0u8; (unaligned_count as usize) * 8];
+                if !StreamedGrimoire::read_exact_at(file.0, unaligned_off as usize, &mut ubuf) {
+                    return None;
+                }
+                for c in ubuf.chunks_exact(8) {
+                    unaligned.push(u64::from_le_bytes(c.try_into().ok()?));
+                }
+            }
+            let mut dir = Vec::with_capacity(entry_count as usize);
+            if entry_count > 0 {
+                let total_dir = (entry_count as usize) * DIR_ENTRY_SIZE;
+                let mut dpos = 0usize;
+                while dpos < total_dir {
+                    let want = ((total_dir - dpos).min(STREAM_WIN_SIZE) / DIR_ENTRY_SIZE) * DIR_ENTRY_SIZE;
+                    if !StreamedGrimoire::read_exact_at(file.0, dir_off as usize + dpos, &mut win_buf[..want]) {
+                        return None;
+                    }
+                    for c in win_buf[..want].chunks_exact(DIR_ENTRY_SIZE) {
+                        let rva = u32::from_le_bytes(c[0..4].try_into().ok()?);
+                        let off = u32::from_le_bytes(c[4..8].try_into().ok()?);
+                        let len = u32::from_le_bytes(c[8..12].try_into().ok()?);
+                        dir.push((rva, off, len));
+                    }
+                    dpos += want;
+                }
+            }
+            let header = Header {
+                version,
+                codegen_rev,
+                file_checksum,
+                image_base,
+                img_anchor,
+                timestamp,
+                size_of_image,
+                entry_rva,
+                unaligned_count,
+                text_hash,
+                abi_flags,
+                unaligned_off,
+                entry_count,
+                dir_off,
+                reserved,
+            };
+            Some((
+                StreamedGrimoire {
+                    file,
+                    header,
+                    file_len: size,
+                    dir,
+                    win_off: 0,
+                    win_len: 0,
+                    win_buf,
+                    tmp_buf: Vec::new(),
+                },
+                unaligned,
+            ))
+        }
+    }
+
     fn try_map_existing(nt_path: &[u16], id: ImageIdentity) -> Option<(usize, LoadedGrimoire<'static>)> {
         let len = u16::try_from(nt_path.len() * 2).ok()?;
         let unicode = Unicode {
@@ -879,7 +1194,6 @@ mod runtime_cache {
         let mut file = Handle(0);
         let mut section = Handle(0);
         unsafe {
-            // FILE_GENERIC_READ = 0x120089 (or 0x100081), FILE_SHARE_READ | FILE_SHARE_DELETE = 5
             if NtOpenFile(&mut file.0, 0x100081, &attr, io.as_mut_ptr(), 5, 0x60) < 0 {
                 return None;
             }
@@ -933,15 +1247,15 @@ mod runtime_cache {
         DISABLED.store(false, Release);
 
         let mut initial_unaligned_count = 0usize;
-        if let Some((addr, loaded)) = try_map_existing(&nt_path, id) {
-            let mut unaligned = Vec::new();
-            loaded.unaligned_sites(&mut unaligned);
+        if let Some((streamed, unaligned)) = try_open_streamed(&nt_path, id) {
             initial_unaligned_count = unaligned.len();
             if !unaligned.is_empty() {
                 crate::tso_guard::seed_unaligned(&unaligned);
             }
-            VIEW_ADDR.store(addr, Release);
-            LOADED.store(Box::into_raw(Box::new(loaded)), Release);
+            ENTRY_COUNT.store(streamed.header.entry_count as u64, Release);
+            *STREAM.lock() = Some(streamed);
+            VIEW_CLOSING.store(false, Release);
+            LAST_HIT_TICK.store(cntvct(), Relaxed);
         }
 
         let mut rec = REC.lock();
@@ -957,11 +1271,28 @@ mod runtime_cache {
     }
 
     pub fn lookup_into(rip: u64, scratch: &mut V2Scratch) -> Option<(usize, usize)> {
-        if !is_active() {
+        if !is_active() || VIEW_CLOSING.load(Acquire) {
             return None;
         }
-        let loaded = unsafe { LOADED.load(Acquire).as_ref()? };
-        let res = loaded.lookup_into(rip, scratch)?;
+        let res = {
+            let mut guard = STREAM.lock();
+            if let Some(s) = guard.as_mut() {
+                let r = s.lookup_into(rip, scratch);
+                if r.is_some() {
+                    let hits = HIT_COUNT.fetch_add(1, Relaxed) + 1;
+                    LAST_HIT_TICK.store(cntvct(), Relaxed);
+                    let total = ENTRY_COUNT.load(Relaxed);
+                    if total >= 500 && hits * 100 >= total * 98 {
+                        VIEW_CLOSING.store(true, Release);
+                        *guard = None;
+                    }
+                }
+                r
+            } else {
+                None
+            }
+        };
+        let res = res?;
         // If a brand-new unaligned site was discovered during this run, reject any
         // cached trace whose instruction map contains that site so it recompiles cleanly.
         if crate::tso_guard::new_unaligned_count() > 0 {
@@ -974,6 +1305,28 @@ mod runtime_cache {
         Some(res)
     }
 
+    /// Release the streamed `.grim` reader (~320 KiB dir+window) once warmup settles.
+    pub fn maybe_release_view() {
+        if VIEW_CLOSING.load(Relaxed) {
+            return;
+        }
+        if HIT_COUNT.load(Relaxed) < 1000 {
+            return;
+        }
+        let last = LAST_HIT_TICK.load(Relaxed);
+        let now = cntvct();
+        if now.saturating_sub(last) < cntfrq() {
+            return;
+        }
+        if VIEW_CLOSING
+            .compare_exchange(false, true, SeqCst, Relaxed)
+            .is_err()
+        {
+            return;
+        }
+        *STREAM.lock() = None;
+    }
+
     pub fn record_trace(
         rip: u64,
         guest_len: usize,
@@ -982,7 +1335,11 @@ mod runtime_cache {
         unimplemented_rip: Option<u64>,
         scratch: &V2Scratch,
     ) {
-        if !is_active() || has_ext_iat || unimplemented_rip.is_some() {
+        if !is_active()
+            || VIEW_CLOSING.load(Acquire)
+            || has_ext_iat
+            || unimplemented_rip.is_some()
+        {
             return;
         }
         let base = IMG_BASE.load(Acquire);
@@ -1038,13 +1395,22 @@ mod runtime_cache {
             return;
         };
         let unaligned = crate::tso_guard::snapshot_unaligned();
-        let has_existing = !LOADED.load(Acquire).is_null();
+        let has_existing = ENTRY_COUNT.load(Acquire) > 0 || HIT_COUNT.load(Relaxed) > 0;
         if (rec.records.is_empty() || (has_existing && rec.records.len() < 32))
             && unaligned.len() <= rec.initial_unaligned_count
         {
             return;
         }
-        let loaded_ptr = LOADED.swap(core::ptr::null_mut(), AcqRel);
+        VIEW_CLOSING.store(true, SeqCst);
+        *STREAM.lock() = None;
+        let mut loaded_ptr: *mut LoadedGrimoire<'static> = core::ptr::null_mut();
+        let mut temp_view = 0usize;
+        if has_existing
+            && let Some((addr, loaded)) = try_map_existing(&rec.nt_path, id)
+        {
+            temp_view = addr;
+            loaded_ptr = Box::into_raw(Box::new(loaded));
+        }
         let loaded_ref = unsafe { loaded_ptr.as_ref() };
         let file_bytes = build_file(id, &unaligned, loaded_ref, &rec.records, &rec.buf);
         // Unmap the existing read-only view BEFORE overwriting on Windows/Wine to avoid
@@ -1054,10 +1420,9 @@ mod runtime_cache {
                 drop(Box::from_raw(loaded_ptr));
             }
         }
-        let view = VIEW_ADDR.swap(0, AcqRel);
-        if view != 0 {
+        if temp_view != 0 {
             unsafe {
-                NtUnmapViewOfSection(-1, view);
+                NtUnmapViewOfSection(-1, temp_view);
             }
         }
         let Some(len_u16) = u16::try_from(rec.nt_path.len() * 2).ok() else {
@@ -1134,7 +1499,7 @@ mod runtime_cache {
 }
 
 #[cfg(target_arch = "arm64ec")]
-pub use runtime_cache::{flush_to_disk, init, lookup_into, record_trace};
+pub use runtime_cache::{flush_to_disk, init, lookup_into, maybe_release_view, record_trace};
 
 pub fn dirty(addr: usize, len: usize) {
     mark_dirty_range(addr, len);

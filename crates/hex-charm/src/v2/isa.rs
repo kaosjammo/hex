@@ -746,7 +746,7 @@ fn emit_sse4(a: &mut Asm, i: &I, mask: u32, ctx: EmitCtx) -> Outcome {
                 let tmp2 = if tmp1 == 15 && s != 14 && res_v != 14 {
                     14
                 } else {
-                    a.vstr_uimm(13, 31, 0, 128);
+                    a.vstur(13, 16, hex_state::lazy_flags::Q13_SPILL_OFF, 128);
                     13
                 };
                 a.emit(0x6ea0_e400 | sz_bit | (s << 16) | (res_v << 5) | tmp1); // fcmgt tmp1, res_v, s
@@ -755,7 +755,7 @@ fn emit_sse4(a: &mut Asm, i: &I, mask: u32, ctx: EmitCtx) -> Outcome {
                 a.emit(0x6ea0_a400 | (tmp1 << 16) | (tmp1 << 5) | tmp1); // umaxp tmp1.4s, tmp1, tmp1
                 a.emit(0x9e66_0000 | (tmp1 << 5) | T0); // fmov x6, d_tmp1
                 if tmp2 == 13 {
-                    a.vldr_uimm(13, 31, 0, 128);
+                    a.vldur(13, 16, hex_state::lazy_flags::Q13_SPILL_OFF, 128);
                 }
                 a.ldr_uimm(T1, 17, off::MXCSR, 32);
                 a.emit(0x321b_0000 | (T1 << 5) | T2); // orr w9, w7, #0x20
@@ -1488,8 +1488,8 @@ fn emit_avx(
                 if v_s1 != 14 {
                     a.emit(0x4ea0_1c00 | (v_s1 << 16) | (v_s1 << 5) | 14);
                 }
-                // Borrow v13 via dedicated scratch slot [sp, #0x00] (no memory faults possible below!).
-                a.vstr_uimm(13, 31, 0, 128);
+                // Borrow v13 via dedicated scratch slot [x16, #-0x10] (no memory faults possible below!).
+                a.vstur(13, 16, hex_state::lazy_flags::Q13_SPILL_OFF, 128);
                 let v_d0 = load_avx_lane(a, i, 0, hi, 13, ctx);
                 if v_d0 != 13 {
                     a.emit(0x4ea0_1c00 | (v_d0 << 16) | (v_d0 << 5) | 13);
@@ -1506,7 +1506,7 @@ fn emit_avx(
                 }
                 a.emit(fma_op | (mb << 16) | (ma << 5) | mc);
                 store_avx_lane(a, d_num, hi, mc);
-                a.vldr_uimm(13, 31, 0, 128);
+                a.vldur(13, 16, hex_state::lazy_flags::Q13_SPILL_OFF, 128);
             }
         }
         sync_fpsr_to_mxcsr(a);
@@ -1532,14 +1532,14 @@ fn emit_avx(
         let s2 = load_avx_lane(a, i, 2, hi, 14, ctx);
         let d = if !hi && d_num < 14 { d_num as u32 } else { 15 };
         if m == Vpshufb {
-            // Mask s2 with 0x8f into v14 (if s1==15, borrow v13 via [sp, #0x00] after all loads).
+            // Mask s2 with 0x8f into v14 (if s1==15, borrow v13 via [x16, #-0x10] after all loads).
             if s1 == 15 {
-                a.vstr_uimm(13, 31, 0, 128);
+                a.vstur(13, 16, hex_state::lazy_flags::Q13_SPILL_OFF, 128);
                 a.emit(0x4f04_e5e0 | 13); // movi v13.16b, #0x8f
                 a.emit(0x4e20_1c00 | (13 << 16) | (s2 << 5) | 14);
                 a.emit(0x4e00_0000 | (14 << 16) | (s1 << 5) | 15);
                 store_avx_lane(a, d_num, hi, 15);
-                a.vldr_uimm(13, 31, 0, 128);
+                a.vldur(13, 16, hex_state::lazy_flags::Q13_SPILL_OFF, 128);
             } else {
                 a.emit(0x4f04_e5e0 | 15); // movi v15.16b, #0x8f
                 a.emit(0x4e20_1c00 | (15 << 16) | (s2 << 5) | 14);

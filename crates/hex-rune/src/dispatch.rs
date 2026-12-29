@@ -499,7 +499,9 @@ fn compile_v2_fast(
         }
         for alt in &mut scratch.alt_entries {
             alt.1 += 4;
-            alt.2 += 4;
+            if alt.2 != u32::MAX {
+                alt.2 += 4;
+            }
         }
     }
     scratch.links.clear();
@@ -612,7 +614,9 @@ fn compile(rip: u64, ticket: u64, epoch: u64, cfg: config::Config) -> Option<Com
         }
         for alt in &mut t.alt_entries {
             alt.1 += 4;
-            alt.2 += 4;
+            if alt.2 != u32::MAX {
+                alt.2 += 4;
+            }
         }
     }
     let (host_start, host_len, cold_start, cold_len) = match if cfg.v2 {
@@ -780,6 +784,9 @@ unsafe extern "C" fn hex_rune_dispatch(raw: *mut GuestState, source: u64) -> ! {
         // borrowed thread cache across it. A fault releases the same pin
         // from ResetToConsistentState.
         let t = unsafe { &mut *local };
+        if t.turns & 31 == 0 && cfg.v2 && t.turns > 0 {
+            crate::grimoire_v2::maybe_release_view();
+        }
         let poll_mask = if cfg.v2 { 255 } else { 4095 };
         if !cfg.ibc
             || t.turns & poll_mask == 0
@@ -812,9 +819,17 @@ unsafe extern "C" fn hex_rune_dispatch(raw: *mut GuestState, source: u64) -> ! {
         let rip = state.rip;
         let stamp = t.guard.as_ref().map_or(1, |g| g.epoch());
         let generation = hex_ward::generation();
+        if cfg.v2 && cfg.ibc && t.inline.is_none() {
+            let ibc = hex_charm::v2::Ibc::default();
+            let ptr = ibc.ptr() as usize;
+            t.inline = Some(ibc);
+            unsafe {
+                *((area() + 0x48) as *mut usize) = ptr;
+            }
+        }
         if let Some(cache) = &mut t.inline {
             // In v2 every revoked block patches its offset-0 NOP gate to RET, so stale IBC
-            // slots bounce cleanly back to hex_v2_exit -> dispatcher. Only wipe the 512 KiB
+            // slots bounce cleanly back to hex_v2_exit -> dispatcher. Only wipe the 256 KiB
             // IBC table when physical slabs retire (epoch `stamp` changes).
             cache.sync(stamp, stamp);
         }

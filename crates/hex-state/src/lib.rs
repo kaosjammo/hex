@@ -419,13 +419,23 @@ impl FlagRecipe {
 pub mod lazy_flags {
     use crate::rflags;
 
-    pub const OP_OFF: usize = 0x190;
-    pub const LHS_OFF: usize = 0x198;
-    pub const RHS_OFF: usize = 0x1a0;
-    pub const FN_OFF: usize = 0x1a8;
-    pub const FN_CF_OFF: usize = 0x1c0;
-    pub const ANCHOR_OFF: usize = 0x1c8;
-    pub const LR_SAVE_OFF: usize = 0x1d0;
+    // Negative byte offsets from `x16` (`&ibc_slots[0]`), inside the 128-byte `V2ThreadCtx`
+    // header preceding the IBC array. Accessible in 1 instruction via `LDUR`/`STUR` and `LDP`/`STP`.
+    pub const OP_OFF: i32 = -128; // [x16, #-0x80] lazy_op (0 = canonical GuestState.rflags)
+    pub const LHS_OFF: i32 = -120; // [x16, #-0x78] lazy_lhs
+    pub const RHS_OFF: i32 = -112; // [x16, #-0x70] lazy_rhs
+    pub const FN_OFF: i32 = -104; // [x16, #-0x68] &hex_v2_flush_flags
+    pub const FN_CF_OFF: i32 = -96; // [x16, #-0x60] &hex_v2_flush_cf
+    pub const ANCHOR_OFF: i32 = -88; // [x16, #-0x58] img_anchor (also resident in x11)
+    pub const RET_IBC_OFF: i32 = -80; // [x16, #-0x50] &hex_v2_ret_ibc
+    pub const EXIT_FN_OFF: i32 = -72; // [x16, #-0x48] &hex_v2_exit
+    pub const RAS_BASE_SP_OFF: i32 = -64; // [x16, #-0x40] saved callee-save sp (entry.S)
+    pub const RAS_TOP_SP_OFF: i32 = -56; // [x16, #-0x38] initial aligned RAS sp
+    pub const RAS_MIS_OFF: i32 = -48; // [x16, #-0x30] &hex_v2_ras_mismatch
+    pub const LR_TMP_OFF: i32 = -40; // [x16, #-0x28] scratch LR save across flush calls
+    pub const SPILL_X6_OFF: i32 = -32; // [x16, #-0x20] x6 spill inside flush_flags
+    pub const SPILL_X7_OFF: i32 = -24; // [x16, #-0x18] x7 spill inside flush_flags
+    pub const Q13_SPILL_OFF: i32 = -16; // [x16, #-0x10] 16-byte aligned q13 spill (isa.rs)
 
     pub const KIND_LOGIC: u64 = 1;
     pub const KIND_ADD: u64 = 2;

@@ -236,7 +236,7 @@ fn persistent_edges_restore_exact_stub_across_invalidation_and_retirement() {
     assert_eq!(word(site), branch(site, target.host_start + 4).unwrap());
     invalidate_range(0xabce, 1);
     assert_eq!(word(site), stub);
-    assert_eq!(word(target.host_start), RET);
+    assert_eq!(word(target.host_start) & 0xfc00_0000, 0x1400_0000);
     let fresh = make(0xabcd);
     unsafe {
         assert!(!publish_v2(fresh, ticket, vec![], &[], true));
@@ -251,7 +251,7 @@ fn persistent_edges_restore_exact_stub_across_invalidation_and_retirement() {
     assert_eq!(word(site), branch(site, fresh.host_start + 4).unwrap());
     flush_and_reclaim();
     assert_eq!(word(site), stub);
-    assert_eq!(word(fresh.host_start), RET);
+    assert_eq!(word(fresh.host_start) & 0xfc00_0000, 0x1400_0000);
     assert_ne!(guard.epoch(), current_epoch());
     drop(guard);
     assert_eq!(stats().total_mapped_bytes, 0);

@@ -150,14 +150,17 @@ unsafe extern "system" fn ResetToConsistentState(rec: *mut u8, guest: *mut u8, h
             }
             let mut flags = (*active).rflags;
             if persistent {
-                let host_sp = host.add(0x100).cast::<usize>().read();
-                if host_sp != 0 {
-                    let op = ((host_sp + hex_state::lazy_flags::OP_OFF) as *const u64)
+                let host_x16 = host.add(8 + 8 * 16).cast::<usize>().read();
+                if host_x16 != 0 {
+                    let op = ((host_x16 as isize + hex_state::lazy_flags::OP_OFF as isize)
+                        as *const u64)
                         .read_unaligned();
                     if op != 0 {
-                        let lhs = ((host_sp + hex_state::lazy_flags::LHS_OFF) as *const u64)
+                        let lhs = ((host_x16 as isize + hex_state::lazy_flags::LHS_OFF as isize)
+                            as *const u64)
                             .read_unaligned();
-                        let rhs = ((host_sp + hex_state::lazy_flags::RHS_OFF) as *const u64)
+                        let rhs = ((host_x16 as isize + hex_state::lazy_flags::RHS_OFF as isize)
+                            as *const u64)
                             .read_unaligned();
                         flags = hex_state::lazy_flags::reconstruct(flags, op, lhs, rhs);
                         guest.add(0x44).cast::<u32>().write_unaligned(flags as u32);
@@ -290,6 +293,9 @@ extern "system" fn NotifyMemoryAlloc(
 }
 #[unsafe(no_mangle)]
 extern "system" fn NotifyMemoryFree(addr: usize, size: usize, _: u32, post: i32, status: i32) {
+    if post != 0 {
+        crate::grimoire_v2::maybe_release_view();
+    }
     use core::sync::atomic::{AtomicUsize, Ordering::Relaxed};
     const SLOTS: usize = 16;
     static FREE_BASE: [AtomicUsize; SLOTS] = [const { AtomicUsize::new(0) }; SLOTS];

@@ -165,7 +165,10 @@ fn sustained_quiescent_reclamation() {
     assert!(pressure.reclaimed_slabs > 0 && pressure.reclaimed_blocks > 0);
     assert!(curse::stats().reclaimed_blocks > 0);
     assert_eq!(PEAK_MAPPED.load(Relaxed), BUDGET);
-    assert_eq!(PEAK_BLOCKS.load(Relaxed), BUDGET / BYTES);
+    assert_eq!(
+        PEAK_BLOCKS.load(Relaxed),
+        (((1 << 20) - 16) / BYTES) * (BUDGET >> 20)
+    );
     ward::flush_and_reclaim();
     let final_stats = ward::stats();
     assert_eq!(final_stats.total_mapped_bytes, 0);

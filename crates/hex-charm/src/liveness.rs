@@ -999,6 +999,13 @@ pub(crate) fn analyse_v2(
                         has_exit_recipe = true;
                         has_any_recipe = true;
                     }
+                } else if t.target_of(k).is_some_and(|j| j > k) {
+                    // Forward internal Jcc: sink lazy-flag store onto taken edge so hot
+                    // fallthrough stays flag-free when only the taken arm needs flags!
+                    exit_recipes[k] = r;
+                    exit_recipe_prod[k] = st.recipe_prod;
+                    has_exit_recipe = true;
+                    has_any_recipe = true;
                 }
             }
             let used_nzcv = if let Some(nz) = st.nzcv

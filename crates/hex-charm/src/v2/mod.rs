@@ -44,26 +44,26 @@ const EMPTY: IbcSlot = IbcSlot {
 };
 pub struct Ibc {
     backing: Box<[IbcSlot]>,
-    base_idx: usize,
     stamp: (u64, u64),
 }
-pub const IBC_SETS: usize = 16384;
+/// 128-byte `V2ThreadCtx` header (8 × 16 B) stored immediately before `ibc[0]`
+/// so JIT code addresses lazy flags, helper pointers, and RAS metadata at `[x16, #-0x80..-0x01]`.
+const IBC_HEADER_SLOTS: usize = 8;
+pub const IBC_SETS: usize = 2048;
 const IBC_SLOTS: usize = IBC_SETS * 2;
-const IBC_ALIGN: usize = IBC_SLOTS * core::mem::size_of::<IbcSlot>(); // 512 KiB (1 << 19)
 pub fn index(rip: u64) -> usize {
-    (rip & (IBC_SETS as u64 - 1)) as usize
+    ((rip ^ (rip >> 12)) & (IBC_SETS as u64 - 1)) as usize
 }
 impl Default for Ibc {
     fn default() -> Self {
-        // Allocate 2x size (1 MiB) so an exact 512 KiB-aligned slice always fits inside,
-        // letting JIT code index IBC in 2 insns (`eor` + `bfi x16, x7, #5, #14`).
-        let backing = vec![EMPTY; IBC_SLOTS * 2].into_boxed_slice();
-        let addr = backing.as_ptr() as usize;
-        let aligned = (addr + IBC_ALIGN - 1) & !(IBC_ALIGN - 1);
-        let base_idx = (aligned - addr) / core::mem::size_of::<IbcSlot>();
+        // Exact 64 KiB IBC (2048 sets x 2 ways x 16 B) + 128 B V2ThreadCtx header,
+        // allocated lazily only on threads that execute JIT code.
+        let mut backing = vec![EMPTY; IBC_HEADER_SLOTS + IBC_SLOTS].into_boxed_slice();
+        for s in &mut backing[..IBC_HEADER_SLOTS] {
+            *s = IbcSlot { guest: 0, host: 0 };
+        }
         Self {
             backing,
-            base_idx,
             stamp: (0, 0),
         }
     }
@@ -71,7 +71,7 @@ impl Default for Ibc {
 impl Ibc {
     #[inline]
     fn slots_mut(&mut self) -> &mut [IbcSlot] {
-        &mut self.backing[self.base_idx..self.base_idx + IBC_SLOTS]
+        &mut self.backing[IBC_HEADER_SLOTS..]
     }
     pub fn sync(&mut self, epoch: u64, generation: u64) {
         if self.stamp != (epoch, generation) {
@@ -99,8 +99,15 @@ impl Ibc {
         }
     }
     pub fn ptr(&self) -> *const IbcSlot {
-        self.backing[self.base_idx..].as_ptr()
+        // SAFETY: `backing` has length `IBC_HEADER_SLOTS + IBC_SLOTS`.
+        unsafe { self.backing.as_ptr().add(IBC_HEADER_SLOTS) }
     }
+}
+
+#[inline(always)]
+fn emit_exit_br(a: &mut Asm) {
+    a.ldur(10, 16, hex_state::lazy_flags::EXIT_FN_OFF, 64);
+    a.emit(0xd61f0140); // br x10 (&hex_v2_exit)
 }
 
 fn exit(
@@ -116,8 +123,11 @@ fn exit(
             ExitKind::Ret | ExitKind::Call | ExitKind::IndirectJump
         )
     {
-        a.insert(16, 6, 5, 14); // bfi x16, x6, #5, #14 (512 KiB-aligned IBC base!)
-        a.emit(0xa9402a09); // ldp x9, x10, [x16]
+        // Fold upper bits [22:12] into [10:0] (2048 sets = 64 KiB!).
+        a.emit(0xca46_30c9); // eor x9, x6, x6, lsr #12
+        a.emit(0x9240_2929); // and x9, x9, #0x7ff (2048 sets)
+        a.emit(0x8b09_160c); // add x12, x16, x9, lsl #5
+        a.emit(0xa940_2989); // ldp x9, x10, [x12]
         a.cmp(9, 6);
         cold_ibc.push((a.branch(hex_spell::arm64::NE), kind, aux));
         a.emit(0xd61f0140); // br x10 (way-0 hit falls straight through!)
@@ -125,26 +135,28 @@ fn exit(
     }
     a.imm(7, kind as u64);
     a.imm(9, aux);
-    a.emit(0xd65f03c0);
+    emit_exit_br(a);
 }
 
 /// Emit a fast inline ARM64EC launch stub for a validated native EC function `target_f`
 /// and its entry thunk `entry_thunk`. Caller enters at offset 0 (via IBC) or +4 (direct).
-/// Keeps all resident guest registers in place and lets fast `RetToEntryThunk` return
-/// straight into translated code without entering Rust.
+/// Saves caller's RAS LR and outer `(ras_base_sp, ras_top_sp)` on emulator `sp` so
+/// `RetToEntryThunk` jumps straight back to the caller's landing pad with zero IBC lookup.
 pub fn compile_ec_stub(target_f: u64, entry_thunk: u64) -> Vec<u32> {
     let mut a = Asm::default();
     a.emit(0xd503201f); // revocable NOP gate (offset 0)
-    a.ldr_post(30, 15, 8, 64); // ldr x30, [x15], #8 (pop guest return RIP -> LR)
+    a.ldr_post(12, 15, 8, 64); // ldr x12, [x15], #8 (pop guest return RIP; fault-safe before sp push!)
+    a.str_pre(30, 31, -16, 64); // push saved_lr on emulator sp (outer ras_base/top saved by nested hex_v2_enter!)
+    a.mov(30, 12); // x30 = guest return RIP (ARM64EC LR)
+    a.emit(0x910003ea); // mov x10, sp (add x10, sp, #0)
+    a.str_uimm(10, 17, 0xb8, 64); // str x10, [x17, #0xb8] (v2_emu_sp in GuestState._pad1)
+    a.stur(ZR, 16, hex_state::lazy_flags::OP_OFF, 64); // clear lazy_op before EC call
     a.str_uimm(15, 17, 0x20, 64); // str x15, [x17, #0x20] (save post-pop pre-align RSP)
     a.emit(0xad4d3e2e); // ldp q14, q15, [x17, #0x1a0]
     a.mov(4, 15); // x4 = post-pop pre-alignment guest RSP
     let align_enc = hex_spell::arm64::encode_logical_imm(!15u64, 64).unwrap();
     a.emit(0x92000000 | align_enc | (15 << 5) | 7); // and x7, x15, #-16
     a.ldr_uimm(11, 18, 0x1788, 64); // ldr x11, [x18, #0x1788] (CHPE_V2_CPU_AREA_INFO*)
-    a.emit(0x910003ea); // mov x10, sp (add x10, sp, #0)
-    a.str_uimm(10, 17, 0xb8, 64); // str x10, [x17, #0xb8] (v2_emu_sp in GuestState._pad1)
-    a.str_uimm(ZR, 31, hex_state::lazy_flags::OP_OFF, 64); // clear lazy_op before EC call
     a.str_uimm(ZR, 11, 0, 8); // strb wzr, [x11] (InSimulation = 0)
     a.imm(9, target_f); // x9 = native EC function body
     a.imm(16, entry_thunk); // x16 = native EC entry thunk
@@ -248,6 +260,17 @@ fn update_zext(zext: &mut [u8; 16], i: &iced_x86::Instruction) {
     if i.is_stack_instruction() {
         zext[hex_state::RSP] = 0;
     }
+}
+
+#[inline(always)]
+fn can_fault(i: &iced_x86::Instruction) -> bool {
+    i.is_string_instruction()
+        || i.is_stack_instruction()
+        || matches!(
+            i.mnemonic(),
+            Div | Idiv | Int | Int3 | Into | Ud0 | Ud1 | Ud2 | Syscall | Sysenter | Xlatb
+        )
+        || (0..i.op_count()).any(|k| i.op_kind(k) == OpKind::Memory)
 }
 
 #[inline(always)]
@@ -728,7 +751,7 @@ fn update_ea_cache(
             | Setle
             | Setg
     );
-    if (may_call_flush && (emitted.contains(&0xf940cbe9) || emitted.contains(&0xd63f0140)))
+    if (may_call_flush && (emitted.contains(&0xf858_0209) || emitted.contains(&0xd63f0140)))
         || i.has_lock_prefix()
         || matches!(m, Div | Idiv | Xchg | Ucomiss | Ucomisd | Comiss | Comisd)
         || i.is_string_instruction()
@@ -773,29 +796,64 @@ fn update_ea_cache(
             if wrote_ea {
                 *ea = emit::EaCache::BaseDisp(emit::gpr(i.memory_base()), disp);
             }
+        } else if seg == R::None && i.memory_base().is_gpr64() && i.memory_index().is_gpr64() {
+            let disp = i.memory_displacement64() as i64;
+            let access_w = (i.memory_size().size() as u32) * 8;
+            let bytes = (access_w / 8).max(1) as usize;
+            let force_base = use_lrcpc && access_w <= 64 && order_this;
+            let scale = i.memory_index_scale() as usize;
+            let direct_reg = !force_base && disp == 0 && (scale == 1 || scale == bytes);
+            if !direct_reg {
+                let shift = i.memory_index_scale().trailing_zeros() as u8;
+                let uses_disp_in_addr = !force_base
+                    && ((disp >= 0
+                        && (disp as usize) % bytes == 0
+                        && (disp as usize) / bytes < 4096)
+                        || (-256..=255).contains(&disp));
+                let ea_disp = if uses_disp_in_addr { 0 } else { disp };
+                *ea = emit::EaCache::BaseIdxDisp(
+                    emit::gpr(i.memory_base()),
+                    emit::gpr(i.memory_index()),
+                    shift,
+                    ea_disp,
+                );
+            }
         } else {
             *ea = emit::EaCache::None;
         }
     }
-    if let emit::EaCache::BaseDisp(b, _) = *ea {
-        let writes_b = (i.op0_kind() == OpKind::Register
+    let kills_reg = |reg: u32| -> bool {
+        (i.op0_kind() == OpKind::Register
             && !matches!(m, Cmp | Test | Bt)
             && i.op0_register().is_gpr()
-            && emit::gpr(i.op0_register()) == b)
+            && emit::gpr(i.op0_register()) == reg)
             || (m == Xchg
                 && i.op1_kind() == OpKind::Register
                 && i.op1_register().is_gpr()
-                && emit::gpr(i.op1_register()) == b)
-            || (i.is_stack_instruction() && b == emit::gpr(R::RSP))
-            || (m == Leave && (b == emit::gpr(R::RSP) || b == emit::gpr(R::RBP)))
+                && emit::gpr(i.op1_register()) == reg)
+            || (i.is_stack_instruction() && reg == emit::gpr(R::RSP))
+            || (m == Leave && (reg == emit::gpr(R::RSP) || reg == emit::gpr(R::RBP)))
             || (matches!(m, Mul | Imul)
                 && i.op_count() == 1
-                && (b == emit::gpr(R::RAX) || b == emit::gpr(R::RDX)))
-            || (matches!(m, Cwd | Cdq | Cqo) && b == emit::gpr(R::RDX))
-            || (matches!(m, Cbw | Cwde | Cdqe) && b == emit::gpr(R::RAX));
-        if writes_b {
-            *ea = emit::EaCache::None;
+                && (reg == emit::gpr(R::RAX) || reg == emit::gpr(R::RDX)))
+            || (matches!(m, Cwd | Cdq | Cqo) && reg == emit::gpr(R::RDX))
+            || (matches!(m, Cbw | Cwde | Cdqe) && reg == emit::gpr(R::RAX))
+            || (m == Cmpxchg && reg == emit::gpr(R::RAX))
+            || (m == Xadd
+                && i.op1_kind() == OpKind::Register
+                && i.op1_register().is_gpr()
+                && emit::gpr(i.op1_register()) == reg)
+            || (m == Mulx
+                && i.op1_kind() == OpKind::Register
+                && i.op1_register().is_gpr()
+                && emit::gpr(i.op1_register()) == reg)
+    };
+    match *ea {
+        emit::EaCache::BaseDisp(b, _) if kills_reg(b) => *ea = emit::EaCache::None,
+        emit::EaCache::BaseIdxDisp(b, idx, _, _) if kills_reg(b) || kills_reg(idx) => {
+            *ea = emit::EaCache::None
         }
+        _ => {}
     }
 }
 
@@ -851,6 +909,7 @@ pub struct V2Scratch {
     pub links: Vec<(u32, u64)>,
     pub alt_entries: Vec<(u64, u32, u32)>,
     cold_traps: Vec<(usize, u64)>,
+    cold_divs: Vec<emit::ColdDiv>,
     out_zext: Vec<[u8; 16]>,
     out_nzcv: Vec<Option<emit::Nzcv>>,
 }
@@ -869,6 +928,7 @@ impl Default for V2Scratch {
             links: Vec::new(),
             alt_entries: Vec::new(),
             cold_traps: Vec::new(),
+            cold_divs: Vec::new(),
             out_zext: Vec::new(),
             out_nzcv: Vec::new(),
         }
@@ -1001,6 +1061,7 @@ pub fn compile_trace_into_scratch(
     scratch.links.clear();
     scratch.alt_entries.clear();
     scratch.cold_traps.clear();
+    scratch.cold_divs.clear();
     let mut a = Asm {
         code: core::mem::take(&mut scratch.code),
         ..Default::default()
@@ -1019,6 +1080,7 @@ pub fn compile_trace_into_scratch(
     let link_sites = &mut scratch.link_sites;
     let alt_entries = &mut scratch.alt_entries;
     let cold_traps = &mut scratch.cold_traps;
+    let cold_divs = &mut scratch.cold_divs;
     let n_insns = t.insns.len();
     let linear = t.is_linear;
     let joins = if linear {
@@ -1047,7 +1109,11 @@ pub fn compile_trace_into_scratch(
         if linear {
             let mut esc = false;
             for k in 0..n_insns {
-                if k > 0 && t.fall_idx[k - 1] != Some(k) {
+                if k > 0
+                    && t.fall_idx[k - 1] != Some(k)
+                    && !(t.insns[k - 1].mnemonic() == Call
+                        && t.insns[k].ip() == t.insns[k - 1].next_ip())
+                {
                     esc = false;
                 }
                 rsp_escaped[k] = esc;
@@ -1071,6 +1137,14 @@ pub fn compile_trace_into_scratch(
                             && !rsp_escaped[j]
                         {
                             rsp_escaped[j] = true;
+                            changed = true;
+                        }
+                        if t.insns[k].mnemonic() == Call
+                            && k + 1 < n_insns
+                            && t.insns[k + 1].ip() == t.insns[k].next_ip()
+                            && !rsp_escaped[k + 1]
+                        {
+                            rsp_escaped[k + 1] = true;
                             changed = true;
                         }
                     }
@@ -1144,7 +1218,7 @@ pub fn compile_trace_into_scratch(
                 continue;
             }
             let i1 = &t.insns[idx];
-            if !matches!(i1.mnemonic(), Mov | Movzx | Movsxd)
+            if !matches!(i1.mnemonic(), Mov | Movzx | Movsx | Movsxd)
                 || i1.has_lock_prefix()
                 || i1.op0_kind() != OpKind::Register
                 || !(i1.op0_register().is_gpr64() || i1.op0_register().is_gpr32())
@@ -1159,7 +1233,7 @@ pub fn compile_trace_into_scratch(
             if t.fall_idx[idx] != Some(idx + 1) || (!linear && joins[idx + 1]) || publish_alt[idx + 1] {
                 continue;
             }
-            for k2 in (idx + 1)..(idx + 7).min(n_insns) {
+            for k2 in (idx + 1)..(idx + 13).min(n_insns) {
                 let i2 = &t.insns[k2];
                 if t.unsupported == Some(i2.ip()) || t.leaf_entry_push[k2].is_some() || t.inlined_ret[k2].is_some() {
                     break;
@@ -1260,9 +1334,14 @@ pub fn compile_trace_into_scratch(
     let mut internal_sinks = StackVec::<(usize, usize, hex_state::FlagRecipe), 8>::new();
     let mut cold_links = StackVec::<(usize, u64, bool), 16>::new();
     let mut cold_ibc = StackVec::<(usize, ExitKind, u64), 8>::new();
+    let mut cold_ibc_call = StackVec::<(usize, usize), 8>::new();
+    let mut cold_ras_full = StackVec::<(usize, usize), 8>::new();
+    let mut cold_icall_full = StackVec::<usize, 8>::new();
+    let mut cold_ras_mis = StackVec::<usize, 8>::new();
     let mut cold_checked_ret = StackVec::<usize, 4>::new();
     let mut pending_alt_entries = StackVec::<(u64, usize), 8>::new();
     let mut cur_nzcv: Option<emit::Nzcv> = None;
+    let mut ras_checked = false;
     let mut zext = [0u8; 16];
     let mut ea_cache = emit::EaCache::None;
     let mut mem_cache = MemValCache::default();
@@ -1287,6 +1366,7 @@ pub fn compile_trace_into_scratch(
                 ea_cache = emit::EaCache::None;
                 mem_cache.clear();
                 t0_mem = None;
+                ras_checked = false;
                 // Record hot target word index; the revocable IBC NOP gate is emitted
                 // out-of-line in the cold section so fall-through can NEVER hit a revoked RET!
                 pending_alt_entries.push((i.ip(), a.pos()));
@@ -1297,6 +1377,9 @@ pub fn compile_trace_into_scratch(
                     ea_cache = emit::EaCache::None;
                     mem_cache.clear();
                     t0_mem = None;
+                    if !(t.insns[k - 1].mnemonic() == Call && t.insns[k].ip() == t.insns[k - 1].next_ip()) {
+                        ras_checked = false;
+                    }
                 }
             } else if let Some((p, is_taken)) = unique_pred[k] {
                 let p = p as usize;
@@ -1306,6 +1389,7 @@ pub fn compile_trace_into_scratch(
                     mem_cache.clear();
                     t0_mem = None;
                     cur_nzcv = out_nzcv[p];
+                    ras_checked = false;
                 }
             } else {
                 cur_nzcv = live.as_ref().and_then(|l| l.join_nzcv[k]).map(
@@ -1321,6 +1405,9 @@ pub fn compile_trace_into_scratch(
                 ea_cache = emit::EaCache::None;
                 mem_cache.clear();
                 t0_mem = None;
+                if !(t.insns[k - 1].mnemonic() == Call && t.insns[k].ip() == t.insns[k - 1].next_ip()) {
+                    ras_checked = false;
+                }
             }
         }
         let prev_t0_mem = t0_mem.take();
@@ -1382,6 +1469,73 @@ pub fn compile_trace_into_scratch(
             .map_or(hex_state::FlagRecipe::NONE, |l| l.fault_recipes[k]);
         let may_flush_before_mem = matches!(i.mnemonic(), Adc | Sbb)
             || (matches!(i.mnemonic(), Inc | Dec) && mask != 0 && (live_out & iced_x86::RflagsBits::CF) != 0);
+        let rax_dead = matches!(i.mnemonic(), Mul | Imul)
+            && i.op_count() == 1
+            && hex_spell::width(i, 0) == 64
+            && {
+                let mut cur = k;
+                let mut dead = false;
+                for _ in 0..3 {
+                    let Some(nxt) = t.fall_idx[cur] else {
+                        break;
+                    };
+                    if (!linear && joins[nxt])
+                        || publish_alt[nxt]
+                        || t.leaf_entry_push[nxt].is_some()
+                        || t.inlined_ret[nxt].is_some()
+                        || t.unsupported == Some(t.insns[nxt].ip())
+                    {
+                        break;
+                    }
+                    let ni = &t.insns[nxt];
+                    if can_fault(ni)
+                        || ni.flow_control() != iced_x86::FlowControl::Next
+                        || ni.has_lock_prefix()
+                    {
+                        break;
+                    }
+                    let nm = ni.mnemonic();
+                    let reads_rax = (0..ni.op_count()).any(|op| {
+                        (ni.op_kind(op) == OpKind::Register
+                            && (op > 0 || !matches!(nm, Mov | Lea | Movzx | Movsx | Movsxd))
+                            && ni.op_register(op).full_register() == iced_x86::Register::RAX)
+                            || (ni.op_kind(op) == OpKind::Memory
+                                && (ni.memory_base().full_register() == iced_x86::Register::RAX
+                                    || ni.memory_index().full_register()
+                                        == iced_x86::Register::RAX))
+                    }) || matches!(
+                        nm,
+                        Mul | Imul | Div | Idiv | Cbw | Cwde | Cdqe | Cwd | Cdq | Cqo | Cmpxchg
+                    );
+                    if reads_rax {
+                        break;
+                    }
+                    if matches!(nm, Mov | Lea | Movzx | Movsx | Movsxd)
+                        && ni.op0_kind() == OpKind::Register
+                        && matches!(
+                            ni.op0_register(),
+                            iced_x86::Register::RAX | iced_x86::Register::EAX
+                        )
+                    {
+                        dead = true;
+                        break;
+                    }
+                    if nm == Xor
+                        && ni.op0_kind() == OpKind::Register
+                        && ni.op1_kind() == OpKind::Register
+                        && ni.op0_register() == ni.op1_register()
+                        && matches!(
+                            ni.op0_register(),
+                            iced_x86::Register::RAX | iced_x86::Register::EAX
+                        )
+                    {
+                        dead = true;
+                        break;
+                    }
+                    cur = nxt;
+                }
+                dead
+            };
         let emit_ctx = emit::EmitCtx {
             order_memory: order_this,
             order_stack,
@@ -1396,6 +1550,7 @@ pub fn compile_trace_into_scratch(
             } else {
                 ea_cache
             },
+            rax_dead,
         };
         let mut emitted_map = false;
 
@@ -1528,14 +1683,48 @@ pub fn compile_trace_into_scratch(
                 a.emit(DMB_ST);
             }
             a.str_pre(6, 15, -8, 64);
-            link(
-                &mut a,
-                link_sites,
-                &mut cold_links,
-                i.near_branch_target(),
-                true,
-                false,
-            );
+            if ibc {
+                let cl_idx = cold_links.len();
+                if !ras_checked {
+                    a.emit(0x9100_03e9); // mov x9, sp
+                    cold_ras_full.push((a.tbz(9, 10), cl_idx));
+                    ras_checked = true;
+                }
+                a.stp_pre(30, 6, 31, -16);
+                let bl_at = a.bl_uncond();
+                link_sites.push(LinkSite {
+                    host_offset: (bl_at * 4) as u32,
+                    target_rip: i.near_branch_target(),
+                    is_call: true,
+                });
+                cold_links.push((bl_at, i.near_branch_target(), true));
+                // Hardware RAS landing pad: callee RET jumps directly here!
+                let fall_post_call = k + 1 < t.insns.len()
+                    && t.insns[k + 1].ip() == i.next_ip()
+                    && t.leaf_entry_push[k + 1].is_none()
+                    && t.inlined_ret[k + 1].is_none()
+                    && t.unsupported != Some(i.next_ip());
+                if fall_post_call {
+                    let pad_gate_off = (a.pos() * 4) as u32;
+                    a.emit(0xd503201f); // revocable SMC NOP gate for post-call fall-through!
+                    alt_entries.push((i.next_ip(), pad_gate_off, u32::MAX));
+                }
+                a.ldp_post(30, 9, 31, 16);
+                a.cmp(6, 9);
+                cold_ras_mis.push(a.branch(hex_spell::arm64::NE));
+                if !fall_post_call {
+                    link(&mut a, link_sites, &mut cold_links, i.next_ip(), false, false);
+                }
+            } else {
+                link(
+                    &mut a,
+                    link_sites,
+                    &mut cold_links,
+                    i.near_branch_target(),
+                    true,
+                    false,
+                );
+            }
             exit_kind = ExitKind::Call;
             fall = None;
             cur_nzcv = None;
@@ -1603,7 +1792,40 @@ pub fn compile_trace_into_scratch(
                         a.emit(DMB_ST);
                     }
                     a.str_pre(6, 15, -8, 64);
-                    link(&mut a, link_sites, &mut cold_links, target_rip, true, false);
+                    if ibc {
+                        let cl_idx = cold_links.len();
+                        if !ras_checked {
+                            a.emit(0x9100_03e9); // mov x9, sp
+                            cold_ras_full.push((a.tbz(9, 10), cl_idx));
+                            ras_checked = true;
+                        }
+                        a.stp_pre(30, 6, 31, -16);
+                        let bl_at = a.bl_uncond();
+                        link_sites.push(LinkSite {
+                            host_offset: (bl_at * 4) as u32,
+                            target_rip,
+                            is_call: true,
+                        });
+                        cold_links.push((bl_at, target_rip, true));
+                        let fall_post_call = k + 1 < t.insns.len()
+                            && t.insns[k + 1].ip() == i.next_ip()
+                            && t.leaf_entry_push[k + 1].is_none()
+                            && t.inlined_ret[k + 1].is_none()
+                            && t.unsupported != Some(i.next_ip());
+                        if fall_post_call {
+                            let pad_gate_off = (a.pos() * 4) as u32;
+                            a.emit(0xd503201f);
+                            alt_entries.push((i.next_ip(), pad_gate_off, u32::MAX));
+                        }
+                        a.ldp_post(30, 9, 31, 16);
+                        a.cmp(6, 9);
+                        cold_ras_mis.push(a.branch(hex_spell::arm64::NE));
+                        if !fall_post_call {
+                            link(&mut a, link_sites, &mut cold_links, i.next_ip(), false, false);
+                        }
+                    } else {
+                        link(&mut a, link_sites, &mut cold_links, target_rip, true, false);
+                    }
                     exit_kind = ExitKind::Call;
                     fall = None;
                     cur_nzcv = None;
@@ -1649,7 +1871,41 @@ pub fn compile_trace_into_scratch(
             }
             a.str_pre(7, 15, -8, 64);
             exit_kind = ExitKind::Call;
-            exit(&mut a, ExitKind::Call, 0, ibc, &mut cold_ibc);
+            if ibc {
+                a.emit(0xca46_30c9); // eor x9, x6, x6, lsr #12
+                a.emit(0x9240_2929); // and x9, x9, #0x7ff (2048 sets)
+                a.emit(0x8b09_160c); // add x12, x16, x9, lsl #5
+                a.emit(0xa940_2989); // ldp x9, x10, [x12]
+                a.cmp(9, 6);
+                let way0_miss = a.branch(hex_spell::arm64::NE);
+                let blr_entry = a.pos();
+                cold_ibc_call.push((way0_miss, blr_entry));
+                if !ras_checked {
+                    a.emit(0x9100_03e9); // mov x9, sp
+                    cold_icall_full.push(a.tbz(9, 10));
+                    ras_checked = true;
+                }
+                a.stp_pre(30, 7, 31, -16);
+                a.emit(0xd63f_0140); // blr x10 (Hardware RAS indirect call!)
+                let fall_post_call = k + 1 < t.insns.len()
+                    && t.insns[k + 1].ip() == i.next_ip()
+                    && t.leaf_entry_push[k + 1].is_none()
+                    && t.inlined_ret[k + 1].is_none()
+                    && t.unsupported != Some(i.next_ip());
+                if fall_post_call {
+                    let pad_gate_off = (a.pos() * 4) as u32;
+                    a.emit(0xd503201f);
+                    alt_entries.push((i.next_ip(), pad_gate_off, u32::MAX));
+                }
+                a.ldp_post(30, 9, 31, 16);
+                a.cmp(6, 9);
+                cold_ras_mis.push(a.branch(hex_spell::arm64::NE));
+                if !fall_post_call {
+                    link(&mut a, link_sites, &mut cold_links, i.next_ip(), false, false);
+                }
+            } else {
+                exit(&mut a, ExitKind::Call, 0, false, &mut cold_ibc);
+            }
             fall = None;
             cur_nzcv = None;
         } else if i.mnemonic() == Jmp
@@ -1734,7 +1990,12 @@ pub fn compile_trace_into_scratch(
                 a.emit(DMB_LD);
             }
             exit_kind = ExitKind::Ret;
-            exit(&mut a, ExitKind::Ret, 0, ibc, &mut cold_ibc);
+            if ibc {
+                // Hardware RAS pop: returns straight to caller's landing pad (or hex_v2_ret_ibc at depth 0)!
+                a.emit(0xd65f_03c0);
+            } else {
+                exit(&mut a, ExitKind::Ret, 0, false, &mut cold_ibc);
+            }
             fall = None;
             cur_nzcv = None;
         } else if cfg.dead_flags
@@ -1782,7 +2043,7 @@ pub fn compile_trace_into_scratch(
             }
             if a.pos() != start {
                 insn_map.push(((start * 4) as u32, i.ip(), i.len() as u8));
-                if recipe.op != FlagOp::None {
+                if recipe.op != FlagOp::None && can_fault(i) {
                     flag_recipes.push(((start * 4) as u32, recipe));
                 }
             }
@@ -1854,7 +2115,7 @@ pub fn compile_trace_into_scratch(
         {
             if a.pos() != start {
                 insn_map.push(((start * 4) as u32, i.ip(), i.len() as u8));
-                if recipe.op != FlagOp::None {
+                if recipe.op != FlagOp::None && can_fault(i) {
                     flag_recipes.push(((start * 4) as u32, recipe));
                 }
             }
@@ -1912,7 +2173,7 @@ pub fn compile_trace_into_scratch(
         {
             if a.pos() != start {
                 insn_map.push(((start * 4) as u32, i.ip(), i.len() as u8));
-                if recipe.op != FlagOp::None {
+                if recipe.op != FlagOp::None && can_fault(i) {
                     flag_recipes.push(((start * 4) as u32, recipe));
                 }
             }
@@ -1973,7 +2234,7 @@ pub fn compile_trace_into_scratch(
         {
             if a.pos() != start {
                 insn_map.push(((start * 4) as u32, i.ip(), i.len() as u8));
-                if recipe.op != FlagOp::None {
+                if recipe.op != FlagOp::None && can_fault(i) {
                     flag_recipes.push(((start * 4) as u32, recipe));
                 }
             }
@@ -2010,7 +2271,7 @@ pub fn compile_trace_into_scratch(
         {
             if a.pos() != start {
                 insn_map.push(((start * 4) as u32, i.ip(), i.len() as u8));
-                if recipe.op != FlagOp::None {
+                if recipe.op != FlagOp::None && can_fault(i) {
                     flag_recipes.push(((start * 4) as u32, recipe));
                 }
             }
@@ -2068,7 +2329,7 @@ pub fn compile_trace_into_scratch(
         {
             if a.pos() != start {
                 insn_map.push(((start * 4) as u32, i.ip(), i.len() as u8));
-                if recipe.op != FlagOp::None {
+                if recipe.op != FlagOp::None && can_fault(i) {
                     flag_recipes.push(((start * 4) as u32, recipe));
                 }
             }
@@ -2154,6 +2415,7 @@ pub fn compile_trace_into_scratch(
                 emit_ctx,
                 &zext,
                 cold_traps,
+                cold_divs,
             );
             if out.handled {
                 update_zext(&mut zext, i);
@@ -2194,7 +2456,7 @@ pub fn compile_trace_into_scratch(
                 let end = v.lift(i).expect("preflighted");
                 lower::emit(&mut a, &v.code, end.is_some());
                 if cfg.img_anchor != 0 && end.is_none() {
-                    a.ldr_uimm(11, 31, hex_state::lazy_flags::ANCHOR_OFF, 64);
+                    a.ldur(11, 16, hex_state::lazy_flags::ANCHOR_OFF, 64);
                 }
                 if (!v.skip_flags && !flushed && writes_f != 0)
                     || matches!(i.mnemonic(), Popf | Popfd | Popfq)
@@ -2210,7 +2472,7 @@ pub fn compile_trace_into_scratch(
         }
         if !emitted_map && a.pos() != start {
             insn_map.push(((start * 4) as u32, i.ip(), i.len() as u8));
-            if recipe.op != FlagOp::None {
+            if recipe.op != FlagOp::None && can_fault(i) {
                 flag_recipes.push(((start * 4) as u32, recipe));
             }
         }
@@ -2263,12 +2525,21 @@ pub fn compile_trace_into_scratch(
         }
     }
     let cold_offset = a.pos() * 4;
+    let mut cold_exit_cont_branches = StackVec::<usize, 16>::new();
+    let mut cold_exit_call_branches = StackVec::<usize, 16>::new();
     for &(at, ip) in direct_exits.as_slice() {
         a.patch(at);
-        link(&mut a, link_sites, &mut cold_links, ip, false, true);
+        link_sites.push(LinkSite {
+            host_offset: (a.pos() * 4) as u32,
+            target_rip: ip,
+            is_call: false,
+        });
+        // WARD v2 requires the first word of an inline link site to be MOVZ x6, #imm16.
+        a.imm_movz(6, ip);
+        cold_exit_cont_branches.push(a.b_uncond());
     }
     // Emit out-of-line revocable IBC gates for secondary canonical entries (`nop; b hot_word`).
-    // Fall-through execution in the hot body can never touch these gates when revoked to `RET`!
+    // Fall-through execution in the hot body can never touch these gates when revoked!
     for &(alt_rip, hot_word) in pending_alt_entries.as_slice() {
         let gate_off = (a.pos() * 4) as u32;
         if ibc {
@@ -2278,43 +2549,91 @@ pub fn compile_trace_into_scratch(
         a.emit(0x1400_0000 | ((rel as u32) & 0x03ff_ffff)); // b hot_word
         alt_entries.push((alt_rip, gate_off, (hot_word * 4) as u32));
     }
-    for &(at, ip, is_call) in cold_links.as_slice() {
-        a.target(at, a.pos());
-        a.imm_movz(6, ip);
-        let mut dummy = StackVec::new();
-        exit(
-            &mut a,
-            if is_call {
-                ExitKind::Call
-            } else {
-                ExitKind::Continue
-            },
-            0,
-            false,
-            &mut dummy,
-        );
+    // `cold_ras_full` branches directly to its caller's `cold_links` stub (0 extra LinkSite Edges!).
+    for &at in cold_icall_full.as_slice() {
+        a.patch(at);
+        a.emit(0xd61f_0140); // br x10 (RAS full: tail-branch without pushing)
+    }
+    if !cold_ras_mis.is_empty() {
+        let mis_pos = a.pos();
+        for &at in cold_ras_mis.as_slice() {
+            a.target(at, mis_pos);
+        }
+        a.ldur(10, 16, hex_state::lazy_flags::RAS_MIS_OFF, 64);
+        a.emit(0xd61f_0140); // br x10 (&hex_v2_ras_mismatch)
+    }
+    for &(at, blr_entry) in cold_ibc_call.as_slice() {
+        a.patch(at);
+        a.emit(0xa941_2989); // ldp x9, x10, [x12, #16]
+        a.cmp(9, 6);
+        let miss = a.branch(hex_spell::arm64::NE);
+        let hit = a.b_uncond();
+        a.target(hit, blr_entry);
+        a.patch(miss);
+        cold_exit_call_branches.push(a.b_uncond());
+    }
+    for (ci, &(at, ip, is_call)) in cold_links.as_slice().iter().enumerate() {
+        let stub_pos = a.pos();
+        a.target(at, stub_pos);
+        for &(full_tbz, fb_idx) in cold_ras_full.as_slice() {
+            if fb_idx == ci {
+                a.target(full_tbz, stub_pos);
+            }
+        }
+        // Cold link stubs are never patched directly by WARD; use compact anchor materialisation!
+        emit::emit_const_anchor(&mut a, 6, ip, cfg.img_anchor);
+        if is_call {
+            cold_exit_call_branches.push(a.b_uncond());
+        } else {
+            cold_exit_cont_branches.push(a.b_uncond());
+        }
+    }
+    if !cold_exit_cont_branches.is_empty() {
+        let pos = a.pos();
+        for &at in cold_exit_cont_branches.as_slice() {
+            a.target(at, pos);
+        }
+        a.imm(7, ExitKind::Continue as u64);
+        a.imm(9, 0);
+        emit_exit_br(&mut a);
+    }
+    if !cold_exit_call_branches.is_empty() {
+        let pos = a.pos();
+        for &at in cold_exit_call_branches.as_slice() {
+            a.target(at, pos);
+        }
+        a.imm(7, ExitKind::Call as u64);
+        a.imm(9, 0);
+        emit_exit_br(&mut a);
     }
     for &at in cold_checked_ret.as_slice() {
         a.patch(at);
-        exit(&mut a, ExitKind::Ret, 0, ibc, &mut cold_ibc);
+        if ibc {
+            a.emit(0xd65f_03c0);
+        } else {
+            exit(&mut a, ExitKind::Ret, 0, false, &mut cold_ibc);
+        }
     }
     for &(at, kind, aux) in cold_ibc.as_slice() {
         a.patch(at);
-        a.emit(0xa9412a09); // ldp x9, x10, [x16, #16] (way-1 in SAME 64B cache line!)
+        a.emit(0xa941_2989); // ldp x9, x10, [x12, #16] (way-1 in SAME 64B cache line!)
         a.cmp(9, 6);
         let miss = a.branch(hex_spell::arm64::NE);
         a.emit(0xd61f0140); // br x10
         a.patch(miss);
         a.imm(7, kind as u64);
         a.imm(9, aux);
-        a.emit(0xd65f03c0);
+        emit_exit_br(&mut a);
+    }
+    for &d in cold_divs.iter() {
+        emit::emit_cold_div(&mut a, d);
     }
     for &(at, ip) in cold_traps.iter() {
         a.patch(at);
         a.imm(6, ip);
         a.imm(7, ExitKind::Trap as u64);
         a.imm(9, 0);
-        a.emit(0xd65f03c0);
+        emit_exit_br(&mut a);
     }
     for &(ip, len) in &t.peek_ranges {
         guest_ranges.push((ip, len));

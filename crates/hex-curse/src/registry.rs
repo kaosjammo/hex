@@ -23,40 +23,27 @@ pub struct CurseStats {
     pub reclaimed_blocks: usize,
 }
 
-#[derive(Clone, Copy)]
-struct Point {
-    host: u32,
-    guest: u64,
-    len: u8,
-}
-
-impl Point {
-    const fn empty() -> Self {
-        Self {
-            host: 0,
-            guest: 0,
-            len: 0,
-        }
-    }
-}
-
-type RecipeEntry = (u32, hex_state::FlagRecipe);
-
-const ARENA_CHUNK: usize = 4096;
+const POINTS_SHIFT: usize = 16;
+const POINTS_CHUNK: usize = 1 << POINTS_SHIFT; // 64 KiB
+const RECIPES_SHIFT: usize = 14;
+const RECIPES_CHUNK: usize = 1 << RECIPES_SHIFT; // 16 KiB
 const ARENA_MAX_CHUNKS: usize = 2048;
 
-/// Lock-free append-only chunked arena for `Point` and `RecipeEntry`.
+/// Lock-free append-only byte chunk arena.
 /// Readers access immutable slices via `Acquire` chunk pointers with zero locking or refcounting;
 /// writers are serialized by `WRITING`. Reclaimed when all blocks across both banks are empty.
-struct ChunkArena<T: Copy> {
-    chunks: [AtomicPtr<T>; ARENA_MAX_CHUNKS],
+struct ByteChunkArena<const SHIFT: usize> {
+    chunks: [AtomicPtr<u8>; ARENA_MAX_CHUNKS],
     cur_chunk: UnsafeCell<usize>,
     cur_used: UnsafeCell<usize>,
 }
 
-unsafe impl<T: Copy + Send> Sync for ChunkArena<T> {}
+unsafe impl<const SHIFT: usize> Sync for ByteChunkArena<SHIFT> {}
 
-impl<T: Copy> ChunkArena<T> {
+impl<const SHIFT: usize> ByteChunkArena<SHIFT> {
+    const CHUNK_LEN: usize = 1 << SHIFT;
+    const OFF_MASK: u32 = (Self::CHUNK_LEN as u32) - 1;
+
     const fn new() -> Self {
         Self {
             chunks: [const { AtomicPtr::new(null_mut()) }; ARENA_MAX_CHUNKS],
@@ -67,12 +54,12 @@ impl<T: Copy> ChunkArena<T> {
 
     /// # Safety
     /// Caller must hold the `Writer` lock.
-    unsafe fn append(&self, slice: &[T], default_val: T) -> Option<(u16, u16, u16)> {
+    unsafe fn append(&self, slice: &[u8]) -> Option<u32> {
         let len = slice.len();
         if len == 0 {
-            return Some((0, 0, 0));
+            return Some(0);
         }
-        if len > ARENA_CHUNK || len > u16::MAX as usize {
+        if len > Self::CHUNK_LEN {
             return None;
         }
         unsafe {
@@ -80,23 +67,23 @@ impl<T: Copy> ChunkArena<T> {
             let mut used = *self.cur_used.get();
             let mut ptr = self.chunks[c].load(Relaxed);
             if ptr.is_null() {
-                let mut v = Vec::with_capacity(ARENA_CHUNK);
-                v.resize(ARENA_CHUNK, default_val);
+                let mut v = Vec::with_capacity(Self::CHUNK_LEN);
+                v.resize(Self::CHUNK_LEN, 0u8);
                 let boxed = v.into_boxed_slice();
-                ptr = Box::into_raw(boxed) as *mut T;
+                ptr = Box::into_raw(boxed) as *mut u8;
                 self.chunks[c].store(ptr, Release);
                 used = 0;
-            } else if used + len > ARENA_CHUNK {
+            } else if used + len > Self::CHUNK_LEN {
                 c += 1;
                 if c >= ARENA_MAX_CHUNKS {
                     return None;
                 }
                 ptr = self.chunks[c].load(Relaxed);
                 if ptr.is_null() {
-                    let mut v = Vec::with_capacity(ARENA_CHUNK);
-                    v.resize(ARENA_CHUNK, default_val);
+                    let mut v = Vec::with_capacity(Self::CHUNK_LEN);
+                    v.resize(Self::CHUNK_LEN, 0u8);
                     let boxed = v.into_boxed_slice();
-                    ptr = Box::into_raw(boxed) as *mut T;
+                    ptr = Box::into_raw(boxed) as *mut u8;
                     self.chunks[c].store(ptr, Release);
                 }
                 used = 0;
@@ -104,23 +91,24 @@ impl<T: Copy> ChunkArena<T> {
             core::ptr::copy_nonoverlapping(slice.as_ptr(), ptr.add(used), len);
             *self.cur_chunk.get() = c;
             *self.cur_used.get() = used + len;
-            Some((c as u16, used as u16, len as u16))
+            Some(((c as u32) << SHIFT) | (used as u32))
         }
     }
 
     #[inline]
-    fn get_slice(&self, chunk: u16, off: u16, len: u16) -> &[T] {
+    fn get_slice(&self, loc: u32, len: usize) -> &[u8] {
         if len == 0 {
             return &[];
         }
-        let ptr = self.chunks[chunk as usize].load(Acquire);
-        // SAFETY: writer published chunk with Release before exposing `(chunk, off, len)` in a bank.
-        unsafe { core::slice::from_raw_parts(ptr.add(off as usize), len as usize) }
+        let chunk = (loc >> SHIFT) as usize;
+        let off = (loc & Self::OFF_MASK) as usize;
+        let ptr = self.chunks[chunk].load(Acquire);
+        // SAFETY: writer published chunk with Release before exposing `(loc, len)` in a bank.
+        unsafe { core::slice::from_raw_parts(ptr.add(off), len) }
     }
 
     /// # Safety
-    /// Caller must hold `Writer` and BOTH banks must have `live_blocks == 0` with zero readers
-    /// observing any prior bank containing arena references.
+    /// Caller must hold `Writer` and BOTH banks must have `live_blocks == 0` with zero readers.
     unsafe fn reset_cursors(&self) {
         unsafe {
             *self.cur_chunk.get() = 0;
@@ -129,17 +117,17 @@ impl<T: Copy> ChunkArena<T> {
     }
 }
 
-static POINTS_ARENA: ChunkArena<Point> = ChunkArena::new();
-static RECIPES_ARENA: ChunkArena<RecipeEntry> = ChunkArena::new();
+static POINTS_ARENA: ByteChunkArena<POINTS_SHIFT> = ByteChunkArena::new();
+static RECIPES_ARENA: ByteChunkArena<RECIPES_SHIFT> = ByteChunkArena::new();
 
 #[derive(Clone, Copy, Eq, PartialEq)]
-struct Start(usize);
+struct StartOff(u32);
 
 // Count actual key comparisons in the large-registry unit test.
 #[cfg(test)]
 pub(crate) static COMPARISONS: AtomicUsize = AtomicUsize::new(0);
 
-impl Ord for Start {
+impl Ord for StartOff {
     fn cmp(&self, other: &Self) -> core::cmp::Ordering {
         #[cfg(test)]
         COMPARISONS.fetch_add(1, Relaxed);
@@ -147,30 +135,57 @@ impl Ord for Start {
     }
 }
 
-impl PartialOrd for Start {
+impl PartialOrd for StartOff {
     fn partial_cmp(&self, other: &Self) -> Option<core::cmp::Ordering> {
         Some(self.cmp(other))
     }
 }
 
+const FLAG_V2_PINS: u16 = 0x8000;
+const LEN_MASK: u16 = 0x7fff;
+
+/// Compact 24-byte block metadata (down from 40 bytes; 40% less RAM across both RCU banks!).
 #[derive(Clone, Copy)]
 struct BlockMeta {
-    start: Start,
-    end: usize,
-    epoch: u64,
-    pins: [u8; 16],
-    pts_chunk: u16,
-    pts_off: u16,
-    pts_len: u16,
-    rec_chunk: u16,
-    rec_off: u16,
+    start_off: StartOff,
+    host_len: u32,
+    pts_loc: u32,
+    rec_loc: u32,
+    pts_len_flags: u16,
     rec_len: u16,
+    point_count: u16,
+    epoch_delta: u16,
 }
 
-const SLAB_SHIFT: usize = 16; // 64 KiB shards keep per-shard Vecs small (<16 KiB)
+impl BlockMeta {
+    #[inline]
+    fn start(&self, slab_id: usize) -> usize {
+        (slab_id << SLAB_SHIFT) | (self.start_off.0 as usize)
+    }
+    #[inline]
+    fn end(&self, slab_id: usize) -> usize {
+        self.start(slab_id).wrapping_add(self.host_len as usize)
+    }
+    #[inline]
+    fn epoch(&self, base_epoch: u64) -> u64 {
+        base_epoch.wrapping_add(self.epoch_delta as u64)
+    }
+    #[inline]
+    fn is_v2(&self) -> bool {
+        (self.pts_len_flags & FLAG_V2_PINS) != 0
+    }
+    #[inline]
+    fn pts_bytes(&self) -> usize {
+        (self.pts_len_flags & LEN_MASK) as usize
+    }
+}
+
+const SLAB_SHIFT: usize = 20; // 1 MiB shards match WARD slabs (7 shards instead of 112!)
+const SLAB_MASK: usize = (1 << SLAB_SHIFT) - 1;
 
 struct SlabShard {
     slab_id: usize,
+    base_epoch: u64,
     blocks: Vec<BlockMeta>,
 }
 
@@ -182,28 +197,38 @@ struct Registry {
 
 impl Registry {
     /// Find the block with the greatest `start < limit` (strict predecessor).
-    fn predecessor_strict(&self, limit: usize) -> Option<&BlockMeta> {
+    fn predecessor_strict(&self, limit: usize) -> Option<(usize, &BlockMeta)> {
         if self.slabs.is_empty() || limit == 0 {
             return None;
         }
-        let target_slab = (limit - 1) >> SLAB_SHIFT;
+        let key = limit - 1;
+        let target_slab = key >> SLAB_SHIFT;
         let sidx = self.slabs.partition_point(|s| s.slab_id <= target_slab);
         if sidx == 0 {
             return None;
         }
         let slab = &self.slabs[sidx - 1];
-        let pos = slab.blocks.partition_point(|b| b.start < Start(limit));
+        if slab.slab_id < target_slab {
+            return slab.blocks.last().map(|b| (slab.slab_id, b));
+        }
+        let off = StartOff((limit & SLAB_MASK) as u32);
+        let pos = if (limit & SLAB_MASK) == 0 {
+            slab.blocks.len()
+        } else {
+            slab.blocks.partition_point(|b| b.start_off < off)
+        };
         if pos > 0 {
-            Some(&slab.blocks[pos - 1])
+            Some((slab.slab_id, &slab.blocks[pos - 1]))
         } else if sidx >= 2 {
-            self.slabs[sidx - 2].blocks.last()
+            let prev = &self.slabs[sidx - 2];
+            prev.blocks.last().map(|b| (prev.slab_id, b))
         } else {
             None
         }
     }
 
     /// Find the block with the greatest `start <= host_pc` (inclusive predecessor).
-    fn predecessor_inclusive(&self, host_pc: usize) -> Option<&BlockMeta> {
+    fn predecessor_inclusive(&self, host_pc: usize) -> Option<(usize, &BlockMeta)> {
         if self.slabs.is_empty() {
             return None;
         }
@@ -213,59 +238,81 @@ impl Registry {
             return None;
         }
         let slab = &self.slabs[sidx - 1];
-        let pos = slab.blocks.partition_point(|b| b.start <= Start(host_pc));
+        if slab.slab_id < target_slab {
+            return slab.blocks.last().map(|b| (slab.slab_id, b));
+        }
+        let off = StartOff((host_pc & SLAB_MASK) as u32);
+        let pos = slab.blocks.partition_point(|b| b.start_off <= off);
         if pos > 0 {
-            Some(&slab.blocks[pos - 1])
+            Some((slab.slab_id, &slab.blocks[pos - 1]))
         } else if sidx >= 2 {
-            self.slabs[sidx - 2].blocks.last()
+            let prev = &self.slabs[sidx - 2];
+            prev.blocks.last().map(|b| (prev.slab_id, b))
         } else {
             None
         }
     }
 
-    fn insert_block(&mut self, meta: BlockMeta) {
-        let slab_id = meta.start.0 >> SLAB_SHIFT;
-        // Fast path: appending to the last slab in monotonic order (99.9% of JIT emissions!).
+    fn insert_into_shard(slab: &mut SlabShard, mut meta: BlockMeta, epoch: u64) -> bool {
+        if epoch < slab.base_epoch {
+            let shift = slab.base_epoch - epoch;
+            if shift > u16::MAX as u64 {
+                return false;
+            }
+            for b in &mut slab.blocks {
+                let Some(nd) = b.epoch_delta.checked_add(shift as u16) else {
+                    return false;
+                };
+                b.epoch_delta = nd;
+            }
+            slab.base_epoch = epoch;
+        }
+        let Some(delta) = epoch.checked_sub(slab.base_epoch).and_then(|d| u16::try_from(d).ok()) else {
+            return false;
+        };
+        meta.epoch_delta = delta;
+        if slab.blocks.last().is_none_or(|b| b.start_off < meta.start_off) {
+            slab.blocks.push(meta);
+        } else {
+            let pos = slab.blocks.partition_point(|b| b.start_off < meta.start_off);
+            slab.blocks.insert(pos, meta);
+        }
+        true
+    }
+
+    fn insert_block(&mut self, host: usize, meta: BlockMeta, epoch: u64) -> bool {
+        let slab_id = host >> SLAB_SHIFT;
         if let Some(last) = self.slabs.last_mut()
             && last.slab_id == slab_id
         {
-            if last.blocks.last().is_none_or(|b| b.start < meta.start) {
-                last.blocks.push(meta);
-            } else {
-                let pos = last.blocks.partition_point(|b| b.start < meta.start);
-                last.blocks.insert(pos, meta);
-            }
-            return;
+            return Self::insert_into_shard(last, meta, epoch);
         }
         match self.slabs.binary_search_by_key(&slab_id, |s| s.slab_id) {
-            Ok(i) => {
-                let blocks = &mut self.slabs[i].blocks;
-                if blocks.last().is_none_or(|b| b.start < meta.start) {
-                    blocks.push(meta);
-                } else {
-                    let pos = blocks.partition_point(|b| b.start < meta.start);
-                    blocks.insert(pos, meta);
-                }
-            }
+            Ok(i) => Self::insert_into_shard(&mut self.slabs[i], meta, epoch),
             Err(i) => {
-                let mut blocks = Vec::with_capacity(64);
-                blocks.push(meta);
-                self.slabs.insert(i, SlabShard { slab_id, blocks });
+                let mut blocks = Vec::with_capacity(16);
+                let mut m = meta;
+                m.epoch_delta = 0;
+                blocks.push(m);
+                self.slabs.insert(
+                    i,
+                    SlabShard {
+                        slab_id,
+                        base_epoch: epoch,
+                        blocks,
+                    },
+                );
+                true
             }
         }
     }
 }
 
-// Two replicas share immutable arena slices. A single writer updates the inactive
-// index, switches readers to it, then mirrors the change after the old readers
-// exit. Faults interrupting either edit always see a complete, immutable index.
 struct Bank {
     readers: AtomicUsize,
     index: UnsafeCell<Registry>,
 }
 
-// SAFETY: only the serialised writer mutates a bank, and only after it
-// becomes inactive and all readers of that bank have quiesced.
 unsafe impl Sync for Bank {}
 
 static BANKS: [Bank; 2] = [const {
@@ -298,8 +345,6 @@ fn read<R>(f: impl FnOnce(&Registry) -> R) -> R {
         let current = CURRENT.load(SeqCst);
         let pin = ReadPin(&BANKS[current]);
         pin.0.readers.fetch_add(1, SeqCst);
-        // SC orders validation against the writer's switch and reader
-        // count check. A failed validation never accesses the index.
         if CURRENT.load(SeqCst) == current {
             return f(unsafe { &*pin.0.index.get() });
         }
@@ -332,14 +377,363 @@ impl Writer {
             while bank.readers.load(SeqCst) != 0 {
                 spin_loop();
             }
-            // SAFETY: this is the inactive bank. A late reader must pass
-            // validation after publication before it can touch the index.
             edit(unsafe { &mut *bank.index.get() });
             if i != old {
                 CURRENT.store(i, SeqCst);
             }
         }
     }
+}
+
+#[inline]
+fn flag_op_from_u8(v: u8) -> hex_state::FlagOp {
+    use hex_state::FlagOp::*;
+    match v {
+        1 => Add,
+        2 => Sub,
+        3 => Cmp,
+        4 => Logic,
+        5 => Test,
+        6 => Inc,
+        7 => Dec,
+        8 => ZeroConst,
+        9 => IncCf0,
+        10 => IncCf1,
+        11 => DecCf0,
+        12 => DecCf1,
+        13 => IncCpsrC,
+        14 => IncCpsrCInv,
+        15 => DecCpsrC,
+        16 => DecCpsrCInv,
+        17 => Bt,
+        _ => None,
+    }
+}
+
+/// Stack-backed growable byte buffer avoiding heap allocations for 99% of traces.
+struct SmallBytes<const N: usize> {
+    stack: [u8; N],
+    len: usize,
+    heap: Vec<u8>,
+}
+
+impl<const N: usize> SmallBytes<N> {
+    #[inline]
+    fn new() -> Self {
+        Self {
+            stack: [0; N],
+            len: 0,
+            heap: Vec::new(),
+        }
+    }
+    #[inline]
+    fn push(&mut self, b: u8) {
+        if !self.heap.is_empty() {
+            self.heap.push(b);
+        } else if self.len < N {
+            self.stack[self.len] = b;
+            self.len += 1;
+        } else {
+            self.heap.reserve(N * 2);
+            self.heap.extend_from_slice(&self.stack[..self.len]);
+            self.heap.push(b);
+        }
+    }
+    #[inline]
+    fn extend_from_slice(&mut self, s: &[u8]) {
+        if !self.heap.is_empty() {
+            self.heap.extend_from_slice(s);
+        } else if self.len + s.len() <= N {
+            self.stack[self.len..self.len + s.len()].copy_from_slice(s);
+            self.len += s.len();
+        } else {
+            self.heap.reserve((self.len + s.len()).max(N * 2));
+            self.heap.extend_from_slice(&self.stack[..self.len]);
+            self.heap.extend_from_slice(s);
+        }
+    }
+    #[inline]
+    fn as_slice(&self) -> &[u8] {
+        if !self.heap.is_empty() {
+            &self.heap
+        } else {
+            &self.stack[..self.len]
+        }
+    }
+}
+
+fn encode_points_into<const N: usize>(
+    out: &mut SmallBytes<N>,
+    pins: [u8; 16],
+    is_v2: bool,
+    host_len: usize,
+    guest_rip_check: Option<u64>,
+    mut iter: impl Iterator<Item = (u32, u64, u8)>,
+) -> Option<u16> {
+    if !is_v2 {
+        out.extend_from_slice(&pins);
+    }
+    let Some((host0, rip0, len0)) = iter.next() else {
+        return Some(0);
+    };
+    if let Some(base) = guest_rip_check
+        && rip0.wrapping_sub(base) > u16::MAX as u64
+    {
+        return None;
+    }
+    if host0 as usize >= host_len || !(1..=15).contains(&len0) {
+        return None;
+    }
+    out.extend_from_slice(&rip0.to_le_bytes());
+    if host0 < 255 {
+        out.push(host0 as u8);
+    } else {
+        out.push(0xff);
+        out.extend_from_slice(&host0.to_le_bytes());
+    }
+    out.push(len0);
+    let mut prev_host = host0;
+    let mut prev_rip = rip0;
+    let mut prev_len = len0;
+    let mut count = 1usize;
+
+    for (host, rip, len) in iter {
+        if let Some(base) = guest_rip_check
+            && rip.wrapping_sub(base) > u16::MAX as u64
+        {
+            return None;
+        }
+        if host as usize >= host_len || !(1..=15).contains(&len) || host < prev_host {
+            return None;
+        }
+        let dh = host - prev_host;
+        let seq = rip == prev_rip.wrapping_add(prev_len as u64);
+        let word_aligned = (dh & 3) == 0;
+        let dh_w = dh >> 2;
+        if seq && word_aligned && dh_w < 16 {
+            out.push(((dh_w as u8) << 4) | len);
+        } else if seq && word_aligned && dh_w < 256 {
+            out.push(0x00);
+            out.push(dh_w as u8);
+            out.push(len);
+        } else if seq && word_aligned && dh_w <= u16::MAX as u32 {
+            out.push(0x10);
+            out.extend_from_slice(&(dh_w as u16).to_le_bytes());
+            out.push(len);
+        } else if word_aligned
+            && dh_w < 256
+            && let Ok(dr) = i32::try_from(rip.wrapping_sub(prev_rip) as i64)
+        {
+            out.push(0x20);
+            out.push(dh_w as u8);
+            out.extend_from_slice(&dr.to_le_bytes());
+            out.push(len);
+        } else {
+            out.push(0x30);
+            out.extend_from_slice(&dh.to_le_bytes());
+            out.extend_from_slice(&rip.to_le_bytes());
+            out.push(len);
+        }
+        prev_host = host;
+        prev_rip = rip;
+        prev_len = len;
+        count += 1;
+    }
+    u16::try_from(count).ok()
+}
+
+fn encode_recipes_into<const N: usize>(
+    out: &mut SmallBytes<N>,
+    recipes: &[(u32, hex_state::FlagRecipe)],
+) {
+    for &(host_off, r) in recipes {
+        let has_imm = r.imm != 0;
+        let word_off = (host_off & 3) == 0 && (host_off >> 2) <= u16::MAX as u32;
+        let tag = ((r.op as u8) & 0x3f)
+            | (u8::from(has_imm) << 6)
+            | (u8::from(!word_off) << 7);
+        out.push(tag);
+        if word_off {
+            out.extend_from_slice(&((host_off >> 2) as u16).to_le_bytes());
+        } else {
+            out.extend_from_slice(&host_off.to_le_bytes());
+        }
+        out.push(r.width);
+        out.push(r.lhs_reg);
+        out.push(r.rhs_reg);
+        if has_imm {
+            out.extend_from_slice(&r.imm.to_le_bytes());
+        }
+    }
+}
+
+#[inline]
+fn read_u16_le(s: &[u8], i: usize) -> u16 {
+    u16::from_le_bytes([s[i], s[i + 1]])
+}
+#[inline]
+fn read_u32_le(s: &[u8], i: usize) -> u32 {
+    u32::from_le_bytes([s[i], s[i + 1], s[i + 2], s[i + 3]])
+}
+#[inline]
+fn read_u64_le(s: &[u8], i: usize) -> u64 {
+    u64::from_le_bytes([
+        s[i],
+        s[i + 1],
+        s[i + 2],
+        s[i + 3],
+        s[i + 4],
+        s[i + 5],
+        s[i + 6],
+        s[i + 7],
+    ])
+}
+
+/// Zero-allocation, lock-free decoder for compressed point streams.
+fn decode_point_at(data: &[u8], count: usize, offset: usize) -> Option<(u32, u64, u8)> {
+    if count == 0 || data.len() < 10 {
+        return None;
+    }
+    let mut cur_rip = read_u64_le(data, 0);
+    let mut pos = 8usize;
+    let mut cur_host = if data[pos] < 255 {
+        let h = data[pos] as u32;
+        pos += 1;
+        h
+    } else {
+        if pos + 5 > data.len() {
+            return None;
+        }
+        let h = read_u32_le(data, pos + 1);
+        pos += 5;
+        h
+    };
+    if pos >= data.len() {
+        return None;
+    }
+    let mut cur_len = data[pos];
+    pos += 1;
+    if cur_host as usize > offset {
+        return None;
+    }
+    let mut best = (cur_host, cur_rip, cur_len);
+    for _ in 1..count {
+        if pos >= data.len() {
+            break;
+        }
+        let b = data[pos];
+        pos += 1;
+        let low = b & 0x0f;
+        let (dh, next_rip, next_len) = if low != 0 {
+            let dh = ((b >> 4) as u32) << 2;
+            (dh, cur_rip.wrapping_add(cur_len as u64), low)
+        } else {
+            match b {
+                0x00 => {
+                    if pos + 2 > data.len() {
+                        break;
+                    }
+                    let dh = (data[pos] as u32) << 2;
+                    let len = data[pos + 1];
+                    pos += 2;
+                    (dh, cur_rip.wrapping_add(cur_len as u64), len)
+                }
+                0x10 => {
+                    if pos + 3 > data.len() {
+                        break;
+                    }
+                    let dh = (read_u16_le(data, pos) as u32) << 2;
+                    let len = data[pos + 2];
+                    pos += 3;
+                    (dh, cur_rip.wrapping_add(cur_len as u64), len)
+                }
+                0x20 => {
+                    if pos + 6 > data.len() {
+                        break;
+                    }
+                    let dh = (data[pos] as u32) << 2;
+                    let dr = read_u32_le(data, pos + 1) as i32;
+                    let len = data[pos + 5];
+                    pos += 6;
+                    (dh, cur_rip.wrapping_add_signed(dr as i64), len)
+                }
+                _ => {
+                    if pos + 13 > data.len() {
+                        break;
+                    }
+                    let dh = read_u32_le(data, pos);
+                    let rip = read_u64_le(data, pos + 4);
+                    let len = data[pos + 12];
+                    pos += 13;
+                    (dh, rip, len)
+                }
+            }
+        };
+        cur_host = cur_host.wrapping_add(dh);
+        cur_rip = next_rip;
+        cur_len = next_len;
+        if cur_host as usize > offset {
+            break;
+        }
+        best = (cur_host, cur_rip, cur_len);
+    }
+    Some(best)
+}
+
+fn decode_recipe_at(data: &[u8], target_host: u32) -> hex_state::FlagRecipe {
+    let mut pos = 0usize;
+    while pos < data.len() {
+        let tag = data[pos];
+        pos += 1;
+        let op = flag_op_from_u8(tag & 0x3f);
+        let has_imm = (tag & 0x40) != 0;
+        let wide_off = (tag & 0x80) != 0;
+        let host_off = if wide_off {
+            if pos + 4 > data.len() {
+                break;
+            }
+            let h = read_u32_le(data, pos);
+            pos += 4;
+            h
+        } else {
+            if pos + 2 > data.len() {
+                break;
+            }
+            let h = (read_u16_le(data, pos) as u32) << 2;
+            pos += 2;
+            h
+        };
+        if pos + 3 > data.len() {
+            break;
+        }
+        let width = data[pos];
+        let lhs_reg = data[pos + 1];
+        let rhs_reg = data[pos + 2];
+        pos += 3;
+        let imm = if has_imm {
+            if pos + 4 > data.len() {
+                break;
+            }
+            let v = read_u32_le(data, pos) as i32;
+            pos += 4;
+            v
+        } else {
+            0
+        };
+        if host_off == target_host {
+            return hex_state::FlagRecipe {
+                op,
+                width,
+                lhs_reg,
+                rhs_reg,
+                imm,
+            };
+        }
+        if host_off > target_host {
+            break;
+        }
+    }
+    hex_state::FlagRecipe::NONE
 }
 
 pub fn stats() -> CurseStats {
@@ -356,9 +750,6 @@ pub fn register_block(
     register(host_start, host_len, guest_rip, None, insn_map, None, &[])
 }
 
-/// Register a disjoint host range before publishing its translation to WARD.
-/// Hold the same JIT epoch guard through emission and registration. An
-/// already reclaimed epoch is rejected, even if its address is free again.
 pub fn register_block_with_epoch(
     host_start: usize,
     host_len: usize,
@@ -377,7 +768,6 @@ pub fn register_block_with_epoch(
     )
 }
 
-/// A trace can jump backwards or further than the legacy 16-bit offset.
 pub fn register_trace(
     host: usize,
     len: usize,
@@ -402,6 +792,65 @@ pub fn register_trace_with_recipes(
     register(host, len, 0, Some(epoch), map, Some(pins), recipes)
 }
 
+fn commit_encoded(
+    host: usize,
+    len: usize,
+    epoch: Option<u64>,
+    is_v2: bool,
+    point_count: u16,
+    pts_bytes: &[u8],
+    rec_bytes: &[u8],
+) -> bool {
+    let Ok(host_len_u32) = u32::try_from(len) else {
+        return false;
+    };
+    let Some(end) = host.checked_add(len) else {
+        return false;
+    };
+    if pts_bytes.len() > LEN_MASK as usize
+        || pts_bytes.len() > POINTS_CHUNK
+        || rec_bytes.len() > u16::MAX as usize
+        || rec_bytes.len() > RECIPES_CHUNK
+    {
+        return false;
+    }
+    let writer = Writer::acquire();
+    let (floor, overlap) = read(|index| {
+        let overlap = index
+            .predecessor_strict(end)
+            .is_some_and(|(sid, b)| b.end(sid) > host);
+        (index.floor, overlap)
+    });
+    let epoch = epoch.unwrap_or(floor);
+    if epoch < floor || overlap {
+        return false;
+    }
+    let Some(pts_loc) = (unsafe { POINTS_ARENA.append(pts_bytes) }) else {
+        return false;
+    };
+    let Some(rec_loc) = (unsafe { RECIPES_ARENA.append(rec_bytes) }) else {
+        return false;
+    };
+    let pts_len_flags = (pts_bytes.len() as u16) | if is_v2 { FLAG_V2_PINS } else { 0 };
+    let meta = BlockMeta {
+        start_off: StartOff((host & SLAB_MASK) as u32),
+        host_len: host_len_u32,
+        pts_loc,
+        rec_loc,
+        pts_len_flags,
+        rec_len: rec_bytes.len() as u16,
+        point_count,
+        epoch_delta: 0,
+    };
+    writer.update(|index| {
+        if index.insert_block(host, meta, epoch) {
+            index.stats.live_blocks += 1;
+            index.stats.live_points += point_count as usize;
+        }
+    });
+    true
+}
+
 /// Zero-copy tuple variant avoiding intermediate `Vec<UnwindEntry>` allocation in dispatcher.
 pub fn register_trace_tuples(
     host: usize,
@@ -411,80 +860,32 @@ pub fn register_trace_tuples(
     pins: [u8; 16],
     recipes: &[(u32, hex_state::FlagRecipe)],
 ) -> bool {
-    if pins != hex_state::V2_GPRS && pins.iter().any(|&r| !matches!(r, 0 | 20..=22 | 25..=27)) {
+    let is_v2 = pins == hex_state::V2_GPRS;
+    if !is_v2 && pins.iter().any(|&r| !matches!(r, 0 | 20..=22 | 25..=27)) {
         return false;
     }
-    let Some(end) = host.checked_add(len) else {
-        return false;
-    };
-    let mut stack_pts = [Point::empty(); 64];
-    let mut heap_pts = Vec::new();
-    let use_heap = map.len() > stack_pts.len();
-    if use_heap {
-        heap_pts.reserve(map.len());
-    }
-    let mut prev_off = 0u32;
-    for (idx, &(host_offset, guest_rip, guest_len)) in map.iter().enumerate() {
-        if host_offset as usize >= len
-            || !(1..=15).contains(&guest_len)
-            || (idx > 0 && prev_off > host_offset)
-        {
-            return false;
-        }
-        prev_off = host_offset;
-        let pt = Point {
-            host: host_offset,
-            guest: guest_rip,
-            len: guest_len,
-        };
-        if use_heap {
-            heap_pts.push(pt);
-        } else {
-            stack_pts[idx] = pt;
-        }
-    }
-    let pts: &[Point] = if use_heap {
-        &heap_pts
-    } else {
-        &stack_pts[..map.len()]
-    };
-    let writer = Writer::acquire();
-    let (floor, overlap) = read(|index| {
-        let overlap = index
-            .predecessor_strict(end)
-            .is_some_and(|b| b.end > host);
-        (index.floor, overlap)
-    });
-    if epoch < floor || overlap {
-        return false;
-    }
-    let Some((pts_chunk, pts_off, pts_len)) = (unsafe { POINTS_ARENA.append(pts, Point::empty()) })
-    else {
-        return false;
-    };
-    let Some((rec_chunk, rec_off, rec_len)) =
-        (unsafe { RECIPES_ARENA.append(recipes, (0, hex_state::FlagRecipe::NONE)) })
-    else {
-        return false;
-    };
-    let meta = BlockMeta {
-        start: Start(host),
-        end,
-        epoch,
+    let mut pts_buf = SmallBytes::<256>::new();
+    let Some(point_count) = encode_points_into(
+        &mut pts_buf,
         pins,
-        pts_chunk,
-        pts_off,
-        pts_len,
-        rec_chunk,
-        rec_off,
-        rec_len,
+        is_v2,
+        len,
+        None,
+        map.iter().copied(),
+    ) else {
+        return false;
     };
-    writer.update(|index| {
-        index.insert_block(meta);
-        index.stats.live_blocks += 1;
-        index.stats.live_points += pts_len as usize;
-    });
-    true
+    let mut rec_buf = SmallBytes::<128>::new();
+    encode_recipes_into(&mut rec_buf, recipes);
+    commit_encoded(
+        host,
+        len,
+        Some(epoch),
+        is_v2,
+        point_count,
+        pts_buf.as_slice(),
+        rec_buf.as_slice(),
+    )
 }
 
 fn register(
@@ -496,85 +897,35 @@ fn register(
     pins: Option<[u8; 16]>,
     recipes: &[(u32, hex_state::FlagRecipe)],
 ) -> bool {
-    let Some(end) = host_start.checked_add(host_len) else {
-        return false;
-    };
-    // A trace of entirely elided instructions has no faultable guest PC.
     if insn_map.is_empty() && pins.is_none() {
         return false;
     }
-    let mut stack_pts = [Point::empty(); 64];
-    let mut heap_pts = Vec::new();
-    let use_heap = insn_map.len() > stack_pts.len();
-    if use_heap {
-        heap_pts.reserve(insn_map.len());
-    }
-    let mut prev_off = 0u32;
-    for (idx, entry) in insn_map.iter().enumerate() {
-        if pins.is_none() && entry.guest_rip.wrapping_sub(guest_rip) > u16::MAX as u64 {
-            return false;
-        }
-        if entry.host_offset as usize >= host_len
-            || !(1..=15).contains(&entry.guest_len)
-            || (idx > 0 && prev_off > entry.host_offset)
-        {
-            return false;
-        }
-        prev_off = entry.host_offset;
-        let pt = Point {
-            host: entry.host_offset,
-            guest: entry.guest_rip,
-            len: entry.guest_len,
-        };
-        if use_heap {
-            heap_pts.push(pt);
-        } else {
-            stack_pts[idx] = pt;
-        }
-    }
-    let pts: &[Point] = if use_heap {
-        &heap_pts
-    } else {
-        &stack_pts[..insn_map.len()]
-    };
-    let writer = Writer::acquire();
-    let (floor, overlap) = read(|index| {
-        let overlap = index
-            .predecessor_strict(end)
-            .is_some_and(|b| b.end > host_start);
-        (index.floor, overlap)
-    });
-    let epoch = epoch.unwrap_or(floor);
-    if epoch < floor || overlap {
-        return false;
-    }
-    let Some((pts_chunk, pts_off, pts_len)) = (unsafe { POINTS_ARENA.append(pts, Point::empty()) })
-    else {
+    let actual_pins = pins.unwrap_or_default();
+    let is_v2 = actual_pins == hex_state::V2_GPRS;
+    let mut pts_buf = SmallBytes::<256>::new();
+    let Some(point_count) = encode_points_into(
+        &mut pts_buf,
+        actual_pins,
+        is_v2,
+        host_len,
+        pins.is_none().then_some(guest_rip),
+        insn_map
+            .iter()
+            .map(|e| (e.host_offset, e.guest_rip, e.guest_len)),
+    ) else {
         return false;
     };
-    let Some((rec_chunk, rec_off, rec_len)) =
-        (unsafe { RECIPES_ARENA.append(recipes, (0, hex_state::FlagRecipe::NONE)) })
-    else {
-        return false;
-    };
-    let meta = BlockMeta {
-        start: Start(host_start),
-        end,
+    let mut rec_buf = SmallBytes::<128>::new();
+    encode_recipes_into(&mut rec_buf, recipes);
+    commit_encoded(
+        host_start,
+        host_len,
         epoch,
-        pins: pins.unwrap_or_default(),
-        pts_chunk,
-        pts_off,
-        pts_len,
-        rec_chunk,
-        rec_off,
-        rec_len,
-    };
-    writer.update(|index| {
-        index.insert_block(meta);
-        index.stats.live_blocks += 1;
-        index.stats.live_points += pts_len as usize;
-    });
-    true
+        is_v2,
+        point_count,
+        pts_buf.as_slice(),
+        rec_buf.as_slice(),
+    )
 }
 
 /// Called by WARD after older JIT executions have quiesced. Both replicas
@@ -587,12 +938,13 @@ pub fn reclaim_before_epoch(min_live_epoch: u64) {
     writer.update(|index| {
         index.floor = min_live_epoch;
         index.slabs.retain_mut(|slab| {
+            let base = slab.base_epoch;
             slab.blocks.retain(|b| {
-                if b.epoch >= min_live_epoch {
+                if b.epoch(base) >= min_live_epoch {
                     return true;
                 }
                 index.stats.live_blocks -= 1;
-                index.stats.live_points -= b.pts_len as usize;
+                index.stats.live_points -= b.point_count as usize;
                 index.stats.reclaimed_blocks += 1;
                 false
             });
@@ -600,8 +952,6 @@ pub fn reclaim_before_epoch(min_live_epoch: u64) {
         });
     });
     if read(|index| index.stats.live_blocks == 0) {
-        // Both banks now have 0 live blocks and zero readers on the old bank;
-        // reset arena cursors so memory is reused on the next epoch.
         unsafe {
             POINTS_ARENA.reset_cursors();
             RECIPES_ARENA.reset_cursors();
@@ -610,8 +960,6 @@ pub fn reclaim_before_epoch(min_live_epoch: u64) {
 }
 
 /// Signal/SEH path. No locks, allocation, reference counting or deallocation.
-/// One predecessor search and a binary search of the instruction boundaries.
-/// Bytes before the first boundary belong to the native prologue.
 pub fn lookup_host_pc(host_pc: usize) -> Option<(u64, u8)> {
     lookup_fault(host_pc).map(|(ip, len, _)| (ip, len))
 }
@@ -624,23 +972,30 @@ pub fn lookup_fault_with_recipe(
     host_pc: usize,
 ) -> Option<(u64, u8, [u8; 16], hex_state::FlagRecipe)> {
     read(|index| {
-        let block = index.predecessor_inclusive(host_pc)?;
-        if host_pc >= block.end {
+        let (sid, block) = index.predecessor_inclusive(host_pc)?;
+        if host_pc >= block.end(sid) {
             return None;
         }
-        let offset = host_pc - block.start.0;
-        let map = POINTS_ARENA.get_slice(block.pts_chunk, block.pts_off, block.pts_len);
-        let i = map.partition_point(|p| p.host as usize <= offset);
-        let point = &map[i.checked_sub(1)?];
+        let offset = host_pc - block.start(sid);
+        let raw = POINTS_ARENA.get_slice(block.pts_loc, block.pts_bytes());
+        let (pins, pts_data) = if block.is_v2() {
+            (hex_state::V2_GPRS, raw)
+        } else {
+            if raw.len() < 16 {
+                return None;
+            }
+            let mut p = [0u8; 16];
+            p.copy_from_slice(&raw[..16]);
+            (p, &raw[16..])
+        };
+        let (point_host, point_guest, point_len) =
+            decode_point_at(pts_data, block.point_count as usize, offset)?;
         let recipe = if block.rec_len == 0 {
             hex_state::FlagRecipe::NONE
         } else {
-            let recipes = RECIPES_ARENA.get_slice(block.rec_chunk, block.rec_off, block.rec_len);
-            recipes
-                .binary_search_by_key(&point.host, |&(h, _)| h)
-                .ok()
-                .map_or(hex_state::FlagRecipe::NONE, |k| recipes[k].1)
+            let rec_data = RECIPES_ARENA.get_slice(block.rec_loc, block.rec_len as usize);
+            decode_recipe_at(rec_data, point_host)
         };
-        Some((point.guest, point.len, block.pins, recipe))
+        Some((point_guest, point_len, pins, recipe))
     })
 }

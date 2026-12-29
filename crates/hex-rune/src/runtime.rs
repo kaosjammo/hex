@@ -54,10 +54,10 @@ fn heap() -> usize {
 // Fast internal power-of-two slab allocator backed by NtAllocateVirtualMemory.
 // Eliminates millions of Wine ntdll!RtlAllocateHeap / RtlFreeHeap calls during JIT compilation.
 // Never holds any lock across NtAllocateVirtualMemory so synchronous Wine callbacks cannot deadlock.
-const NUM_CLASSES: usize = 12; // 16 ..= 32768 bytes
-const MAX_SMALL: usize = 32768;
-const CHUNK_SIZE: usize = 64 * 1024;
-const ARENA_SIZE: usize = 4 * 1024 * 1024;
+const NUM_CLASSES: usize = 6; // 16 ..= 512 bytes (> 512 B returns directly to OS on dealloc!)
+const MAX_SMALL: usize = 512;
+const CHUNK_SIZE: usize = 4 * 1024;
+const ARENA_SIZE: usize = 128 * 1024;
 
 static CLASS_LOCKS: [AtomicBool; NUM_CLASSES] = [const { AtomicBool::new(false) }; NUM_CLASSES];
 static CLASS_HEADS: [AtomicUsize; NUM_CLASSES] = [const { AtomicUsize::new(0) }; NUM_CLASSES];
@@ -162,26 +162,8 @@ unsafe impl GlobalAlloc for Heap {
                         }
                         return head as *mut u8;
                     }
-                    // Lock-free per-thread bump slab for long-lived allocations!
-                    let cur = unsafe { (*loc).bump_cur };
-                    let end = unsafe { (*loc).bump_end };
-                    let aligned = (cur + size - 1) & !(size - 1);
-                    if aligned + size <= end {
-                        unsafe {
-                            (*loc).bump_cur = aligned + size;
-                        }
-                        return aligned as *mut u8;
-                    }
-                    if size <= CHUNK_SIZE / 4 {
-                        let chunk = unsafe { alloc_chunk() };
-                        if chunk != 0 {
-                            unsafe {
-                                (*loc).bump_cur = chunk + size;
-                                (*loc).bump_end = chunk + CHUNK_SIZE;
-                            }
-                            return chunk as *mut u8;
-                        }
-                    }
+                    // Note: no per-thread bump slab so short-lived threads never leak tail pages.
+                    // Global CLASS_HEADS/CLASS_BUMP refills below and drain_tls_cache returns 100% on exit.
                 }
             }
             lock(&CLASS_LOCKS[idx]);
