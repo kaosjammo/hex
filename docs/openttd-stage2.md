@@ -7,7 +7,7 @@ These checks run the stock Win64 executable through the ARM64 Hangover Wine load
 Run the initial toolchain setup once as described in `scripts/env.sh`. The DLL build also needs Rust nightly with rust-src. The extra setup downloads [OpenGFX 8.0](https://cdn.openttd.org/opengfx-releases/8.0/manifest.yaml) and the pinned Debian packages for ARM64 X11 and FreeType plus host Xvfb. It verifies SHA-256 digests and extracts files locally. The host also needs ImageMagick 7, xkbcomp, standard X libraries and Python 3.
 
 ```bash
-cd /home/mike/projects/hex && source scripts/env.sh
+source scripts/env.sh
 ./scripts/setup-openttd.sh
 ./scripts/openttd-xvfb.sh all
 ```
@@ -31,7 +31,7 @@ Both game tests use null sound and music. The X11 libraries and sprite fonts avo
 ## Emulator verification
 
 ```bash
-cd /home/mike/projects/hex && source scripts/env.sh
+source scripts/env.sh
 cargo test --workspace
 crates/hex-rune/tests/bridge.sh
 ./scripts/build-dll.sh

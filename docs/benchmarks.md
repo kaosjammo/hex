@@ -48,7 +48,7 @@ The HEX summary reports completed block dispatches, guest instructions, EC entry
 Use a checkout containing the harness. On x86-64, follow [the Stage 2 setup](openttd-stage2.md) for the toolchain, OpenTTD, OpenGFX 8.0 and Xvfb. The harness uses the existing `target/hex-dll/hex.dll` and never builds it. To repeat the original run after changing HEX, supply the saved Stage 2 DLL or a DLL built separately from the tag. Check the hash before comparing runs.
 
 ```bash
-cd /home/mike/projects/hex && source scripts/env.sh
+source scripts/env.sh
 mkdir -p .cache/bench
 # Once, while target contains the Stage 2 DLL
 cp -n target/hex-dll/hex.dll .cache/bench/stage2.dll
@@ -80,7 +80,7 @@ The harness creates a fresh directory for each run. The 64×64 map uses sprite f
 ### Other runs
 
 ```bash
-cd /home/mike/projects/hex && source scripts/env.sh
+source scripts/env.sh
 scripts/bench.sh --label charm-chain --engine hex --workload all --runs 3
 scripts/bench.sh --label fex-baseline --engine fex --workload micro
 scripts/bench.sh --label fex-default-probe --engine fex --workload openttd --runs 1 --fex-tso default

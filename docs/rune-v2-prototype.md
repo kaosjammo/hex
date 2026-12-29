@@ -4,7 +4,7 @@
 
 **v2-full improved the microbenchmark by 17.23% over archived Stage 3A with TRACE. OpenTTD was effectively level.** The game took 34.129 s against 33.955 s (+0.51%, overlapping ranges), despite 91.37% fewer returns to Rust. Against archived Stage 2 the full configuration cut elapsed time by 64.89% on micro and 70.98% on OpenTTD. Direct chaining provided the largest incremental game gain. Persistence in isolation was slower than the Stage 2 reference.
 
-[Dashboard](../../triwizard/reports/rune-v2-ablation.html) · [Trials](../../triwizard/results/) · [Correctness output](rune-v2-gates.txt) · [Load probes](../../triwizard/results/rune-v2.probes.txt) · [Save comparison](../../triwizard/results/rune-v2-save-comparison.txt)
+[Dashboard](https://github.com/kaosjammo/triwizard/blob/main/reports/rune-v2-ablation.html) · [Trials](https://github.com/kaosjammo/triwizard/tree/main/results) · [Correctness output](rune-v2-gates.txt) · [Load probes](https://github.com/kaosjammo/triwizard/blob/main/results/rune-v2.probes.txt) · [Save comparison](https://github.com/kaosjammo/triwizard/blob/main/results/rune-v2-save-comparison.txt)
 
 ## Timed results
 
@@ -50,14 +50,14 @@ All columns after micro returns concern OpenTTD. Stage 2’s unchained block cou
 
 ## Separate instruments
 
-The [timer run](../../triwizard/results/rune-v2-final-profile.jsonl) enabled only `HEX_PROFILE=1` on v2-full. These are elapsed **CNTVCT_EL0 virtual counter ticks**, with frequency from CNTFRQ_EL0. They are distinct from CPU cycles. Shares divide by the sum of the four phase totals across threads and can differ slightly from 100% due to rounding. Native EC includes waits until re-entry. Work before first dispatch falls outside the phase counters. Thread overlap, waits and instrumentation mean that converting the total to seconds does not yield launch wall time.
+The [timer run](https://github.com/kaosjammo/triwizard/blob/main/results/rune-v2-final-profile.jsonl) enabled only `HEX_PROFILE=1` on v2-full. These are elapsed **CNTVCT_EL0 virtual counter ticks**, with frequency from CNTFRQ_EL0. They are distinct from CPU cycles. Shares divide by the sum of the four phase totals across threads and can differ slightly from 100% due to rounding. Native EC includes waits until re-entry. Work before first dispatch falls outside the phase counters. Thread overlap, waits and instrumentation mean that converting the total to seconds does not yield launch wall time.
 
 | Workload | Translated ticks | Dispatch | Compilation | EC | Total ticks | Hz |
 |---|---:|---:|---:|---:|---:|---:|
 | OpenTTD | 18,660,290,000 (53.17%) | 7,671,962,000 (21.86%) | 6,462,715,000 (18.42%) | 2,297,884,000 (6.55%) | 35,092,851,000 | 1,000,000,000 |
 | Micro | 382,059,000 (90.22%) | 1,420,000 (0.34%) | 39,030,000 (9.22%) | 975,000 (0.23%) | 423,484,000 | 1,000,000,000 |
 
-The [entry census](../../triwizard/results/rune-v2-final-hot.jsonl) enabled only `HEX_V2_HOT=1` on v2-full. It counts entries by translation, including chains and inline hits. The table gives the size of the smallest prefix sorted by visits that covers at least 90% of visits. Sizes include revocation gates and exclude counting instructions. Internal trace iterations do not cross the entry counter. Retranslations count separately. The instrument has capacity for 131,072 emissions. This is a code footprint, with no measurement of physical instruction-cache misses.
+The [entry census](https://github.com/kaosjammo/triwizard/blob/main/results/rune-v2-final-hot.jsonl) enabled only `HEX_V2_HOT=1` on v2-full. It counts entries by translation, including chains and inline hits. The table gives the size of the smallest prefix sorted by visits that covers at least 90% of visits. Sizes include revocation gates and exclude counting instructions. Internal trace iterations do not cross the entry counter. Retranslations count separately. The instrument has capacity for 131,072 emissions. This is a code footprint, with no measurement of physical instruction-cache misses.
 
 | Workload | Entry visits | Entered translations | Covering 90% | Bytes | KiB |
 |---|---:|---:|---:|---:|---:|
@@ -68,7 +68,7 @@ The [entry census](../../triwizard/results/rune-v2-final-hot.jsonl) enabled only
 
 ## Simulation and checksum verification
 
-All 18 timed v2 micro launches and both additional instrumented launches returned `TRIWIZARD aba8e2f9`. All 18 timed v2 100-tick saves and the two instrumented saves passed the state decoder, including CITY and INDY digests, and the complete-file comparison excluding exactly 32 bytes. The Stage 2 [replay](../../triwizard/results/stage3-reference.jsonl) used the frozen Stage 2 DLL. Its 88,976-byte save has SHA-256 `4a909ccf6181d82d8e0c78367636604732bf4e53bfdd6a08a7ad174fe9467c08`.
+All 18 timed v2 micro launches and both additional instrumented launches returned `TRIWIZARD aba8e2f9`. All 18 timed v2 100-tick saves and the two instrumented saves passed the state decoder, including CITY and INDY digests, and the complete-file comparison excluding exactly 32 bytes. The Stage 2 [replay](https://github.com/kaosjammo/triwizard/blob/main/results/stage3-reference.jsonl) used the frozen Stage 2 DLL. Its 88,976-byte save has SHA-256 `4a909ccf6181d82d8e0c78367636604732bf4e53bfdd6a08a7ad174fe9467c08`.
 
 The runner checks the file length and hexadecimal DATE.id at offsets [50192, 50224). SHA-256 of all 88,944 other bytes was `2de427649a0414d6a3482177549284688637fccb72c69715cc7996578afbc5ea` in every case. A separate byte comparison of the last retained save from each of the eight prefixes found zero differences outside the ID and matched each original file digest to its trial. Earlier saves were replaced by subsequent launches. Their raw digests and comparison results remain in the JSONL. All eight untimed module probes loaded HEX without FEX or Box64EC.
 
@@ -151,7 +151,7 @@ On those identical ranges the final unfused variant saved **6,353,396 bytes (22.
 
 ## Trial design and attribution
 
-The [TRIWIZARD script](../../triwizard/scripts/rune-v2-ablation.sh) ran the same release DLL in a fresh isolated prefix for each configuration. The run order was full, chain, bounded16, persist, deadflags and ibc, followed by two separate instruments. Each timed configuration had one untimed Wine load probe, three sequential 100-tick OpenTTD 16.0 simulations and three two-million-iteration microbenchmarks. The runner uses warm prefixes and starts a new Wine session each time. The simulation used the same executable, 64 × 64 map, null driver, configuration and seed 12345. Wall times include startup, world generation, saving and exit. They cannot establish ticks per second.
+The [TRIWIZARD script](https://github.com/kaosjammo/triwizard/blob/main/scripts/rune-v2-ablation.sh) ran the same release DLL in a fresh isolated prefix for each configuration. The run order was full, chain, bounded16, persist, deadflags and ibc, followed by two separate instruments. Each timed configuration had one untimed Wine load probe, three sequential 100-tick OpenTTD 16.0 simulations and three two-million-iteration microbenchmarks. The runner uses warm prefixes and starts a new Wine session each time. The simulation used the same executable, 64 × 64 map, null driver, configuration and seed 12345. Wall times include startup, world generation, saving and exit. They cannot establish ticks per second.
 
 | Configuration | CHAIN | INLINE_IBC | DEADFLAGS | TRACE | WARD MiB |
 |---|---:|---:|---:|---:|---:|
@@ -164,7 +164,7 @@ The [TRIWIZARD script](../../triwizard/scripts/rune-v2-ablation.sh) ran the same
 
 The header switches have the `HEX_V2_` prefix. `HEX_CODE_CACHE_MB` sets WARD’s budget. `HEX_PROFILE=0` and `HEX_V2_HOT=0` applied to every timed v2 launch. Each raw row includes the effective DLL settings and checksums. No pack was used. Per-switch deltas estimate the incremental effect given the preceding switches. These are small, sequential samples without randomised repeats across configurations. Interactions, host load, translation order and page-cache warming can influence them. A comparison between v2-persist and a historical engine also changes the compiler, dispatch, memory ordering and cache implementation. It cannot isolate a causal register-residency effect.
 
-The historical [Stage 2, FEX and Box64EC archive](../../triwizard/results/stage2-baseline.jsonl) and [Stage 3A with TRACE](../../triwizard/results/stage3-trace.jsonl) each supply ten micro and three simulation observations per engine. The first archive interleaved engines and ran a 10-tick leg before each 100-tick leg. Only the latter is reported. Stage 3A and v2 used 100 ticks alone. The archives match the host, compiler, workload hashes, Wine, ntdll, QEMU and configuration. They are historical references, without pairing or contemporaneous reruns. The reference runner disabled `FEX_TSOENABLED`, `FEX_VECTORTSOENABLED` and `FEX_MEMCPYSETTSOENABLED` for QEMU compatibility. HEX retains its barriers. The comparison uses archived output and binaries only. No FEX-Emu or Box64 source was consulted.
+The historical [Stage 2, FEX and Box64EC archive](https://github.com/kaosjammo/triwizard/blob/main/results/stage2-baseline.jsonl) and [Stage 3A with TRACE](https://github.com/kaosjammo/triwizard/blob/main/results/stage3-trace.jsonl) each supply ten micro and three simulation observations per engine. The first archive interleaved engines and ran a 10-tick leg before each 100-tick leg. Only the latter is reported. Stage 3A and v2 used 100 ticks alone. The archives match the host, compiler, workload hashes, Wine, ntdll, QEMU and configuration. They are historical references, without pairing or contemporaneous reruns. The reference runner disabled `FEX_TSOENABLED`, `FEX_VECTORTSOENABLED` and `FEX_MEMCPYSETTSOENABLED` for QEMU compatibility. HEX retains its barriers. The comparison uses archived output and binaries only. No FEX-Emu or Box64 source was consulted.
 
 | Binary | SHA-256 |
 |---|---|

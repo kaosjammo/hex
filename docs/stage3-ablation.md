@@ -4,7 +4,7 @@
 
 The fastest OpenTTD configuration was **combined core plus TRACE at 64 MiB**, taking 33.955 s against 117.607 s in Stage 2. Combined core was fastest on microbench at 3.133 s. CHAIN and IBC each improved both workloads. DEADFLAGS and REGPIN each regressed both workloads in isolation. The lazy pack eliminated most runtime compilations, yet increased median wall time and memory use relative to the otherwise identical 16 MiB configuration.
 
-[TRIWIZARD dashboard](../../triwizard/reports/stage3-ablation.html) · [Comparisons](../../triwizard/reports/stage3-compare.txt) · [Raw trials](../../triwizard/results/) · [Win32 screenshot](../.cache/stage3/openttd-hex-screenshot.png)
+[TRIWIZARD dashboard](https://github.com/kaosjammo/triwizard/blob/main/reports/stage3-ablation.html) · [Comparisons](https://github.com/kaosjammo/triwizard/blob/main/reports/stage3-compare.txt) · [Raw trials](https://github.com/kaosjammo/triwizard/tree/main/results)
 
 ## Measurements
 
@@ -47,7 +47,7 @@ RUNE sums the exact code length and decoded guest length of each successfully pu
 
 ## Separate CNTVCT_EL0 profile
 
-One additional final-configuration run per workload enabled `HEX_PROFILE=1`. Values are elapsed virtual counter ticks at 1,000,000,000 Hz summed across threads. The timer counts elapsed time independently of physical processor cycles. The profile is excluded from every timed median. [Raw counters](../../triwizard/results/stage3-profile.jsonl)
+One additional final-configuration run per workload enabled `HEX_PROFILE=1`. Values are elapsed virtual counter ticks at 1,000,000,000 Hz summed across threads. The timer counts elapsed time independently of physical processor cycles. The profile is excluded from every timed median. [Raw counters](https://github.com/kaosjammo/triwizard/blob/main/results/stage3-profile.jsonl)
 
 | Workload | Translated | Dispatch | Compile or materialise | Native EC | Total | Expansion |
 |---|---:|---:|---:|---:|---:|---:|
@@ -71,13 +71,13 @@ Translated execution plus dispatch account for 80.90% of profiled OpenTTD time. 
 | OpenTTD 16.0 | PASS on all 24 timed candidate saves and the separate MAGIC profile against TRIWIZARD's reference state. All 80 timed microbench checksums matched TRIWIZARD aba8e2f9. |
 | Win32 GDI | PASS. The 800 × 600 screenshot has 132 colours. SHA-256 c923b967d8c732e5f76e86ecd6d26fe5a7183d645878e3437c2ac8f0f6882f41 matches the Stage 2 screenshot byte for byte. The loader trace showed hex.dll and zero FEX references. |
 
-The direct stress run exited zero. A later test of the [stress wrapper](../crates/hex-rune/tests/mem_stress.sh) lost its parent shell with status 143 while the guest continued. That invocation is unscored. A fresh end-to-end wrapper run exited zero and confirmed both reclamation counts. [Direct run](../.cache/stage3/stress-final.log) · [Wrapper retry](../.cache/stage3/mem-stress-retry.log) · [Bridge](../.cache/stage3/bridge-final.log) · [OMEN](../.cache/stage3/omen-final.log)
+The direct stress run exited zero. A later test of the [stress wrapper](../crates/hex-rune/tests/mem_stress.sh) lost its parent shell with status 143 while the guest continued. That invocation is unscored. A fresh end-to-end wrapper run exited zero and confirmed both reclamation counts (local build logs under `.cache/stage3/` are gitignored).
 
 ### Save identity
 
 All reference checks cover seed 12345, stored tick 1380, calendar day 712224, fraction 26, two towns, ten industries and the complete CITY and INDY record digests. **Whole-file byte identity fails.** The three archived Stage 2 HEX saves already have three distinct SHA-256 digests. Each timed result retains its file digest and parsed reference fields.
 
-For a stronger comparison I replayed the [preserved DLL](../../triwizard/results/stage3-reference.jsonl) for 100 ticks and compared its uncompressed save against the third retained save of each candidate and the profile save. Each file was 88,976 bytes and matched its original JSONL digest. In all nine comparisons the only differences were inside the 32-byte `DATE.id` value at zero-based offsets 50,192 through 50,223. Excluding just that value yielded the same SHA-256 for every file, `2de427649a0414d6a3482177549284688637fccb72c69715cc7996578afbc5ea`. Earlier iterations retain the field checks and file hashes only. The replay is excluded from the historical median. [Save comparison receipts](../../triwizard/results/stage3-save-comparison.txt)
+For a stronger comparison I replayed the [preserved DLL](https://github.com/kaosjammo/triwizard/blob/main/results/stage3-reference.jsonl) for 100 ticks and compared its uncompressed save against the third retained save of each candidate and the profile save. Each file was 88,976 bytes and matched its original JSONL digest. In all nine comparisons the only differences were inside the 32-byte `DATE.id` value at zero-based offsets 50,192 through 50,223. Excluding just that value yielded the same SHA-256 for every file, `2de427649a0414d6a3482177549284688637fccb72c69715cc7996578afbc5ea`. Earlier iterations retain the field checks and file hashes only. The replay is excluded from the historical median. [Save comparison receipts](https://github.com/kaosjammo/triwizard/blob/main/results/stage3-save-comparison.txt)
 
 ## Controls and reproducibility
 
@@ -85,9 +85,9 @@ The archived Stage 2 HEX reference was copied before any rebuild. Its SHA-256 ma
 
 | Artefact | SHA-256 |
 |---|---|
-| [Preserved Stage 2 DLL](../.cache/stage2-reference/hex.dll) | `227f730d69d6a5e7136abc3d8f9c2f49244a80ceff8cb81f5db68efb5ba3d72a` |
-| [Stage 3 DLL](../.cache/stage3/hex.dll) | `9d189e0cd81b844194a7d0b4c8cef88be7cb33079e42b17f62a5868da60d1cfc` |
-| [OpenTTD pack](../.cache/grimoires/openttd.hexpack) | `a04a074f9c27d98ad990113ffcae9669ddc8e7e1542d31aa1fd83d703afc5c64` |
+| Preserved Stage 2 DLL (`.cache/stage2-reference/hex.dll`) | `227f730d69d6a5e7136abc3d8f9c2f49244a80ceff8cb81f5db68efb5ba3d72a` |
+| Stage 3 DLL (`.cache/stage3/hex.dll`) | `9d189e0cd81b844194a7d0b4c8cef88be7cb33079e42b17f62a5868da60d1cfc` |
+| OpenTTD pack (`.cache/grimoires/openttd.hexpack`) | `a04a074f9c27d98ad990113ffcae9669ddc8e7e1542d31aa1fd83d703afc5c64` |
 
 TRIWIZARD ran each configuration sequentially with a fresh private prefix, an untimed loader probe, seed 12345, tracing disabled, WINEDEBUG=-all and profiling off during timed trials. The historical reference used a 10-tick leg before each 100-tick leg and interleaved three engines. Stage 3 ran only the requested 100-tick leg and only HEX. The reference is historical and the candidate order was fixed, so cache warming, drift and run order can affect small differences. Three simulations per row are exploratory.
 
@@ -95,4 +95,4 @@ The runner explicitly forwards the five `HEX_CHARM_` switches CHAIN, IBC, DEADFL
 
 AOT is opt-in. Use only trusted packs. The loader validates the version, size, checksum and sorted directory and matches the PE timestamp, image size and entry RVA. The integrity checksum does not authenticate executable bytes. v1 uses flags 3 for the supplied pack, so its precompiled blocks use dead flags and pinning while runtime fallback also has trace fusion enabled. The loader validates relocations, links and unwind data for the requested block before publication. An early pilot exposed a block containing only elided operations. CURSE now accepts an empty trace map without attributing a guest fault to native prologue code. The pilot used an earlier binary and is excluded.
 
-From HEX run `scripts/build-dll.sh`, then build TRIWIZARD with `cargo build --release --locked`. From TRIWIZARD run `scripts/stage3-ablation.sh <fresh-prefix>` followed by `scripts/stage3-report.sh <fresh-prefix>`. The comparison uses unmodified archived HEX rows so the two reference engines are not incorrectly scored as missing candidate trials. See [probe receipts](../../triwizard/results/stage3.probes.txt) and the individual JSONL rows for effective settings.
+From HEX run `scripts/build-dll.sh`, then build TRIWIZARD with `cargo build --release --locked`. From TRIWIZARD run `scripts/stage3-ablation.sh <fresh-prefix>` followed by `scripts/stage3-report.sh <fresh-prefix>`. The comparison uses unmodified archived HEX rows so the two reference engines are not incorrectly scored as missing candidate trials. See [probe receipts](https://github.com/kaosjammo/triwizard/blob/main/results/stage3.probes.txt) and the individual JSONL rows for effective settings.

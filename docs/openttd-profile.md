@@ -29,7 +29,7 @@ Pop   Push  Ret  Sbb    Shl      Sub      Test  Tzcnt Xor
 The tables below use `object` 0.36.7 and `iced-x86` 1.22.0 with the default 64-bit decoder options. Each scan counts every valid `Code` and `Mnemonic`. The library exposes all form counts, and the report lists the top 80 per scan. Each threshold is the smallest prefix reaching the target before rounding.
 
 ```bash
-cd /home/mike/projects/hex && source scripts/env.sh
+source scripts/env.sh
 cargo run -p hex-magic --release -- scan .cache/smoke/hello.exe --markdown hello.md
 cargo run -p hex-magic --release -- scan .cache/openttd/openttd.exe --markdown openttd.md
 ```
