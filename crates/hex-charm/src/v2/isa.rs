@@ -210,12 +210,45 @@ pub(crate) fn supports(i: &I) -> bool {
                     && i.op1_kind() == OpKind::Register
                     && i.op1_register().is_xmm())
         }
-        Vmovddup | Vmovshdup | Vmovsldup | Vsqrtps | Vsqrtpd => {
+        Vmovddup | Vmovshdup | Vmovsldup | Vsqrtps | Vsqrtpd | Vcvtdq2ps => {
             i.op_count() == 2
                 && i.op0_kind() == OpKind::Register
                 && (i.op0_register().is_xmm() || i.op0_register().is_ymm())
                 && ((i.op1_kind() == OpKind::Register
                     && (i.op1_register().is_xmm() || i.op1_register().is_ymm()))
+                    || i.op1_kind() == OpKind::Memory)
+        }
+        Vcvtdq2pd | Vcvtps2pd => {
+            i.op_count() == 2
+                && i.op0_kind() == OpKind::Register
+                && (i.op0_register().is_xmm() || i.op0_register().is_ymm())
+                && ((i.op1_kind() == OpKind::Register && i.op1_register().is_xmm())
+                    || i.op1_kind() == OpKind::Memory)
+        }
+        Vcvtpd2ps => {
+            i.op_count() == 2
+                && i.op0_kind() == OpKind::Register
+                && i.op0_register().is_xmm()
+                && ((i.op1_kind() == OpKind::Register
+                    && (i.op1_register().is_xmm() || i.op1_register().is_ymm()))
+                    || i.op1_kind() == OpKind::Memory)
+        }
+        Vcvtsi2ss | Vcvtsi2sd => {
+            i.op_count() == 3
+                && i.op0_kind() == OpKind::Register
+                && i.op0_register().is_xmm()
+                && i.op1_kind() == OpKind::Register
+                && i.op1_register().is_xmm()
+                && matches!(width(i, 2), 32 | 64)
+                && ((i.op2_kind() == OpKind::Register && i.op2_register().is_gpr())
+                    || i.op2_kind() == OpKind::Memory)
+        }
+        Vcvtss2si | Vcvtsd2si | Vcvttss2si | Vcvttsd2si => {
+            i.op_count() == 2
+                && i.op0_kind() == OpKind::Register
+                && i.op0_register().is_gpr()
+                && matches!(width(i, 0), 32 | 64)
+                && ((i.op1_kind() == OpKind::Register && i.op1_register().is_xmm())
                     || i.op1_kind() == OpKind::Memory)
         }
         Vsqrtss | Vsqrtsd | Vcvtss2sd | Vcvtsd2ss => {
@@ -1356,7 +1389,10 @@ fn emit_avx(
         return Outcome::keep();
     }
 
-    if matches!(m, Vmovddup | Vmovshdup | Vmovsldup | Vsqrtps | Vsqrtpd) {
+    if matches!(
+        m,
+        Vmovddup | Vmovshdup | Vmovsldup | Vsqrtps | Vsqrtpd | Vcvtdq2ps
+    ) {
         let is_256 = i.op0_register().is_ymm();
         let d_num = vec_reg_num(i.op0_register());
         let is_sqrt = matches!(m, Vsqrtps | Vsqrtpd);
@@ -1380,6 +1416,7 @@ fn emit_avx(
                 Vmovddup => a.emit(0x4e08_0400 | (s << 5) | d),
                 Vmovshdup => a.emit(0x4e80_6800 | (s << 16) | (s << 5) | d),
                 Vmovsldup => a.emit(0x4e80_2800 | (s << 16) | (s << 5) | d),
+                Vcvtdq2ps => a.emit(0x4e21_d800 | (s << 5) | d),
                 Vsqrtps | Vsqrtpd => {
                     let ty = u32::from(m == Vsqrtpd) << 22;
                     a.emit(0x4ea0_e800 | ty | (s << 5) | 15); // fcmlt v15, s, #0.0
@@ -1397,6 +1434,102 @@ fn emit_avx(
             sync_fpsr_to_mxcsr(a);
         }
         return Outcome::keep();
+    }
+
+    if matches!(m, Vcvtdq2pd | Vcvtps2pd) {
+        let is_256 = i.op0_register().is_ymm();
+        let d_num = vec_reg_num(i.op0_register());
+        let s = load_xmm_any(a, i, 1, if is_256 { 128 } else { 64 }, 14, ctx);
+        let d_lo = if d_num < 14 && d_num as u32 != s { d_num as u32 } else { 15 };
+        if m == Vcvtdq2pd {
+            a.emit(0x0f20_a400 | (s << 5) | d_lo); // sxtl d_lo.2d, s.2s
+            a.emit(0x4e61_d800 | (d_lo << 5) | d_lo); // scvtf d_lo.2d, d_lo.2d
+        } else {
+            a.emit(0x0e21_7800 | (s << 5) | d_lo); // fcvtl d_lo.2d, s.2s
+        }
+        if is_256 {
+            let s_hi = if s == d_lo { 14 } else { s };
+            if m == Vcvtdq2pd {
+                a.emit(0x4f20_a400 | (s_hi << 5) | 15); // sxtl2 v15.2d, s.4s
+                a.emit(0x4e61_d800 | (15 << 5) | 15);
+            } else {
+                a.emit(0x4e21_7800 | (s_hi << 5) | 15); // fcvtl2 v15.2d, s.4s
+            }
+            store_avx_lane(a, d_num, false, d_lo);
+            store_avx_lane(a, d_num, true, 15);
+        } else {
+            store_avx_lane(a, d_num, false, d_lo);
+            zero_ymm_hi(a, d_num);
+        }
+        return Outcome::keep();
+    }
+
+    if m == Vcvtpd2ps {
+        let is_256 = (i.op1_kind() == OpKind::Register && i.op1_register().is_ymm())
+            || (i.op1_kind() == OpKind::Memory && i.memory_size().size() == 32);
+        let d_num = vec_reg_num(i.op0_register());
+        let s_lo = load_avx_lane(a, i, 1, false, 14, ctx);
+        a.emit(0x0e61_6800 | (s_lo << 5) | 15); // fcvtn v15.2s, s_lo.2d (clears high 64 bits)
+        if is_256 {
+            let s_hi = load_avx_lane(a, i, 1, true, 14, ctx);
+            a.emit(0x4e61_6800 | (s_hi << 5) | 15); // fcvtn2 v15.4s, s_hi.2d
+        }
+        store_avx_lane(a, d_num, false, 15);
+        zero_ymm_hi(a, d_num);
+        return Outcome::keep();
+    }
+
+    if matches!(m, Vcvtsi2ss | Vcvtsi2sd) {
+        let double = m == Vcvtsi2sd;
+        let iw = width(i, 2);
+        let d_num = vec_reg_num(i.op0_register());
+        let s1 = load_xmm_any(a, i, 1, 128, 15, ctx);
+        let src = load_gpr_or_mem(a, i, 2, iw, T0, ctx);
+        let d = if d_num < 14 { d_num as u32 } else { 15 };
+        if d != s1 {
+            a.emit(0x4ea0_1c00 | (s1 << 16) | (s1 << 5) | d);
+        }
+        let sf = u32::from(iw == 64) << 31;
+        let ty = u32::from(double) << 22;
+        a.emit(sf | 0x1e22_0000 | ty | (src << 5) | 14);
+        let lane_ins = if double { 0x6e08_0400 } else { 0x6e04_0400 };
+        a.emit(lane_ins | (14 << 5) | d);
+        store_avx_lane(a, d_num, false, d);
+        zero_ymm_hi(a, d_num);
+        return Outcome::keep();
+    }
+
+    if matches!(m, Vcvtss2si | Vcvtsd2si | Vcvttss2si | Vcvttsd2si) {
+        let iw = width(i, 0);
+        let double = matches!(m, Vcvtsd2si | Vcvttsd2si);
+        let round = matches!(m, Vcvtss2si | Vcvtsd2si);
+        let s = load_xmm_any(a, i, 1, if double { 64 } else { 32 }, 14, ctx);
+        let ty = u32::from(double) << 22;
+        let sf = u32::from(iw == 64) << 31;
+        let val_v = if round {
+            a.emit(0x1e27_4000 | ty | (s << 5) | 14);
+            14
+        } else {
+            s
+        };
+        let dst = gpr(i.op0_register());
+        a.emit(sf | 0x1e38_0000 | ty | (val_v << 5) | T0);
+        let bound_bits: u64 = match (double, iw == 64) {
+            (false, false) => 0x4f00_0000,
+            (false, true) => 0x5f00_0000,
+            (true, false) => 0x41e0_0000_0000_0000,
+            (true, true) => 0x43e0_0000_0000_0000,
+        };
+        a.imm(T1, bound_bits);
+        a.emit((if double { 0x9e67_0000 } else { 0x1e27_0000 }) | (T1 << 5) | 15);
+        a.emit(0x1e20_2000 | ty | (15 << 16) | (val_v << 5));
+        a.imm(T2, 1u64 << (iw - 1));
+        if iw == 64 {
+            a.select(dst, T2, T0, HS);
+        } else {
+            a.emit(0x1a80_2000 | (T0 << 16) | (T2 << 5) | dst);
+        }
+        return Outcome::clobber();
     }
 
     if matches!(m, Vsqrtss | Vsqrtsd | Vcvtss2sd | Vcvtsd2ss) {

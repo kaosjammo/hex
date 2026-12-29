@@ -52,7 +52,7 @@ const IBC_HEADER_SLOTS: usize = 8;
 pub const IBC_SETS: usize = 2048;
 const IBC_SLOTS: usize = IBC_SETS * 2;
 pub fn index(rip: u64) -> usize {
-    ((rip ^ (rip >> 12)) & (IBC_SETS as u64 - 1)) as usize
+    ((rip ^ (rip >> 4) ^ (rip >> 15)) & (IBC_SETS as u64 - 1)) as usize
 }
 impl Default for Ibc {
     fn default() -> Self {
@@ -123,8 +123,9 @@ fn exit(
             ExitKind::Ret | ExitKind::Call | ExitKind::IndirectJump
         )
     {
-        // Fold upper bits [22:12] into [10:0] (2048 sets = 64 KiB!).
-        a.emit(0xca46_30c9); // eor x9, x6, x6, lsr #12
+        // Uniform 2048-set hash across 16-byte aligned functions and unaligned targets.
+        a.emit(0xca46_10c9); // eor x9, x6, x6, lsr #4
+        a.emit(0xca46_3d29); // eor x9, x9, x6, lsr #15
         a.emit(0x9240_2929); // and x9, x9, #0x7ff (2048 sets)
         a.emit(0x8b09_160c); // add x12, x16, x9, lsl #5
         a.emit(0xa940_2989); // ldp x9, x10, [x12]
@@ -1347,6 +1348,41 @@ pub fn compile_trace_into_scratch(
     let mut ras_checked = false;
     let mut zext = [0u8; 16];
     let mut xmm_hi_zero = [0u8; 16];
+    let mut aligned16_regs = 0u16;
+    // Compute per-instruction backward XMM upper-lane deadness (bit r = 1 => bits [127:32] of xmm[r]
+    // are overwritten before any packed/high-lane read or trace exit).
+    let mut xmm_hi_dead = liveness::SmallArr::<u16, 64>::filled(0, n_insns);
+    if has_back_edge || n_insns >= 4 {
+        let mut live_hi = liveness::SmallArr::<u16, 64>::filled(0xffff, n_insns);
+        loop {
+            let mut changed = false;
+            for idx in (0..n_insns).rev() {
+                let ins = &t.insns[idx];
+                let out_hi = if ins.is_jmp_short_or_near() {
+                    t.target_idx[idx].map_or(0xffff, |j| live_hi[j])
+                } else if conditional(ins) {
+                    t.target_idx[idx].map_or(0xffff, |j| live_hi[j])
+                        | t.fall_idx[idx].map_or(0xffff, |j| live_hi[j])
+                } else if t.unsupported == Some(ins.ip())
+                    || ins.flow_control() != iced_x86::FlowControl::Next
+                {
+                    0xffff
+                } else {
+                    t.fall_idx[idx].map_or(0xffff, |j| live_hi[j])
+                };
+                xmm_hi_dead[idx] = !out_hi;
+                let (reads_hi, kills_hi) = xmm_hi_use_kill(ins);
+                let in_hi = (out_hi & !kills_hi) | reads_hi;
+                if live_hi[idx] != in_hi {
+                    live_hi[idx] = in_hi;
+                    changed = true;
+                }
+            }
+            if !changed || !has_back_edge {
+                break;
+            }
+        }
+    }
     let mut ea_cache = emit::EaCache::None;
     let mut mem_cache = MemValCache::default();
     // 1-instruction `T0` (`x6`) forwarding after `CMP [base+disp], 0; JE/JNE` -> `MOV/MOVZX dst, [base+disp]`
@@ -1368,6 +1404,7 @@ pub fn compile_trace_into_scratch(
                 cur_nzcv = None;
                 zext = [0u8; 16];
                 xmm_hi_zero = [0u8; 16];
+                aligned16_regs = 0;
                 ea_cache = emit::EaCache::None;
                 mem_cache.clear();
                 t0_mem = None;
@@ -1380,6 +1417,7 @@ pub fn compile_trace_into_scratch(
                     cur_nzcv = None;
                     zext = [0u8; 16];
                     xmm_hi_zero = [0u8; 16];
+                    aligned16_regs = 0;
                     ea_cache = emit::EaCache::None;
                     mem_cache.clear();
                     t0_mem = None;
@@ -1392,6 +1430,7 @@ pub fn compile_trace_into_scratch(
                 if p + 1 != k || is_taken {
                     zext = out_zext[p];
                     xmm_hi_zero = [0u8; 16];
+                    aligned16_regs = 0;
                     ea_cache = emit::EaCache::None;
                     mem_cache.clear();
                     t0_mem = None;
@@ -1410,6 +1449,7 @@ pub fn compile_trace_into_scratch(
                 );
                 zext = [0u8; 16];
                 xmm_hi_zero = [0u8; 16];
+                aligned16_regs = 0;
                 ea_cache = emit::EaCache::None;
                 mem_cache.clear();
                 t0_mem = None;
@@ -1552,6 +1592,7 @@ pub fn compile_trace_into_scratch(
             has_lse: cfg.has_lse && !unaligned_site,
             has_crc32: cfg.has_crc32,
             gs_is_x18: cfg.gs_is_x18,
+            fast_fp: has_back_edge,
             img_anchor: cfg.img_anchor,
             ea: if may_flush_before_mem {
                 emit::EaCache::None
@@ -1559,6 +1600,8 @@ pub fn compile_trace_into_scratch(
                 ea_cache
             },
             rax_dead,
+            aligned16_regs,
+            xmm_hi_dead: xmm_hi_dead[k],
         };
         let mut emitted_map = false;
 
@@ -1880,7 +1923,8 @@ pub fn compile_trace_into_scratch(
             a.str_pre(7, 15, -8, 64);
             exit_kind = ExitKind::Call;
             if ibc {
-                a.emit(0xca46_30c9); // eor x9, x6, x6, lsr #12
+                a.emit(0xca46_10c9); // eor x9, x6, x6, lsr #4
+                a.emit(0xca46_3d29); // eor x9, x9, x6, lsr #15
                 a.emit(0x9240_2929); // and x9, x9, #0x7ff (2048 sets)
                 a.emit(0x8b09_160c); // add x12, x16, x9, lsl #5
                 a.emit(0xa940_2989); // ldp x9, x10, [x12]
@@ -2244,6 +2288,10 @@ pub fn compile_trace_into_scratch(
                 i,
                 &t.insns[k + 1],
                 cur_nzcv,
+                emit::EmitCtx {
+                    xmm_hi_dead: xmm_hi_dead[k + 1],
+                    ..emit_ctx
+                },
                 &xmm_hi_zero,
                 cold_fp_nans,
             )
@@ -2440,6 +2488,7 @@ pub fn compile_trace_into_scratch(
             if out.handled {
                 update_zext(&mut zext, i);
                 update_xmm_hi_zero(&mut xmm_hi_zero, i);
+                update_aligned16(&mut aligned16_regs, i);
                 mem_cache.update(i, is_priv_stack, is_ro_load, false, &zext);
                 update_ea_cache(
                     &mut ea_cache,
@@ -2458,6 +2507,7 @@ pub fn compile_trace_into_scratch(
                 cur_nzcv = None;
                 zext = [0u8; 16];
                 xmm_hi_zero = [0u8; 16];
+                aligned16_regs = 0;
                 ea_cache = emit::EaCache::None;
                 mem_cache.clear();
                 let reads_flags = (i.rflags_read() & liveness::ALL) != 0
@@ -2672,6 +2722,101 @@ pub fn compile_trace_into_scratch(
         unimplemented_rip,
         block_count,
         has_ext_iat,
+    }
+}
+
+fn xmm_hi_use_kill(i: &iced_x86::Instruction) -> (u16, u16) {
+    let m = i.mnemonic();
+    let is_scalar_ss = matches!(
+        m,
+        Addss | Subss | Mulss | Divss | Sqrtss | Minss | Maxss | Ucomiss | Comiss | Cvtsi2ss
+            | Cvtss2sd | Cvtss2si | Cvttss2si | Cmpss | Roundss | Movd
+    );
+    let is_scalar_sd = matches!(
+        m,
+        Addsd | Subsd | Mulsd | Divsd | Sqrtsd | Minsd | Maxsd | Ucomisd | Comisd | Cvtsi2sd
+            | Cvtsd2ss | Cvtsd2si | Cvttsd2si | Cmpsd | Roundsd | Movq
+    );
+    let is_scalar_mov = matches!(m, Movss | Movsd);
+    let mut reads = 0u16;
+    let mut kills = 0u16;
+    if i.op0_kind() == OpKind::Register && (i.op0_register().is_xmm() || i.op0_register().is_ymm()) {
+        let bit = 1u16 << i.op0_register().number();
+        if is_scalar_ss || is_scalar_sd || is_scalar_mov {
+            if (is_scalar_mov && i.op1_kind() == OpKind::Memory) || matches!(m, Movd | Movq) {
+                kills |= bit;
+            }
+        } else if matches!(m, Xorps | Xorpd | Pxor)
+            && i.op1_kind() == OpKind::Register
+            && i.op1_register() == i.op0_register()
+        {
+            return (0, bit);
+        } else if matches!(
+            m,
+            Movaps | Movups | Movapd | Movupd | Movdqa | Movdqu | Lddqu | Sqrtps | Sqrtpd
+                | Pshufd | Pshuflw | Pshufhw | Cvtdq2ps | Cvtdq2pd | Movddup | Movshdup
+                | Movsldup
+        ) {
+            kills |= bit;
+        } else if matches!(
+            m,
+            Addps | Subps | Mulps | Divps | Addpd | Subpd | Mulpd | Divpd | Minps | Maxps
+                | Minpd | Maxpd | Cmpps | Cmppd | Shufps | Shufpd | Xorps | Xorpd | Pxor | Por
+                | Orps | Orpd | Pand | Andps | Andpd | Pandn | Andnps | Andnpd | Paddb | Paddw
+                | Paddd | Paddq | Psubb | Psubw | Psubd | Psubq | Pmullw | Pmuludq | Pmaddwd
+                | Packuswb | Packsswb | Packssdw | Unpcklps | Unpckhps | Unpcklpd | Unpckhpd
+                | Punpcklbw | Punpcklwd | Punpckldq | Punpcklqdq | Punpckhbw | Punpckhwd
+                | Punpckhdq | Punpckhqdq
+        ) {
+            kills |= bit;
+            reads |= bit;
+        } else if !matches!(m, Ucomiss | Ucomisd | Comiss | Comisd | Ptest) {
+            reads |= bit;
+        }
+    }
+    for op in 1..i.op_count() {
+        if i.op_kind(op) == OpKind::Register
+            && (i.op_register(op).is_xmm() || i.op_register(op).is_ymm())
+            && !is_scalar_ss
+            && !is_scalar_sd
+            && !is_scalar_mov
+        {
+            reads |= 1u16 << i.op_register(op).number();
+        }
+    }
+    (reads, kills)
+}
+
+fn update_aligned16(aligned16: &mut u16, i: &iced_x86::Instruction) {
+    use iced_x86::Register as R;
+    let m = i.mnemonic();
+    if matches!(m, Movaps | Movapd | Movdqa)
+        && !i.is_ip_rel_memory_operand()
+        && i.segment_prefix() == R::None
+        && i.memory_base().is_gpr64()
+        && i.memory_index() == R::None
+        && (i.memory_displacement64() & 15) == 0
+    {
+        *aligned16 |= 1u16 << i.memory_base().full_register().number();
+        return;
+    }
+    if i.is_stack_instruction() || i.is_string_instruction() {
+        *aligned16 = 0;
+        return;
+    }
+    if matches!(m, Cmp | Test | Bt | Nop | Fnop | Wait | Pause | Mfence | Lfence | Sfence) {
+        return;
+    }
+    if i.op0_kind() == OpKind::Register && i.op0_register().is_gpr() {
+        let d = i.op0_register().full_register().number();
+        if matches!(m, Add | Sub)
+            && i.op0_register().is_gpr64()
+            && let Ok(v) = i.try_immediate(1)
+            && (v & 15) == 0
+        {
+            return;
+        }
+        *aligned16 &= !(1u16 << d);
     }
 }
 

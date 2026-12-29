@@ -1412,6 +1412,33 @@ fn v2_isa_extensions(o: &mut Oracle) {
     o.check(&fp_case, &[0xc5, 0xf4, 0xc6, 0xc2, 0x4e]); // vshufps ymm0, ymm1, ymm2, 0x4e
     o.check(&fp_case, &[0xc5, 0xfc, 0x50, 0xc1]); // vmovmskps eax, ymm1
     o.check(&base, &[0xc5, 0xfd, 0xd7, 0xc1]); // vpmovmskb eax, ymm1
+    o.check(&base, &[0xc5, 0xfc, 0x5b, 0xc1]); // vcvtdq2ps ymm0, ymm1
+    o.check(&base, &[0xc4, 0x41, 0x7c, 0x5b, 0xff]); // vcvtdq2ps ymm15, ymm15
+    o.check(&base, &[0xc5, 0xfe, 0xe6, 0xc1]); // vcvtdq2pd ymm0, xmm1
+    o.check(&fp_case, &[0xc5, 0xfc, 0x5a, 0xc1]); // vcvtps2pd ymm0, xmm1
+    o.check(&f64_case, &[0xc5, 0xfd, 0x5a, 0xc1]); // vcvtpd2ps xmm0, ymm1
+    o.check(&fp_case, &[0xc5, 0xf2, 0x2a, 0xc0]); // vcvtsi2ss xmm0, xmm1, eax
+    o.check(&f64_case, &[0xc5, 0xf3, 0x2a, 0xc0]); // vcvtsi2sd xmm0, xmm1, eax
+    o.check(&fp_case, &[0xc5, 0xfa, 0x2d, 0xc1]); // vcvtss2si eax, xmm1
+    o.check(&f64_case, &[0xc5, 0xfb, 0x2d, 0xc1]); // vcvtsd2si eax, xmm1
+    o.check(&fp_case, &[0xc5, 0xfa, 0x2c, 0xc1]); // vcvttss2si eax, xmm1
+    o.check(&f64_case, &[0xc5, 0xfb, 0x2c, 0xc1]); // vcvttsd2si eax, xmm1
+    // Back-edge FP/SIMD loop exercising fast_fp, xmm14, shufps broadcast & movaps+shufps fusion
+    let mut fp_loop = fp_case.clone();
+    fp_loop.state.gpr[1] = 4; // rcx = 4
+    o.check(
+        &fp_loop,
+        &[
+            0x0f, 0x28, 0xf1, // movaps xmm6, xmm1
+            0x0f, 0xc6, 0xf6, 0x55, // shufps xmm6, xmm6, 0x55 (broadcast lane 1)
+            0x44, 0x0f, 0x59, 0xf6, // mulps xmm14, xmm6
+            0x44, 0x0f, 0x58, 0xf2, // addps xmm14, xmm2
+            0xf3, 0x0f, 0x58, 0xc6, // addss xmm0, xmm6
+            0xf3, 0x0f, 0x59, 0xc1, // mulss xmm0, xmm1
+            0x48, 0xff, 0xc9, // dec rcx
+            0x75, 0xe4, // jnz -28
+        ],
+    );
     // x87: fld m64fp, fadd m64fp, fmul, fsub, fdiv, fsqrt, fchs, fabs, fcomip, fstp m64fp, fnstenv/fldenv
     // native::run does not snapshot x87_st/fpu_sw/fpu_tw, so compare memory + architectural GPR/RFLAGS/CW.
     let mut x87_case = base.clone();

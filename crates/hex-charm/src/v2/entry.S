@@ -89,7 +89,8 @@
 // Depth-0 / fallback guest RET target (`x30` at base of RAS stack).
 // Input: x6 = popped guest return RIP. Preserves x30 == &hex_v2_ret_ibc.
 hex_v2_ret_ibc:
-    eor x9, x6, x6, lsr #12
+    eor x9, x6, x6, lsr #4
+    eor x9, x9, x6, lsr #15
     and x9, x9, #0x7ff
     add x12, x16, x9, lsl #5
     ldp x9, x10, [x12]

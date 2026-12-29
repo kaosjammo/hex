@@ -88,7 +88,7 @@ impl Asm {
         self.x87_set_top(4, 5);
     }
 
-    /// Configure ARM64 FPCR rounding mode from x87 `fpu_cw[11:10]`, saving host FPCR in x15.
+    /// Configure ARM64 FPCR rounding mode from x87 `fpu_cw[11:10]`, skipping MSR when already matching.
     fn x87_fp_begin(&mut self) {
         self.emit(0xd53b440f); // mrs x15, fpcr
         self.load(3, STATE, off::FPU_CW, 16);
@@ -98,11 +98,17 @@ impl Asm {
         self.insert(4, 5, 23, 1);
         self.bit(5, 3, 11);
         self.insert(4, 5, 22, 1);
+        self.cmp(4, 15);
+        let ok = self.branch(EQ);
         self.emit(0xd51b4404); // msr fpcr, x4
+        self.patch(ok);
     }
 
     fn x87_fp_end(&mut self) {
+        self.cmp(4, 15);
+        let ok = self.branch(EQ);
         self.emit(0xd51b440f); // msr fpcr, x15
+        self.patch(ok);
     }
 
     /// Convert 80-bit extended x87 float at `[EA]` (64-bit significand + 16-bit sign/exp) to f64 in d0.
