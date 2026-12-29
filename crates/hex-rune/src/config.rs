@@ -1,4 +1,6 @@
+#[cfg(target_arch = "arm64ec")]
 use crate::runtime::peb;
+#[cfg(target_arch = "arm64ec")]
 use alloc::{string::String, vec::Vec};
 
 #[derive(Clone, Copy)]
@@ -14,7 +16,28 @@ pub struct Config {
     pub mb: usize,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum EngineMode {
+    V2,
+    Stage3a,
+    Spell,
+}
+
 impl Config {
+    pub(crate) fn base(host_arm64_features: crate::cpu::HostArm64Features) -> Self {
+        Self {
+            hot: false,
+            v2: false,
+            chain: true,
+            ibc: true,
+            cache: true,
+            profile: false,
+            host_arm64_features,
+            charm: Default::default(),
+            mb: 64,
+        }
+    }
+
     pub fn spell(self) -> bool {
         !self.v2
             && !self.chain
@@ -27,25 +50,73 @@ impl Config {
     }
 }
 
-// ProcessInit precedes all guest threads. Immutable from that point.
+pub(crate) fn parse_engine(raw: &str) -> Result<EngineMode, &str> {
+    match raw {
+        "" | "v2" => Ok(EngineMode::V2),
+        "stage3a" => Ok(EngineMode::Stage3a),
+        "stage2" | "spell" => Ok(EngineMode::Spell),
+        _ => Err(raw),
+    }
+}
+
+pub(crate) fn apply_engine<'a>(
+    mut cfg: Config,
+    mut v2: Config,
+    raw: &'a str,
+    img_base: u64,
+    gs_is_x18: bool,
+) -> Result<(Config, bool), &'a str> {
+    match parse_engine(raw)? {
+        EngineMode::V2 => {
+            v2.charm.has_lrcpc = cfg.host_arm64_features.has_lrcpc();
+            v2.charm.has_lrcpc2 = cfg.host_arm64_features.has_lrcpc2();
+            v2.charm.has_lse = cfg.host_arm64_features.has_lse();
+            v2.charm.has_lse2 = cfg.host_arm64_features.has_lse2();
+            v2.charm.has_crc32 = cfg.host_arm64_features.has_crc32();
+            v2.charm.gs_is_x18 = gs_is_x18;
+            v2.charm.escape_tso = true;
+            v2.charm.max_trace_blocks = 8;
+            v2.charm.max_trace_insns = 96;
+            v2.charm.img_anchor = if img_base >= 0x1_0000 {
+                img_base.wrapping_add(0x00a0_0000) & !0xfff
+            } else {
+                0
+            };
+            Ok((
+                Config {
+                    v2: true,
+                    mb: cfg.mb,
+                    profile: cfg.profile,
+                    ..v2
+                },
+                true,
+            ))
+        }
+        EngineMode::Spell => {
+            cfg.chain = false;
+            cfg.ibc = false;
+            cfg.charm.dead_flags = false;
+            cfg.charm.reg_pinning = false;
+            cfg.charm.trace_fusion = false;
+            cfg.mb = 0;
+            Ok((cfg, true))
+        }
+        EngineMode::Stage3a => Ok((cfg, false)),
+    }
+}
+
+#[cfg(target_arch = "arm64ec")]
 use core::sync::atomic::{AtomicPtr, Ordering};
+#[cfg(target_arch = "arm64ec")]
 static CONFIG: AtomicPtr<Config> = AtomicPtr::new(core::ptr::null_mut());
+#[cfg(target_arch = "arm64ec")]
 pub fn get() -> Config {
     unsafe { *CONFIG.load(Ordering::Acquire) }
 }
 
+#[cfg(target_arch = "arm64ec")]
 pub fn init() {
-    let mut cfg = Config {
-        hot: false,
-        v2: false,
-        chain: true,
-        ibc: true,
-        cache: true,
-        profile: false,
-        host_arm64_features: crate::cpu::probe_host(),
-        charm: Default::default(),
-        mb: 64,
-    };
+    let mut cfg = Config::base(crate::cpu::probe_host());
     let mut v2 = cfg;
     let mut engine = String::new();
     let mut path = Vec::new();
@@ -103,47 +174,21 @@ pub fn init() {
             }
         }
     }
-    match engine.as_str() {
-        "v2" => {
-            v2.charm.has_lrcpc = cfg.host_arm64_features.has_lrcpc();
-            v2.charm.has_lrcpc2 = cfg.host_arm64_features.has_lrcpc2();
-            v2.charm.has_lse = cfg.host_arm64_features.has_lse();
-            v2.charm.has_lse2 = cfg.host_arm64_features.has_lse2();
-            v2.charm.has_crc32 = cfg.host_arm64_features.has_crc32();
-            v2.charm.gs_is_x18 = cfg!(target_arch = "arm64ec");
-            v2.charm.escape_tso = true;
-            v2.charm.max_trace_blocks = 8;
-            v2.charm.max_trace_insns = 96;
-            let img_base = unsafe { *((peb() + 0x10) as *const u64) };
-            v2.charm.img_anchor = if img_base >= 0x1_0000 {
-                img_base.wrapping_add(0x00a0_0000) & !0xfff
-            } else {
-                0
-            };
-            cfg = Config {
-                v2: true,
-                mb: cfg.mb,
-                profile: cfg.profile,
-                ..v2
-            };
-            if cfg.charm.v2_diag_no_barriers && (cfg.profile || cfg!(feature = "trace")) {
-                crate::runtime::log(format_args!(
-                    "WARNING: HEX_V2_DIAG_UNSAFE_NO_BARRIERS=1 (diagnostic only, not TSO-safe)"
-                ));
-            }
-            path.clear();
+    let img_base = unsafe { *((peb() + 0x10) as *const u64) };
+    let clear_pack = match apply_engine(cfg, v2, engine.as_str(), img_base, cfg!(target_arch = "arm64ec")) {
+        Ok((resolved, clear)) => {
+            cfg = resolved;
+            clear
         }
-        "stage2" => {
-            cfg.chain = false;
-            cfg.ibc = false;
-            cfg.charm.dead_flags = false;
-            cfg.charm.reg_pinning = false;
-            cfg.charm.trace_fusion = false;
-            cfg.mb = 0;
-            path.clear();
-        }
-        "stage3a" | "" => {}
-        _ => crate::runtime::fatal(format_args!("unknown HEX_ENGINE {engine}")),
+        Err(bad) => crate::runtime::fatal(format_args!("unknown HEX_ENGINE {bad}")),
+    };
+    if clear_pack {
+        path.clear();
+    }
+    if cfg.v2 && cfg.charm.v2_diag_no_barriers && (cfg.profile || cfg!(feature = "trace")) {
+        crate::runtime::log(format_args!(
+            "WARNING: HEX_V2_DIAG_UNSAFE_NO_BARRIERS=1 (diagnostic only, not TSO-safe)"
+        ));
     }
     if cfg.spell() && !cfg.ibc && path.is_empty() && !explicit_budget {
         cfg.mb = 0;
@@ -164,5 +209,44 @@ pub fn init() {
     }
     if cfg.v2 && cfg.cache && !cfg.hot {
         crate::grimoire_v2::init(cfg, &cache_dir, explicit_cache);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn unset_engine_defaults_to_v2() {
+        let base = Config::base(crate::cpu::HostArm64Features::default());
+        let (cfg, clear_pack) = apply_engine(base, base, "", 0x1_4000_0000, true).unwrap();
+        assert_eq!(parse_engine(""), Ok(EngineMode::V2));
+        assert!(!cfg.hot);
+        assert!(cfg.v2);
+        assert!(cfg.cache);
+        assert!(cfg.charm.escape_tso);
+        assert_eq!(cfg.charm.max_trace_blocks, 8);
+        assert_eq!(cfg.charm.max_trace_insns, 96);
+        assert_eq!(cfg.mb, 64);
+        assert!(clear_pack);
+    }
+
+    #[test]
+    fn explicit_engine_modes_and_rejection() {
+        let base = Config::base(crate::cpu::HostArm64Features::default());
+
+        let (v2, clear_v2) = apply_engine(base, base, "v2", 0x1_4000_0000, true).unwrap();
+        assert!(v2.v2 && clear_v2);
+
+        let (s3, clear_s3) = apply_engine(base, base, "stage3a", 0x1_4000_0000, true).unwrap();
+        assert!(!s3.v2 && !s3.spell() && !clear_s3);
+
+        for name in ["spell", "stage2"] {
+            let (sp, clear_sp) = apply_engine(base, base, name, 0x1_4000_0000, true).unwrap();
+            assert!(!sp.v2 && sp.spell() && sp.legacy() && clear_sp);
+        }
+
+        assert_eq!(parse_engine("bogus"), Err("bogus"));
+        assert!(apply_engine(base, base, "bogus", 0, true).is_err());
     }
 }

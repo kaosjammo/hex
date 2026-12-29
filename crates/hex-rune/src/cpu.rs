@@ -2,7 +2,7 @@ use hex_state::*;
 
 // Snapshot Wine's host PF_* bytes during ProcessInit, before the AMD64 probes.
 // Keep these separate from the guest feature table below.
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Default)]
 pub struct HostArm64Features(Option<u64>);
 
 impl HostArm64Features {

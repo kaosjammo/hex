@@ -9,6 +9,8 @@ extern crate alloc;
 pub use hex_state::GuestState;
 
 #[cfg(any(test, target_arch = "arm64ec"))]
+mod config;
+#[cfg(any(test, target_arch = "arm64ec"))]
 mod context;
 #[cfg(any(test, target_arch = "arm64ec"))]
 mod cpu;
@@ -17,8 +19,6 @@ mod grimoire_v2;
 #[cfg(target_arch = "arm64ec")]
 #[macro_use]
 mod runtime;
-#[cfg(target_arch = "arm64ec")]
-mod config;
 #[cfg(target_arch = "arm64ec")]
 mod dispatch;
 #[cfg(target_arch = "arm64ec")]

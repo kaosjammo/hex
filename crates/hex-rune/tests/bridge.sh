@@ -5,9 +5,10 @@ source scripts/env.sh
 ulimit -c 0
 out=target/hex-dll
 scripts/build-dll.sh --features trace
+engine=${HEX_ENGINE:-v2}
 for test in bridge fault; do
     flags=()
-    if [[ ${HEX_ENGINE:-} == v2 ]]; then flags+=(-DV2); fi
+    if [[ $engine == v2 ]]; then flags+=(-DV2); fi
     if [[ $test == fault ]]; then flags+=(-DFAULT); fi
     x86_64-w64-mingw32-clang -nostdlib -Wl,-e,start "${flags[@]}" \
         crates/hex-rune/tests/bridge.S -lkernel32 -o "$out/$test.exe"
@@ -17,7 +18,7 @@ for test in bridge fault; do
     grep -Fm1 '[HEX] EC continuation' "$out/$test.log"
 done
 test "$(grep -Fc '[HEX] BeginSimulation' "$out/fault.log")" -eq 12
-if [[ ${HEX_ENGINE:-} == v2 ]]; then
+if [[ $engine == v2 ]]; then
     test "$(grep -Fc '[HEX] fault pins=[8, 0, 1, 27, 15, 29, 25, 26, 2, 3, 4, 5, 19, 20, 21, 22]' "$out/fault.log")" -eq 12
     echo 'PASS: 12 v2 faults checked all GPRs, all 128-bit XMMs and EFLAGS'
     x86_64-w64-mingw32-clang -nostdlib -Wl,-e,start -DV2 -DFAULT -DXADD_FAULT \
@@ -31,7 +32,7 @@ if [[ ${HEX_ENGINE:-} == v2 ]]; then
     grep -E 'engine=2 chain=1 ibc=1 .*trace=0' "$out/smc.log"
     grep -E 'chains_patched=[1-9]' "$out/smc.log"
     echo 'PASS: direct and indirect entry after a one-byte flush'
-elif [[ ${HEX_ENGINE:-} != stage2 && ${HEX_CHARM_REGPIN:-1} == 1 && ${HEX_CHARM_TRACE:-1} == 1 ]]; then
+elif [[ $engine != stage2 && $engine != spell && ${HEX_CHARM_REGPIN:-1} == 1 && ${HEX_CHARM_TRACE:-1} == 1 ]]; then
     test "$(grep -Ec '^\[HEX\] fault pins=\[([0-9]+, ){3}(20|21|22|25|26|27),' "$out/fault.log")" -eq 12
     echo 'PASS: all 12 faults recovered pinned RBX'
 fi
@@ -55,7 +56,7 @@ assert "fex.dll" not in log.lower() and "starting fex" not in log.lower()
 assert log.index('hex.dll" at') < log.index('[HEX] ProcessInit')
 calls = [line for line in log.splitlines() if line.startswith("[HEX]")]
 assert calls[0] == "[HEX] ProcessInit"
-diag = os.getenv("HEX_ENGINE") == "v2" and os.getenv("HEX_V2_DIAG_UNSAFE_NO_BARRIERS") == "1"
+diag = os.getenv("HEX_ENGINE", "v2") in ("", "v2") and os.getenv("HEX_V2_DIAG_UNSAFE_NO_BARRIERS") == "1"
 warning = "[HEX] WARNING: HEX_V2_DIAG_UNSAFE_NO_BARRIERS=1 (diagnostic only, not TSO-safe)"
 assert calls.count(warning) == int(diag)
 if diag:
