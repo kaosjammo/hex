@@ -23,6 +23,7 @@ pub struct Local {
     pub guard: Option<hex_ward::JitGuard>,
     pub turns: u64,
     pub last_compile_turn: u64,
+    pub last_compile_tick: u64,
     pub recover_misalign_rip: u64,
     pub self_healed_resume: bool,
     pub hits: u64,
@@ -38,6 +39,31 @@ pub struct Local {
 }
 
 static TOTAL: [AtomicU64; 8] = [const { AtomicU64::new(0) }; 8];
+static FREQ: AtomicU64 = AtomicU64::new(0);
+
+#[inline]
+pub fn ticks() -> u64 {
+    let ticks: u64;
+    unsafe {
+        core::arch::asm!("mrs {}, cntvct_el0", out(reg) ticks, options(nostack, preserves_flags));
+    }
+    ticks
+}
+
+#[inline]
+pub fn freq() -> u64 {
+    let cached = FREQ.load(Relaxed);
+    if cached != 0 {
+        return cached;
+    }
+    let hz: u64;
+    unsafe {
+        core::arch::asm!("mrs {}, cntfrq_el0", out(reg) hz, options(nostack, preserves_flags));
+    }
+    let hz = hz.max(1);
+    FREQ.store(hz, Relaxed);
+    hz
+}
 
 fn counter() -> u64 {
     let ticks: u64;
@@ -94,6 +120,7 @@ pub fn init() {
         guard: None,
         turns: 0,
         last_compile_turn: 0,
+        last_compile_tick: 0,
         recover_misalign_rip: 0,
         self_healed_resume: false,
         hits: 0,

@@ -149,7 +149,7 @@ pub fn cpuid_for_engine(state: &mut GuestState, v2: bool) {
                 u32::from_le_bytes(*b"ineI"),
             ],
             // Leaf 1 ECX: SSE3(0), SSSE3(9), FMA(12), CX16(13), SSE4.1(19), SSE4.2(20),
-            // MOVBE(22), POPCNT(23), XSAVE(26), OSXSAVE(27), AVX(28) + PCLMULQDQ(1)/AES(25).
+            // MOVBE(22), POPCNT(23), XSAVE(26), OSXSAVE(27), AVX(28), F16C(29) + PCLMULQDQ(1)/AES(25).
             (1, _) => [
                 0x6f6,
                 8 << 8,
@@ -164,11 +164,12 @@ pub fn cpuid_for_engine(state: &mut GuestState, v2: bool) {
                     | (1 << 26)
                     | (1 << 27)
                     | (1 << 28)
+                    | (1 << 29)
                     | crypto_bits,
                 0x078b_fbff,
             ],
-            // Leaf 7 subleaf 0 EBX: BMI1(3), AVX2(5), BMI2(8).
-            (7, 0) => [0, (1 << 3) | (1 << 5) | (1 << 8), 0, 0],
+            // Leaf 7 subleaf 0 EBX: BMI1(3), AVX2(5), BMI2(8), ADX(19).
+            (7, 0) => [0, (1 << 3) | (1 << 5) | (1 << 8) | (1 << 19), 0, 0],
             // Leaf 0x0d: XSAVE enumeration matching Hangover Wine KUSER_SHARED_DATA.XState (0x7, 0x340).
             (0x0d, 0) => [0x7, 0x340, 0x340, 0],
             (0x0d, 1) => [0x3, 0x340, 0, 0], // XSAVEOPT(0) | XSAVEC(1)
@@ -257,8 +258,11 @@ mod tests {
         assert_eq!(s.gpr[RAX], 0x0d);
         s.gpr[RAX] = 1;
         cpuid(&mut s);
-        // RUNE v2 advertises FMA, XSAVE, OSXSAVE, and AVX (AVX-512 stays off).
-        assert_eq!(s.gpr[RCX] & ((1 << 12) | (7 << 26)), (1 << 12) | (7 << 26));
+        // RUNE v2 advertises FMA, XSAVE, OSXSAVE, AVX, and F16C (AVX-512 stays off).
+        assert_eq!(
+            s.gpr[RCX] & ((1 << 12) | (0xf << 26)),
+            (1 << 12) | (0xf << 26)
+        );
         assert_eq!(feature(17), 1); // PF_XSAVE_ENABLED
         assert_eq!(feature(39), 1); // PF_AVX_INSTRUCTIONS_AVAILABLE
         assert_eq!(feature(40), 1); // PF_AVX2_INSTRUCTIONS_AVAILABLE
@@ -269,6 +273,7 @@ mod tests {
         assert_ne!(s.gpr[RBX] & (1 << 5), 0); // AVX2
         assert_ne!(s.gpr[RBX] & (1 << 3), 0); // BMI1
         assert_ne!(s.gpr[RBX] & (1 << 8), 0); // BMI2
+        assert_ne!(s.gpr[RBX] & (1 << 19), 0); // ADX
         s.gpr[RAX] = 0x0d;
         s.gpr[RCX] = 0;
         cpuid(&mut s);

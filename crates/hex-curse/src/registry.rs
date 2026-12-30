@@ -5,7 +5,7 @@ pub struct UnwindEntry {
     pub guest_len: u8,
 }
 
-use alloc::{boxed::Box, vec::Vec};
+use alloc::{boxed::Box, sync::Arc, vec::Vec};
 use core::{
     cell::UnsafeCell,
     hint::spin_loop,
@@ -25,7 +25,7 @@ pub struct CurseStats {
 
 const UNWIND_SHIFT: usize = 16;
 const UNWIND_CHUNK: usize = 1 << UNWIND_SHIFT; // 64 KiB
-const ARENA_MAX_CHUNKS: usize = 2048;
+const ARENA_MAX_CHUNKS: usize = 512;
 
 /// Lock-free append-only byte chunk arena.
 /// Readers access immutable slices via `Acquire` chunk pointers with zero locking or refcounting;
@@ -225,80 +225,122 @@ unsafe fn read_varlen_raw(ptr: *const u8, avail: usize) -> Option<(usize, usize)
     }
 }
 
-const SLAB_SHIFT: usize = 20; // 1 MiB shards match WARD slabs (7 shards instead of 112!)
+const SLAB_SHIFT: usize = 20; // 1 MiB shards match WARD slabs
 const SLAB_MASK: usize = (1 << SLAB_SHIFT) - 1;
 
-struct SlabShard {
+struct FrozenShard {
+    slab_id: usize,
+    base_epoch: u64,
+    blocks: Box<[BlockMeta]>,
+}
+
+struct ActiveShard {
     slab_id: usize,
     base_epoch: u64,
     blocks: Vec<BlockMeta>,
 }
 
 struct Registry {
-    slabs: Vec<SlabShard>,
+    frozen: Vec<Arc<FrozenShard>>,
+    active: Option<ActiveShard>,
     floor: u64,
     stats: CurseStats,
 }
 
 impl Registry {
-    /// Find the block with the greatest `start < limit` (strict predecessor).
-    fn predecessor_strict(&self, limit: usize) -> Option<(usize, &BlockMeta)> {
-        if self.slabs.is_empty() || limit == 0 {
+    #[inline]
+    fn predecessor_in_slice(
+        slab_id: usize,
+        blocks: &[BlockMeta],
+        limit: usize,
+        strict: bool,
+    ) -> Option<(usize, &BlockMeta)> {
+        if blocks.is_empty() {
             return None;
         }
-        let key = limit - 1;
+        let key = if strict { limit - 1 } else { limit };
         let target_slab = key >> SLAB_SHIFT;
-        let sidx = self.slabs.partition_point(|s| s.slab_id <= target_slab);
+        if slab_id > target_slab {
+            return None;
+        }
+        if slab_id < target_slab {
+            return blocks.last().map(|b| (slab_id, b));
+        }
+        let pos = if strict {
+            if (limit & SLAB_MASK) == 0 {
+                blocks.len()
+            } else {
+                let off = StartOff((limit & SLAB_MASK) as u32);
+                blocks.partition_point(|b| b.start_off < off)
+            }
+        } else {
+            let off = StartOff((limit & SLAB_MASK) as u32);
+            blocks.partition_point(|b| b.start_off <= off)
+        };
+        (pos > 0).then(|| (slab_id, &blocks[pos - 1]))
+    }
+
+    #[inline]
+    fn pick_greater<'a>(
+        a: Option<(usize, &'a BlockMeta)>,
+        b: Option<(usize, &'a BlockMeta)>,
+    ) -> Option<(usize, &'a BlockMeta)> {
+        match (a, b) {
+            (Some((sa, ba)), Some((sb, bb))) => {
+                if ba.start(sa) >= bb.start(sb) {
+                    Some((sa, ba))
+                } else {
+                    Some((sb, bb))
+                }
+            }
+            (Some(x), None) | (None, Some(x)) => Some(x),
+            (None, None) => None,
+        }
+    }
+
+    fn predecessor_in_frozen(&self, limit: usize, strict: bool) -> Option<(usize, &BlockMeta)> {
+        if self.frozen.is_empty() {
+            return None;
+        }
+        let key = if strict { limit - 1 } else { limit };
+        let target_slab = key >> SLAB_SHIFT;
+        let sidx = self.frozen.partition_point(|s| s.slab_id <= target_slab);
         if sidx == 0 {
             return None;
         }
-        let slab = &self.slabs[sidx - 1];
-        if slab.slab_id < target_slab {
-            return slab.blocks.last().map(|b| (slab.slab_id, b));
-        }
-        let off = StartOff((limit & SLAB_MASK) as u32);
-        let pos = if (limit & SLAB_MASK) == 0 {
-            slab.blocks.len()
-        } else {
-            slab.blocks.partition_point(|b| b.start_off < off)
-        };
-        if pos > 0 {
-            Some((slab.slab_id, &slab.blocks[pos - 1]))
+        let slab = &self.frozen[sidx - 1];
+        if let Some(hit) = Self::predecessor_in_slice(slab.slab_id, &slab.blocks, limit, strict) {
+            Some(hit)
         } else if sidx >= 2 {
-            let prev = &self.slabs[sidx - 2];
+            let prev = &self.frozen[sidx - 2];
             prev.blocks.last().map(|b| (prev.slab_id, b))
         } else {
             None
         }
+    }
+
+    /// Find the block with the greatest `start < limit` (strict predecessor).
+    fn predecessor_strict(&self, limit: usize) -> Option<(usize, &BlockMeta)> {
+        if limit == 0 {
+            return None;
+        }
+        let from_frozen = self.predecessor_in_frozen(limit, true);
+        let from_active = self.active.as_ref().and_then(|a| {
+            Self::predecessor_in_slice(a.slab_id, &a.blocks, limit, true)
+        });
+        Self::pick_greater(from_frozen, from_active)
     }
 
     /// Find the block with the greatest `start <= host_pc` (inclusive predecessor).
     fn predecessor_inclusive(&self, host_pc: usize) -> Option<(usize, &BlockMeta)> {
-        if self.slabs.is_empty() {
-            return None;
-        }
-        let target_slab = host_pc >> SLAB_SHIFT;
-        let sidx = self.slabs.partition_point(|s| s.slab_id <= target_slab);
-        if sidx == 0 {
-            return None;
-        }
-        let slab = &self.slabs[sidx - 1];
-        if slab.slab_id < target_slab {
-            return slab.blocks.last().map(|b| (slab.slab_id, b));
-        }
-        let off = StartOff((host_pc & SLAB_MASK) as u32);
-        let pos = slab.blocks.partition_point(|b| b.start_off <= off);
-        if pos > 0 {
-            Some((slab.slab_id, &slab.blocks[pos - 1]))
-        } else if sidx >= 2 {
-            let prev = &self.slabs[sidx - 2];
-            prev.blocks.last().map(|b| (prev.slab_id, b))
-        } else {
-            None
-        }
+        let from_frozen = self.predecessor_in_frozen(host_pc, false);
+        let from_active = self.active.as_ref().and_then(|a| {
+            Self::predecessor_in_slice(a.slab_id, &a.blocks, host_pc, false)
+        });
+        Self::pick_greater(from_frozen, from_active)
     }
 
-    fn insert_into_shard(slab: &mut SlabShard, mut meta: BlockMeta, epoch: u64) -> bool {
+    fn insert_into_active(slab: &mut ActiveShard, mut meta: BlockMeta, epoch: u64) -> bool {
         if epoch < slab.base_epoch {
             let shift = slab.base_epoch - epoch;
             if shift > u16::MAX as u64 {
@@ -329,30 +371,59 @@ impl Registry {
         true
     }
 
-    fn insert_block(&mut self, host: usize, meta: BlockMeta, epoch: u64) -> bool {
-        let slab_id = host >> SLAB_SHIFT;
-        if let Some(last) = self.slabs.last_mut()
-            && last.slab_id == slab_id
-        {
-            return Self::insert_into_shard(last, meta, epoch);
-        }
-        match self.slabs.binary_search_by_key(&slab_id, |s| s.slab_id) {
-            Ok(i) => Self::insert_into_shard(&mut self.slabs[i], meta, epoch),
-            Err(i) => {
-                let mut blocks = Vec::with_capacity(16);
-                let mut m = meta;
-                m.epoch_delta = 0;
-                blocks.push(m);
-                self.slabs.insert(
-                    i,
-                    SlabShard {
-                        slab_id,
-                        base_epoch: epoch,
-                        blocks,
-                    },
-                );
-                true
+    fn insert_frozen_sorted(&mut self, shard: Arc<FrozenShard>) {
+        let pos = self
+            .frozen
+            .partition_point(|s| s.slab_id < shard.slab_id);
+        self.frozen.insert(pos, shard);
+    }
+
+    fn insert_block_shared(
+        &mut self,
+        slab_id: usize,
+        meta: BlockMeta,
+        epoch: u64,
+        shared_frozen: &mut Option<Arc<FrozenShard>>,
+    ) -> bool {
+        if let Some(active) = self.active.as_mut() {
+            if active.slab_id == slab_id {
+                return Self::insert_into_active(active, meta, epoch);
             }
+            let old = self.active.take().unwrap();
+            let frozen = if let Some(arc) = shared_frozen.as_ref() {
+                Arc::clone(arc)
+            } else {
+                let arc = Arc::new(FrozenShard {
+                    slab_id: old.slab_id,
+                    base_epoch: old.base_epoch,
+                    blocks: old.blocks.into_boxed_slice(),
+                });
+                *shared_frozen = Some(Arc::clone(&arc));
+                arc
+            };
+            self.insert_frozen_sorted(frozen);
+        }
+        if let Ok(pos) = self.frozen.binary_search_by_key(&slab_id, |s| s.slab_id) {
+            let thawed = self.frozen.remove(pos);
+            let mut active = ActiveShard {
+                slab_id: thawed.slab_id,
+                base_epoch: thawed.base_epoch,
+                blocks: thawed.blocks.to_vec(),
+            };
+            let ok = Self::insert_into_active(&mut active, meta, epoch);
+            self.active = Some(active);
+            ok
+        } else {
+            let mut blocks = Vec::with_capacity(16);
+            let mut m = meta;
+            m.epoch_delta = 0;
+            blocks.push(m);
+            self.active = Some(ActiveShard {
+                slab_id,
+                base_epoch: epoch,
+                blocks,
+            });
+            true
         }
     }
 }
@@ -368,7 +439,8 @@ static BANKS: [Bank; 2] = [const {
     Bank {
         readers: AtomicUsize::new(0),
         index: UnsafeCell::new(Registry {
-            slabs: Vec::new(),
+            frozen: Vec::new(),
+            active: None,
             floor: 0,
             stats: CurseStats {
                 live_blocks: 0,
@@ -419,7 +491,7 @@ impl Writer {
         Self
     }
 
-    fn update(&self, edit: impl Fn(&mut Registry)) {
+    fn update(&self, mut edit: impl FnMut(&mut Registry)) {
         let old = CURRENT.load(SeqCst);
         for i in [old ^ 1, old] {
             let bank = &BANKS[i];
@@ -899,8 +971,10 @@ fn commit_encoded(
         epoch_delta: 0,
         count_flags,
     };
+    let slab_id = host >> SLAB_SHIFT;
+    let mut shared_frozen: Option<Arc<FrozenShard>> = None;
     writer.update(|index| {
-        if index.insert_block(host, meta, epoch) {
+        if index.insert_block_shared(slab_id, meta, epoch, &mut shared_frozen) {
             index.stats.live_blocks += 1;
             index.stats.live_points += point_count as usize;
         }
@@ -1010,11 +1084,12 @@ pub fn reclaim_before_epoch(min_live_epoch: u64) {
     if read(|index| index.floor >= min_live_epoch) {
         return;
     }
+    let mut shared_frozen: Option<(Vec<Arc<FrozenShard>>, usize, usize)> = None;
     writer.update(|index| {
         index.floor = min_live_epoch;
-        index.slabs.retain_mut(|slab| {
-            let base = slab.base_epoch;
-            slab.blocks.retain(|b| {
+        if let Some(active) = index.active.as_mut() {
+            let base = active.base_epoch;
+            active.blocks.retain(|b| {
                 if b.epoch(base) >= min_live_epoch {
                     return true;
                 }
@@ -1023,10 +1098,50 @@ pub fn reclaim_before_epoch(min_live_epoch: u64) {
                 index.stats.reclaimed_blocks += 1;
                 false
             });
-            !slab.blocks.is_empty()
-        });
-        if index.slabs.is_empty() {
-            index.slabs.shrink_to_fit();
+            if active.blocks.is_empty() {
+                index.active = None;
+            }
+        }
+        if let Some((ref new_frozen, dropped_blocks, dropped_points)) = shared_frozen {
+            index.frozen = new_frozen.clone();
+            index.stats.live_blocks -= dropped_blocks;
+            index.stats.live_points -= dropped_points;
+            index.stats.reclaimed_blocks += dropped_blocks;
+        } else {
+            let mut new_frozen = Vec::with_capacity(index.frozen.len());
+            let mut dropped_blocks = 0usize;
+            let mut dropped_points = 0usize;
+            for shard in &index.frozen {
+                let base = shard.base_epoch;
+                if shard.blocks.iter().all(|b| b.epoch(base) >= min_live_epoch) {
+                    new_frozen.push(Arc::clone(shard));
+                } else {
+                    let mut kept = Vec::new();
+                    for &b in shard.blocks.iter() {
+                        if b.epoch(base) >= min_live_epoch {
+                            kept.push(b);
+                        } else {
+                            dropped_blocks += 1;
+                            dropped_points += b.point_count();
+                        }
+                    }
+                    if !kept.is_empty() {
+                        new_frozen.push(Arc::new(FrozenShard {
+                            slab_id: shard.slab_id,
+                            base_epoch: shard.base_epoch,
+                            blocks: kept.into_boxed_slice(),
+                        }));
+                    }
+                }
+            }
+            if new_frozen.is_empty() {
+                new_frozen.shrink_to_fit();
+            }
+            index.frozen = new_frozen.clone();
+            index.stats.live_blocks -= dropped_blocks;
+            index.stats.live_points -= dropped_points;
+            index.stats.reclaimed_blocks += dropped_blocks;
+            shared_frozen = Some((new_frozen, dropped_blocks, dropped_points));
         }
     });
     if read(|index| index.stats.live_blocks == 0) {

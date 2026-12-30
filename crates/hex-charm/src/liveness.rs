@@ -1525,7 +1525,7 @@ pub(crate) fn analyse_v2(
                 st.recipe_cpsr_dep = NONE_IDX;
             }
         }
-        if enable_recipes && faults_arr[k] && !matches!(i.mnemonic(), Div | Idiv) {
+        if enable_recipes && faults_arr[k] && !matches!(i.mnemonic(), Div | Idiv | Adcx | Adox) {
             if let Some(r) = st.recipe
                 && (r.rhs_reg != hex_state::SCRATCH_T1 || preserves_t1_before_fault(i))
             {

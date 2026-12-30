@@ -1979,4 +1979,149 @@ fn v2_isa_extensions(o: &mut Oracle) {
         want_xtrap.exit_kind = ExitKind::Trap as u32;
         o.contract(&bad_xrstor, &[0x0f, 0xae, 0x2f], want_xtrap); // xrstor [rdi]
     }
+
+    // Wave 3 Compatibility Suite: F16C (VCVTPH2PS / VCVTPS2PH), ADX (ADCX / ADOX), and YMM->SSE hi64_zero!
+    {
+        let mut f16 = base.clone();
+        // 8 f16 values: +0.0, -0.0, 1.5 (0x3e00), -2.25 (0xc080), min_subnorm (0x0001),
+        // max_subnorm (0x03ff), +inf (0x7c00), qnan (0x7e05)
+        let h_lo: u64 = 0x0000 | (0x8000u64 << 16) | (0x3e00u64 << 32) | (0xc080u64 << 48);
+        let h_hi: u64 = 0x0001 | (0x03ffu64 << 16) | (0x7c00u64 << 32) | (0x7e05u64 << 48);
+        f16.state.xmm[1] = [h_lo, h_hi];
+        f16.state.xmm[13] = [h_lo, h_hi];
+        f16.mem[0..8].copy_from_slice(&h_lo.to_le_bytes());
+        f16.mem[8..16].copy_from_slice(&h_hi.to_le_bytes());
+        // vcvtph2ps xmm0, xmm1 / ymm0, xmm1 / ymm13, xmm13 / xmm0, [rsi] / ymm0, [rsi]
+        o.check(&f16, &[0xc4, 0xe2, 0x79, 0x13, 0xc1]);
+        o.check(&f16, &[0xc4, 0xe2, 0x7d, 0x13, 0xc1]);
+        o.check(&f16, &[0xc4, 0x42, 0x7d, 0x13, 0xed]);
+        o.check(&f16, &[0xc4, 0xe2, 0x79, 0x13, 0x06]);
+        o.check(&f16, &[0xc4, 0xe2, 0x7d, 0x13, 0x06]);
+
+        // vcvtps2ph across all rounding modes (0=RN, 1=RM, 2=RP, 3=RZ, 4=MXCSR) for 128/256 reg/mem & ymm13
+        let mut f32_in = base.clone();
+        let vals: [f32; 8] = [1.3333334, -1.3333334, 65504.0, 1e-6, -0.0, f32::INFINITY, 100000.0, -3.75];
+        for k in 0..4 {
+            let b = vals[k].to_bits() as u64;
+            let shift = (k & 1) * 32;
+            f32_in.state.xmm[1][k / 2] =
+                (f32_in.state.xmm[1][k / 2] & !(0xffff_ffffu64 << shift)) | (b << shift);
+        }
+        for k in 0..4 {
+            let b = vals[4 + k].to_bits() as u64;
+            let shift = (k & 1) * 32;
+            f32_in.state.ymm_hi[1][k / 2] =
+                (f32_in.state.ymm_hi[1][k / 2] & !(0xffff_ffffu64 << shift)) | (b << shift);
+        }
+        f32_in.state.xmm[13] = f32_in.state.xmm[1];
+        f32_in.state.ymm_hi[13] = f32_in.state.ymm_hi[1];
+        for imm in [0u8, 1, 2, 3, 4] {
+            o.check(&f32_in, &[0xc4, 0xe3, 0x79, 0x1d, 0xc8, imm]); // vcvtps2ph xmm0, xmm1, imm
+            o.check(&f32_in, &[0xc4, 0xe3, 0x7d, 0x1d, 0xc8, imm]); // vcvtps2ph xmm0, ymm1, imm
+            o.check(&f32_in, &[0xc4, 0x43, 0x7d, 0x1d, 0xed, imm]); // vcvtps2ph xmm13, ymm13, imm
+            o.check(&f32_in, &[0xc4, 0xe3, 0x79, 0x1d, 0x0f, imm]); // vcvtps2ph [rdi], xmm1, imm
+            o.check(&f32_in, &[0xc4, 0xe3, 0x7d, 0x1d, 0x0f, imm]); // vcvtps2ph [rdi], ymm1, imm
+        }
+    }
+    {
+        // ADX: ADCX & ADOX (32 & 64-bit, reg & mem, dual carry-chain preserving orthogonal flags)
+        for &(a, b, flags) in &[
+            (u64::MAX, u64::MAX, 0x202u64),           // CF=0, OF=0 -> carry=1
+            (u64::MAX, 0u64, 0x203u64),               // CF=1, OF=0 -> wrap & carry=1
+            (u64::MAX, 0u64, 0xa02u64),               // CF=0, OF=1 -> adox wraps, adcx doesn't
+            (0xffff_ffffu64, 1u64, 0xa47u64),         // ZF=1,PF=1,CF=1,OF=1
+            (0x7fff_ffff_ffff_ffffu64, 1u64, 0x202u64), // signed overflow without unsigned carry (OF stays 0 for adox!)
+        ] {
+            let mut t = base.clone();
+            t.state.gpr[RAX] = a;
+            t.state.gpr[RBX] = b;
+            t.state.gpr[RCX] = a;
+            t.state.rflags = flags;
+            t.mem[0..8].copy_from_slice(&b.to_le_bytes());
+            // Single instructions: 32 & 64-bit reg & mem + self-add
+            o.check(&t, &[0x66, 0x0f, 0x38, 0xf6, 0xc3]);       // adcx eax, ebx
+            o.check(&t, &[0x66, 0x48, 0x0f, 0x38, 0xf6, 0xc3]); // adcx rax, rbx
+            o.check(&t, &[0x66, 0x48, 0x0f, 0x38, 0xf6, 0x06]); // adcx rax, [rsi]
+            o.check(&t, &[0x66, 0x0f, 0x38, 0xf6, 0x06]);       // adcx eax, [rsi]
+            o.check(&t, &[0x66, 0x48, 0x0f, 0x38, 0xf6, 0xc0]); // adcx rax, rax
+            o.check(&t, &[0xf3, 0x0f, 0x38, 0xf6, 0xc3]);       // adox eax, ebx
+            o.check(&t, &[0xf3, 0x48, 0x0f, 0x38, 0xf6, 0xc3]); // adox rax, rbx
+            o.check(&t, &[0xf3, 0x48, 0x0f, 0x38, 0xf6, 0x06]); // adox rax, [rsi]
+            o.check(&t, &[0xf3, 0x0f, 0x38, 0xf6, 0x06]);       // adox eax, [rsi]
+            o.check(&t, &[0xf3, 0x48, 0x0f, 0x38, 0xf6, 0xc0]); // adox rax, rax
+            // Interleaved lazy producer + dual carry chain (add -> adcx -> adox -> adcx -> adox)
+            o.check(
+                &t,
+                &[
+                    0x48, 0x01, 0xd9,                         // add rcx, rbx (lazy flags!)
+                    0x66, 0x48, 0x0f, 0x38, 0xf6, 0xc3,       // adcx rax, rbx
+                    0xf3, 0x48, 0x0f, 0x38, 0xf6, 0xcb,       // adox rcx, rbx
+                    0x66, 0x48, 0x0f, 0x38, 0xf6, 0x06,       // adcx rax, [rsi]
+                    0xf3, 0x48, 0x0f, 0x38, 0xf6, 0x0e,       // adox rcx, [rsi]
+                ],
+            );
+        }
+    }
+    // Mixed SSE->YMM->SSE `update_xmm_hi_zero` regression:
+    // xorps xmm0, xmm0; vaddps ymm0, ymm1, ymm2; addsd xmm0, xmm3
+    o.check(
+        &fp_case,
+        &[
+            0x0f, 0x57, 0xc0,             // xorps xmm0, xmm0
+            0xc5, 0xf4, 0x58, 0xc2,       // vaddps ymm0, ymm1, ymm2
+            0xf2, 0x0f, 0x58, 0xc3,       // addsd xmm0, xmm3
+        ],
+    );
+
+    // Wave 3 Independent Review Regressions:
+    // 1. vroundps xmm0/ymm0, xmm13/ymm13, 0 on exact integers (MXCSR.PE must stay 0!)
+    {
+        let mut exact_f32 = base.clone();
+        let one = 1.0f32.to_bits() as u64;
+        let two = 2.0f32.to_bits() as u64;
+        let three = 3.0f32.to_bits() as u64;
+        let four = 4.0f32.to_bits() as u64;
+        exact_f32.state.xmm[13] = [one | (two << 32), three | (four << 32)];
+        exact_f32.state.ymm_hi[13] = [one | (two << 32), three | (four << 32)];
+        for off in 0..8 {
+            exact_f32.mem[244 + off * 4..244 + (off + 1) * 4]
+                .copy_from_slice(&1.0f32.to_le_bytes());
+        }
+        o.check(&exact_f32, &[0xc4, 0xc3, 0x79, 0x08, 0xc5, 0x00]); // vroundps xmm0, xmm13, 0
+        o.check(&exact_f32, &[0xc4, 0xc3, 0x7d, 0x08, 0xc5, 0x00]); // vroundps ymm0, ymm13, 0
+        // 3b. vroundps ymm0, [rsi + 244], 0 (SImm9 + 16 overflow in load_avx_lane must not clobber T0!)
+        o.check(&exact_f32, &[0xc4, 0xe3, 0x7d, 0x08, 0x86, 0xf4, 0x00, 0x00, 0x00, 0x00]);
+    }
+    // 2. vrcpss / vrsqrtss with d_num >= 14 (xmm14/xmm15) and dst == s2 (dst != s1)
+    // Use exact contracts (x86 hardware rcp/rsqrt 12-bit LUT differs by <= 1.5*2^-12 from exact fdiv/fsqrt).
+    {
+        let mut rcp = fp_case.clone();
+        rcp.state.xmm[0] = [0x3f80_0000u64 | (0x4000_0000u64 << 32), 0x4040_0000u64 | (0x4080_0000u64 << 32)];
+        rcp.state.xmm[1] = [0x4080_0000u64 | (0x4100_0000u64 << 32), 0x4120_0000u64 | (0x4140_0000u64 << 32)];
+        rcp.state.xmm[14] = [0x4000_0000u64 | (0x40a0_0000u64 << 32), 0x40c0_0000u64 | (0x40e0_0000u64 << 32)];
+        rcp.state.xmm[15] = [0x4180_0000u64 | (0x4190_0000u64 << 32), 0x41a0_0000u64 | (0x41b0_0000u64 << 32)];
+        let make_want = |dst: usize, s1: usize, lane0_bits: u32, len: u64| {
+            let mut st = rcp.state.clone();
+            st.rip += len;
+            st.xmm[dst] = [
+                (rcp.state.xmm[s1][0] & 0xffff_ffff_0000_0000) | lane0_bits as u64,
+                rcp.state.xmm[s1][1],
+            ];
+            st.ymm_hi[dst] = [0, 0];
+            st
+        };
+        o.contract(&rcp, &[0xc5, 0x7a, 0x53, 0xf1], make_want(14, 0, 0x3e80_0000, 4)); // vrcpss xmm14, xmm0, xmm1
+        o.contract(&rcp, &[0xc5, 0xfa, 0x53, 0xc9], make_want(1, 0, 0x3e80_0000, 4));  // vrcpss xmm1, xmm0, xmm1
+        o.contract(&rcp, &[0xc4, 0x41, 0x02, 0x53, 0xf6], make_want(14, 15, 0x3f00_0000, 5)); // vrcpss xmm14, xmm15, xmm14
+        o.contract(&rcp, &[0xc5, 0x7a, 0x52, 0xf1], make_want(14, 0, 0x3f00_0000, 4)); // vrsqrtss xmm14, xmm0, xmm1
+        o.contract(&rcp, &[0xc5, 0xfa, 0x52, 0xc9], make_want(1, 0, 0x3f00_0000, 4));  // vrsqrtss xmm1, xmm0, xmm1
+    }
+    // 3a. vptest ymm0, [rsi + 244] on all-zeros (SImm9 + 16 overflow must not clobber ZF in T0!)
+    {
+        let mut zt = base.clone();
+        zt.state.xmm[0] = [0, 0];
+        zt.state.ymm_hi[0] = [0, 0];
+        zt.mem[244..276].fill(0);
+        o.check(&zt, &[0xc4, 0xe2, 0x7d, 0x17, 0x86, 0xf4, 0x00, 0x00, 0x00]); // vptest ymm0, [rsi+244]
+    }
 }
