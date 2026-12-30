@@ -215,9 +215,12 @@ hex_v2_flush_flags:
     stur xzr, [x16, #-0x80]
     tbnz x9, #63, .Llf_with_ovr
 .Llf_no_ovr:
-    lsr x10, x9, #6
     tst x9, #32
-    csel x7, x10, x7, ne
+    b.eq .Llf_no_imm
+    lsr x10, x9, #7
+    tst x9, #64
+    cneg x7, x10, ne
+.Llf_no_imm:
     and w9, w9, #31
     // Zero-shift fast paths for dominant Sub32 (14) and Sub64 (15)!
     cmp w9, #14
@@ -421,7 +424,7 @@ hex_v2_flush_flags:
     // Save original lazy_op (bits [63:60] = [ovr_en, cf_only, CF, OF]) and LR in
     // dead lazy_lhs/lazy_rhs slots (lazy_op is already cleared to 0).
     stp x9, x30, [x16, #-0x78]
-    and x9, x9, #0xffff
+    and x9, x9, #0x0fffffffffffffff
     bl .Llf_no_ovr
     ldp x9, x30, [x16, #-0x78]
     ldr x10, [x17, #0x88]
@@ -451,7 +454,9 @@ hex_v2_flush_cf:
     ldp x10, x12, [x16, #-0x78]
     tst w9, #32
     b.eq .Lcf_sub32_cmp
-    lsr x12, x9, #6
+    lsr x12, x9, #7
+    tst w9, #64
+    cneg x12, x12, ne
 .Lcf_sub32_cmp:
     subs wzr, w10, w12
 .Lcf_store_lo:
@@ -473,7 +478,9 @@ hex_v2_flush_cf:
     ldp x10, x12, [x16, #-0x78]
     tst w9, #32
     b.eq .Lcf_no_imm
-    lsr x12, x9, #6
+    lsr x12, x9, #7
+    tst w9, #64
+    cneg x12, x12, ne
 .Lcf_no_imm:
     and w9, w9, #31
     cmp w9, #15
@@ -525,7 +532,7 @@ hex_v2_flush_cf:
 .Lcf_shift:
     stp x6, x7, [x16, #-0x20]
     ldp x6, x7, [x16, #-0x78]
-    lsr x10, x9, #6
+    lsr x10, x9, #7
     tst x9, #32
     csel x7, x10, x7, ne
     and w9, w9, #31

@@ -648,3 +648,165 @@ fn v2_alchemy_silicon_cleared_rules_and_jit_push() {
     let b = v2::compile_block(0x1000, &shuf_e4, cfg, false);
     assert!(b.code.contains(&0x6e18_4443), "expected ins v3.d[1], v2.d[1] in {:x?}", b.code);
 }
+
+#[test]
+fn v2_wave2_fast_fp_density_and_forwarding() {
+    let fast_cfg = CharmConfig {
+        dead_flags: true,
+        trace_fusion: true,
+        single_thread: true,
+        escape_tso: true,
+        daz_active: false,
+        fp_exact: false,
+        strict_fp_nan: false,
+        ..CharmConfig::default()
+    };
+    let strict_cfg = CharmConfig {
+        strict_fp_nan: true,
+        ..fast_cfg
+    };
+
+    // 1. `strict_fp_nan = false` (`fast_fp`) skips NaN checks; `strict_fp_nan = true` keeps them
+    //    even inside back-edge loops (zero strict-mode loophole!).
+    //    `mulsd xmm0, xmm1; addsd xmm2, xmm0; dec ecx; jne -12; ret`
+    let fp_loop = [
+        0xf2, 0x0f, 0x59, 0xc1, // mulsd xmm0, xmm1
+        0xf2, 0x0f, 0x58, 0xd0, // addsd xmm2, xmm0
+        0xff, 0xc9, // dec ecx
+        0x75, 0xf4, // jne 0x1000
+        0xc3, // ret
+    ];
+    let is_fcmp = |&w: &u32| (w & 0xff20_fc1f) == 0x1e20_2000;
+    let b_fast = v2::compile_block(0x1000, &fp_loop, fast_cfg, false);
+    let b_strict = v2::compile_block(0x1000, &fp_loop, strict_cfg, false);
+    assert!(
+        !b_fast.code.iter().any(is_fcmp),
+        "fast_fp loop should emit zero fcmp NaN guards: {:x?}",
+        b_fast.code
+    );
+    assert!(
+        b_strict.code.iter().any(is_fcmp),
+        "strict_fp_nan loop MUST emit fcmp NaN guard: {:x?}",
+        b_strict.code
+    );
+
+    // 2. Non-NZCV-clobbering `emit_align16_check`: `ucomiss xmm0, xmm1; movaps xmm2, [rcx]; ja +1; nop; xor eax, eax; ret`
+    let align_nzcv = [
+        0x0f, 0x2e, 0xc1, // ucomiss xmm0, xmm1
+        0x0f, 0x28, 0x11, // movaps xmm2, [rcx]
+        0x77, 0x01, // ja +1 (to xor eax, eax)
+        0x90, // nop
+        0x31, 0xc0, // xor eax, eax (kills flags before ret)
+        0xc3, // ret
+    ];
+    let b = v2::compile_block(0x1000, &align_nzcv, fast_cfg, false);
+    assert!(
+        b.code.contains(&0x1200_0c09),
+        "expected non-NZCV-clobbering `and w9, w0, #0xf` in {:x?}",
+        b.code
+    );
+    assert!(
+        !b.code.contains(&0xf240_0c1f),
+        "alignment check must not emit NZCV-clobbering `tst x0, #0xf`: {:x?}",
+        b.code
+    );
+    // `ucomiss` should NOT materialize RFLAGS into `[x17, #136]` when `movaps` preserves NZCV!
+    let ldr_rflags_x9 = 0xf940_4629; // ldr x9, [x17, #136]
+    assert!(
+        !b.code[..b.code.len().min(12)].contains(&ldr_rflags_x9),
+        "ucomiss + movaps + ja should keep hardware NZCV without RFLAGS materialization: {:x?}",
+        b.code
+    );
+
+    // 3. `xorps xmm3, xmm3; cmpltps xmm3, xmm1; ret` -> 1-insn `fcmgt v3.4s, v1.4s, #0.0`.
+    let cmp_zero = [0x0f, 0x57, 0xdb, 0x0f, 0xc2, 0xd9, 0x01, 0xc3];
+    let b = v2::compile_block(0x1000, &cmp_zero, fast_cfg, false);
+    assert!(
+        b.code.contains(&0x4ea0_c823),
+        "expected fcmgt v3.4s, v1.4s, #0.0 in {:x?}",
+        b.code
+    );
+
+    // 4. `movmskps eax, xmm0; ret` -> single FP->GPR transfer (`xtn` + `fmov x6, d14`).
+    let movmsk = [0x0f, 0x50, 0xc0, 0xc3];
+    let b = v2::compile_block(0x1000, &movmsk, fast_cfg, false);
+    assert!(b.code.contains(&0x0e61_29ce), "expected xtn v14.4h, v14.4s in {:x?}", b.code);
+    assert!(b.code.contains(&0x9e66_01c6), "expected fmov x6, d14 in {:x?}", b.code);
+
+    // 5. `zext8` 1-insn `shr dl, 4`: `movzx edx, byte ptr [rcx]; shr dl, 4; xor eax, eax; ret`.
+    let shr_z8 = [0x0f, 0xb6, 0x11, 0xc0, 0xea, 0x04, 0x31, 0xc0, 0xc3];
+    let b = v2::compile_block(0x1000, &shr_z8, fast_cfg, false);
+    assert!(b.code.contains(&0x5304_7c21), "expected 1-insn `lsr w1, w1, #4` in {:x?}", b.code);
+
+    // 6. Negative immediate lazy-flag packing (`add eax, -4; ret`) + exact `reconstruct` semantics.
+    let add_neg4 = [0x83, 0xc0, 0xfc, 0xc3];
+    let b = v2::compile_block(0x1000, &add_neg4, fast_cfg, false);
+    let expected_enc = hex_state::lazy_flags::encode_neg_imm(hex_state::lazy_flags::KIND_ADD, 32, 4);
+    let movz_x9_enc = 0xd280_0009 | ((expected_enc as u32) << 5);
+    assert!(
+        b.code.contains(&movz_x9_enc),
+        "expected packed negative lazy immediate movz x9, #{expected_enc} in {:x?}",
+        b.code
+    );
+    let rec_neg = hex_state::lazy_flags::reconstruct(hex_state::rflags::DEFAULT, expected_enc, 4, 0);
+    let rec_raw = hex_state::lazy_flags::reconstruct(
+        hex_state::rflags::DEFAULT,
+        hex_state::lazy_flags::encode(hex_state::lazy_flags::KIND_ADD, 32),
+        4,
+        0xffff_fffc,
+    );
+    assert_eq!(rec_neg, rec_raw, "packed negative immediate must match raw 32-bit ADD flags");
+
+    // 7. `rol r13d, 7; dec eax; ret`: `dec eax` skips `hex_v2_flush_cf` (`ldur x10, [x16, #-96]`)!
+    let rol_dec = [0x41, 0xc1, 0xc5, 0x07, 0xff, 0xc8, 0xc3];
+    let b = v2::compile_block(0x1000, &rol_dec, fast_cfg, false);
+    let ldur_flush_cf = 0xf85a_020a; // ldur x10, [x16, #-96]
+    assert!(
+        !b.code.contains(&ldur_flush_cf),
+        "dec eax after rol with cleared lazy_op must skip hex_v2_flush_cf: {:x?}",
+        b.code
+    );
+
+    // 8. Private-stack `T3` RMW forwarding:
+    //    `add [rsp+16], r9d; xor r13d, [rsp+16]; xor eax, eax; ret` -> `eor w20, w20, w10`!
+    let rmw_fwd = [
+        0x44, 0x01, 0x4c, 0x24, 0x10, // add [rsp+16], r9d
+        0x44, 0x33, 0x6c, 0x24, 0x10, // xor r13d, [rsp+16]
+        0x31, 0xc0, // xor eax, eax
+        0xc3, // ret
+    ];
+    let b = v2::compile_block(0x1000, &rmw_fwd, fast_cfg, false);
+    assert!(
+        b.code.contains(&0x4a0a_0294),
+        "expected T3-forwarded `eor w20, w20, w10` in {:x?}",
+        b.code
+    );
+    let ldr_rsp16_count = b
+        .code
+        .iter()
+        .filter(|&&w| (w & 0xffff_ffe0) == 0xb940_11e0) // ldr w*, [x15, #16]
+        .count();
+    assert_eq!(ldr_rsp16_count, 1, "expected only 1 load from [x15, #16], got {ldr_rsp16_count}");
+
+    // 9. Spilled `xmm15` leading `movaps + scalar FP chain`:
+    //    `movaps xmm15, xmm6; subss xmm15, xmm2; mulss xmm15, xmm11; addss xmm15, xmm1; ucomiss xmm3, xmm15; xorps xmm15, xmm15; ret`
+    //    (use all xmm0..13? No, just check 0 intermediate `ldr q14, [x17, #432]` when remap is off!)
+    //    Use `xmm0..13` briefly? Simpler: `v2::compile_block` remaps `xmm15` when a slot is free,
+    //    so verify `movaps xmm15, xmm6; subss xmm15, xmm2; mulss xmm15, xmm11; addss xmm15, xmm1`
+    //    emits zero intermediate `str q14; ldr q14` regardless of remap!
+    let spilled_chain = [
+        0x44, 0x0f, 0x28, 0xfe, // movaps xmm15, xmm6
+        0xf3, 0x44, 0x0f, 0x5c, 0xfa, // subss xmm15, xmm2
+        0xf3, 0x45, 0x0f, 0x59, 0xfb, // mulss xmm15, xmm11
+        0xf3, 0x44, 0x0f, 0x58, 0xf9, // addss xmm15, xmm1
+        0x41, 0x0f, 0x2e, 0xdf, // ucomiss xmm3, xmm15
+        0x45, 0x0f, 0x57, 0xff, // xorps xmm15, xmm15
+        0xc3, // ret
+    ];
+    let b = v2::compile_block(0x1000, &spilled_chain, fast_cfg, false);
+    assert!(
+        !b.code.contains(&0x3dc0_6e2e), // ldr q14, [x17, #432]
+        "spilled scalar FP chain should not reload q14 mid-chain: {:x?}",
+        b.code
+    );
+}

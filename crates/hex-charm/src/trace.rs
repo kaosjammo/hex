@@ -1265,6 +1265,13 @@ impl Trace {
                     new_block = ends_block;
                     if conditional(&i) {
                         let tgt = i.near_branch_target();
+                        if tgt == start_ip && trace.insns.len() >= 40 {
+                            // Closed a substantial self-loop: stop extending into cold post-loop
+                            // code so the loop keeps tight L1i footprint and dedicated XMM/register
+                            // remapping, and any following loop compiles as its own clean trace!
+                            need_pop = true;
+                            continue 'win;
+                        }
                         let fwd = tgt.wrapping_sub(i.ip());
                         let max_fwd = 64;
                         let short_back =

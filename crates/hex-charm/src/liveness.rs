@@ -192,6 +192,27 @@ fn preserves_t0_in_v2(i: &I) -> bool {
         Bswap => matches!(w, 32 | 64),
         Not => matches!(w, 8 | 16 | 32 | 64),
         Cbw | Cwde | Cdqe | Cwd | Cdq | Cqo => true,
+        // 128-bit unaligned SIMD loads/stores and reg-reg aligned moves never touch T0 (x6)
+        // when using standard 64-bit addressing and non-spilled XMM registers.
+        Movups | Movupd | Movdqu => {
+            i.segment_prefix() == iced_x86::Register::None
+                && !i.memory_base().is_gpr32()
+                && !i.memory_index().is_gpr32()
+                && !(i.memory_base() == iced_x86::Register::None
+                    && i.memory_index() == iced_x86::Register::None
+                    && i.memory_displ_size() == 4
+                    && !i.is_ip_rel_memory_operand())
+                && (!i.op0_register().is_xmm() || i.op0_register().number() < 14)
+                && (!i.op1_register().is_xmm() || i.op1_register().number() < 14)
+        }
+        Movaps | Movapd | Movdqa => {
+            i.op0_kind() == OpKind::Register
+                && i.op1_kind() == OpKind::Register
+                && i.op0_register().is_xmm()
+                && i.op1_register().is_xmm()
+                && i.op0_register().number() < 14
+                && i.op1_register().number() < 14
+        }
         _ => false,
     }
 }
@@ -460,7 +481,7 @@ fn make_flag_recipe(
                 } else {
                     None
                 }
-            } else if matches!(m, Add | Sub)
+            } else if matches!(m, Add | Sub | Cmp | Test)
                 && matches!(w, 32 | 64)
                 && i.op1_kind() == OpKind::Memory
             {
@@ -573,7 +594,7 @@ fn is_nzcv_producer(i: &I) -> Option<(bool, bool, bool, bool)> {
     }
 }
 
-fn preserves_nzcv_in_v2(i: &I) -> bool {
+fn preserves_nzcv_in_v2(i: &I, fast_fp: bool) -> bool {
     if i.has_lock_prefix() {
         return false;
     }
@@ -603,13 +624,15 @@ fn preserves_nzcv_in_v2(i: &I) -> bool {
         Leave => i.code() != iced_x86::Code::Leavew,
         Bswap => matches!(w, 32 | 64),
         Cbw | Cwde | Cdqe | Cwd | Cdq | Cqo | Not => true,
-        Movups | Movupd | Movdqu | Movss | Movsd | Movlpd | Movhpd | Movlps | Movhps | Shufpd
-        | Shufps | Pxor | Xorps | Xorpd | Por | Orps | Orpd | Pand | Andps | Andpd | Pandn
-        | Andnps | Andnpd | Paddb | Paddw | Paddd | Paddq | Psubb | Psubw | Psubd | Psubq
-        | Pcmpeqb | Pcmpeqw | Pcmpeqd | Pcmpgtb | Pcmpgtw | Pcmpgtd | Pmullw | Pmaxsw | Pminsw
-        | Pmaxub | Pminub | Unpcklps | Unpcklpd | Punpcklbw | Punpcklwd | Punpckldq
-        | Punpcklqdq | Unpckhps | Unpckhpd | Punpckhbw | Punpckhwd | Punpckhdq | Punpckhqdq
-        | Cvtsi2ss | Cvtsi2sd | Cvtss2sd | Cvtsd2ss | Movlhps | Movhlps => true,
+        Addss | Subss | Mulss | Divss | Sqrtss | Addsd | Subsd | Mulsd | Divsd | Sqrtsd | Addps
+        | Subps | Mulps | Divps | Sqrtps | Addpd | Subpd | Mulpd | Divpd | Sqrtpd => fast_fp,
+        Movaps | Movapd | Movdqa | Movups | Movupd | Movdqu | Movss | Movsd | Movlpd | Movhpd
+        | Movlps | Movhps | Shufpd | Shufps | Pxor | Xorps | Xorpd | Por | Orps | Orpd | Pand
+        | Andps | Andpd | Pandn | Andnps | Andnpd | Paddb | Paddw | Paddd | Paddq | Psubb | Psubw
+        | Psubd | Psubq | Pcmpeqb | Pcmpeqw | Pcmpeqd | Pcmpgtb | Pcmpgtw | Pcmpgtd | Pmullw
+        | Pmaxsw | Pminsw | Pmaxub | Pminub | Unpcklps | Unpcklpd | Punpcklbw | Punpcklwd
+        | Punpckldq | Punpcklqdq | Unpckhps | Unpckhpd | Punpckhbw | Punpckhwd | Punpckhdq
+        | Punpckhqdq | Cvtsi2ss | Cvtsi2sd | Cvtss2sd | Cvtsd2ss | Movlhps | Movhlps => true,
         Minps | Minpd | Maxps | Maxpd => {
             (!i.op0_register().is_xmm() || i.op0_register().number() < 14)
                 || (i.op1_kind() == OpKind::Register && i.op1_register().number() < 14)
@@ -878,6 +901,28 @@ fn preserves_t1_after(i: &I) -> bool {
         {
             true
         }
+        Mov | Movzx | Movsx | Movsxd
+            if i.op0_kind() == OpKind::Register
+                && i.op1_kind() == OpKind::Memory
+                && i.segment_prefix() == iced_x86::Register::None
+                && !i.has_lock_prefix()
+                && !i.memory_base().is_gpr32()
+                && !i.memory_index().is_gpr32()
+                && matches!(hex_spell::width(i, 0), 32 | 64)
+                && ((-0xff_ffff..=0xff_ffff).contains(&(i.memory_displacement64() as i64))
+                    || i.is_ip_rel_memory_operand()) =>
+        {
+            true
+        }
+        Lea if i.op0_kind() == OpKind::Register
+            && matches!(hex_spell::width(i, 0), 32 | 64)
+            && (i.is_ip_rel_memory_operand()
+                || (!i.memory_base().is_gpr32()
+                    && !i.memory_index().is_gpr32()
+                    && (-0xff_ffff..=0xff_ffff).contains(&(i.memory_displacement64() as i64)))) =>
+        {
+            true
+        }
         _ => false,
     }
 }
@@ -902,6 +947,7 @@ pub(crate) fn analyse_v2(
     rsp_escaped: &[bool],
     may_align_fault: bool,
     enable_recipes: bool,
+    fast_fp: bool,
 ) -> V2Live {
     let n = t.insns.len();
     let linear = t.is_linear;
@@ -1811,7 +1857,7 @@ pub(crate) fn analyse_v2(
             st.nzcv = is_nzcv_producer(i)
                 .map(|(sub, keeps_cf, cf_only, fp_cmp)| NzcvState::single(k, sub, keeps_cf, cf_only, fp_cmp));
         } else {
-            let keep_nzcv = preserves_nzcv_in_v2(i);
+            let keep_nzcv = preserves_nzcv_in_v2(i, fast_fp);
             if !keep_nzcv {
                 st.nzcv = None;
             }
@@ -2082,10 +2128,22 @@ pub(crate) fn analyse_v2(
                 } else {
                     0
                 };
+                let eff_kills = if matches!(i.mnemonic(), Inc | Dec)
+                    && i.op0_kind() == OpKind::Register
+                    && !i.has_lock_prefix()
+                    && !faults
+                    && (out & writes_arr[k] as u32) != 0
+                    && (out & F::CF) != 0
+                    && (cf_known[k].is_some() || inc_cf_nzcv[k].is_some())
+                {
+                    ALL
+                } else {
+                    kills_arr[k]
+                };
                 next_in = if t.unsupported == Some(i.ip()) {
                     ALL
                 } else {
-                    (out & !kills_arr[k]) | reads | fault_need
+                    (out & !eff_kills) | reads | fault_need
                 };
             }
         } else {
@@ -2183,10 +2241,22 @@ pub(crate) fn analyse_v2(
                     } else {
                         0
                     };
+                    let eff_kills = if matches!(i.mnemonic(), Inc | Dec)
+                        && i.op0_kind() == OpKind::Register
+                        && !i.has_lock_prefix()
+                        && !faults
+                        && (out & writes_arr[k] as u32) != 0
+                        && (out & F::CF) != 0
+                        && (cf_known[k].is_some() || inc_cf_nzcv[k].is_some())
+                    {
+                        ALL
+                    } else {
+                        kills_arr[k]
+                    };
                     let input = if t.unsupported == Some(i.ip()) {
                         ALL
                     } else {
-                        (out & !kills_arr[k]) | reads | fault_need
+                        (out & !eff_kills) | reads | fault_need
                     };
                     changed |= mem_in[k] != input;
                     mem_in[k] = input;
@@ -2240,6 +2310,7 @@ pub(crate) fn analyse_v2(
                 for idx in 0..nz.count as usize {
                     let prod = nz.prods[idx] as usize;
                     need_nzcv[prod] = true;
+                    cpsr_cf_needed[prod] = true;
                     nzcv_users[prod] = nzcv_users[prod].saturating_add(1);
                 }
             }

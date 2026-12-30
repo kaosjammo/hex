@@ -74,6 +74,7 @@ pub(super) struct EmitCtx {
     pub nan_payload_live: u16,
     pub xmm_hi64_clobber_ok: u16,
     pub xmm_hi96_clobber_ok: u16,
+    pub xmm_hi64_dead: u16,
     pub xmm_hi96_dead: u16,
     pub save_t0: bool,
     pub daz_active: bool,
@@ -81,8 +82,12 @@ pub(super) struct EmitCtx {
     pub xmm_remap: [u8; 2],
     pub xmm_alias: [u8; 16],
     pub zext_hi32_zero: u16,
+    pub zext_hi56_zero: u16,
+    pub zext_hi48_zero: u16,
     pub ea_extra: [(u32, Option<(u32, u32, u8)>); 2],
     pub ea_extra_ok: bool,
+    pub lazy_clear: bool,
+    pub fwd_rhs_reg: Option<u32>,
 }
 
 #[derive(Clone, Copy)]
@@ -90,6 +95,7 @@ pub(super) struct Outcome {
     pub handled: bool,
     pub nzcv: Option<Nzcv>,
     pub preserved_nzcv: bool,
+    pub lazy_cleared: bool,
 }
 
 impl Outcome {
@@ -97,12 +103,14 @@ impl Outcome {
         handled: false,
         nzcv: None,
         preserved_nzcv: false,
+        lazy_cleared: false,
     };
     pub(super) fn keep() -> Self {
         Self {
             handled: true,
             nzcv: None,
             preserved_nzcv: true,
+            lazy_cleared: false,
         }
     }
     pub(super) fn clobber() -> Self {
@@ -110,6 +118,7 @@ impl Outcome {
             handled: true,
             nzcv: None,
             preserved_nzcv: false,
+            lazy_cleared: false,
         }
     }
     pub(super) fn set(nzcv: Nzcv) -> Self {
@@ -117,7 +126,12 @@ impl Outcome {
             handled: true,
             nzcv: Some(nzcv),
             preserved_nzcv: false,
+            lazy_cleared: false,
         }
+    }
+    pub(super) fn with_lazy_cleared(mut self) -> Self {
+        self.lazy_cleared = true;
+        self
     }
 }
 
@@ -846,10 +860,21 @@ fn emit_store_lazy_binop(a: &mut Asm, kind: u64, w: u32, lhs: u32, rhs: u32) {
     a.stp_off(lhs, rhs, 16, lazy_flags::LHS_OFF);
 }
 
-/// Compact 2-instruction, 1-`STP` lazy flag store for `Add`/`Sub`/`Cmp` with immediate `imm < 1024`.
+/// Compact 2-3 instruction, 1-`STP` lazy flag store for `Add`/`Sub`/`Cmp` with signed immediate
+/// in `(-2^25 .. 2^25)` (2 insns for `-511..=+511`, e.g. `add eax, -4` / `cmp rax, -1`!).
 fn emit_store_lazy_binop_imm(a: &mut Asm, kind: u64, w: u32, lhs: u32, imm: u64) {
-    if imm < 1024 {
+    let signed_imm = match w {
+        8 => (imm as i8) as i64,
+        16 => (imm as i16) as i64,
+        32 => (imm as i32) as i64,
+        _ => imm as i64,
+    };
+    if imm < (1u64 << 25) {
         a.imm(T2, lazy_flags::encode_imm(kind, w, imm));
+        a.stp_off(T2, lhs, 16, lazy_flags::OP_OFF);
+    } else if signed_imm < 0 && signed_imm > -(1i64 << 25) {
+        let abs = signed_imm.unsigned_abs();
+        a.imm(T2, lazy_flags::encode_neg_imm(kind, w, abs));
         a.stp_off(T2, lhs, 16, lazy_flags::OP_OFF);
     } else {
         a.imm(T1, imm);
@@ -2016,10 +2041,13 @@ pub(super) fn try_fuse_lea_inc_dec(a: &mut Asm, i0: &I, i1: &I, ctx: EmitCtx) ->
     true
 }
 
-/// Fuse `>= 2` consecutive non-faulting reg-reg scalar FP arithmetic ops (`addss/subss/mulss/divss`
-/// or `addsd/subsd/mulsd/divsd`) writing the SAME host-mapped XMM register whose upper lanes must
-/// be preserved: compute the chain directly in `s14`/`d14` and emit `mov vD.s[0]/d[0], v14.s[0]/d[0]`
-/// ONCE at the end (eliminating intermediate `INS` pipeline stalls on critical paths like nbody!).
+/// Fuse consecutive non-faulting reg-reg scalar FP arithmetic ops (`addss/subss/mulss/divss`
+/// or `addsd/subsd/mulsd/divsd`) writing the SAME XMM register:
+/// - Host-mapped `dst` whose upper lanes must be preserved (`>= 2` ops): compute in `s14`/`d14`
+///   and emit `INS` ONCE at the end (eliminating intermediate `INS` pipeline stalls on nbody).
+/// - Spilled `xmm14/15` (`>= 2` ops, or leading `movaps/movapd/movups/movupd/movdqa/movdqu` copy
+///   from a host-mapped XMM + `>= 1` scalar FP ops when upper lanes are dead): keep the chain in
+///   `s14`/`d14` with at most ONE load and ONE store (eliminating STLF stalls on rasterizer!).
 pub(super) fn try_fuse_scalar_fp_chain(
     a: &mut Asm,
     insns: &[I],
@@ -2028,13 +2056,10 @@ pub(super) fn try_fuse_scalar_fp_chain(
     mut can_consume: impl FnMut(usize) -> bool,
     ctx: EmitCtx,
 ) -> usize {
+    if !(ctx.fast_fp || ctx.spec_fp) {
+        return 0;
+    }
     let i0 = &insns[k];
-    let m0 = i0.mnemonic();
-    let is_f64 = match m0 {
-        Addss | Subss | Mulss | Divss => false,
-        Addsd | Subsd | Mulsd | Divsd => true,
-        _ => return 0,
-    };
     if i0.op0_kind() != OpKind::Register
         || i0.op1_kind() != OpKind::Register
         || !i0.op0_register().is_xmm()
@@ -2042,28 +2067,71 @@ pub(super) fn try_fuse_scalar_fp_chain(
     {
         return 0;
     }
+    let m0 = i0.mnemonic();
     let dst_reg = i0.op0_register();
     let dst_num = dst_reg.number();
-    let Some(dst_v) = xmm_host(dst_reg, ctx.xmm_remap) else {
-        return 0;
+    let dst_host = xmm_host(dst_reg, ctx.xmm_remap);
+    // Optional leading register copy `movaps/movapd/... xmm14/15, xmm_host` into spilled `dst`.
+    let lead_copy_src = if dst_host.is_none()
+        && matches!(m0, Movaps | Movapd | Movups | Movupd | Movdqa | Movdqu)
+    {
+        let Some(v) = xmm_host(i0.op1_register(), ctx.xmm_remap) else {
+            return 0;
+        };
+        if k + 1 >= insns.len() || fall_idx[k] != Some(k + 1) || !can_consume(k + 1) {
+            return 0;
+        }
+        Some(v)
+    } else {
+        None
     };
-    let clobber_ok = if is_f64 {
+    let first_fp_idx = if lead_copy_src.is_some() { k + 1 } else { k };
+    let f0 = &insns[first_fp_idx];
+    let fm0 = f0.mnemonic();
+    let is_f64 = match fm0 {
+        Addss | Subss | Mulss | Divss => false,
+        Addsd | Subsd | Mulsd | Divsd => true,
+        _ => return 0,
+    };
+    if f0.op0_kind() != OpKind::Register
+        || f0.op1_kind() != OpKind::Register
+        || f0.op0_register() != dst_reg
+        || !f0.op1_register().is_xmm()
+    {
+        return 0;
+    }
+    let hi_dead = if is_f64 {
+        (ctx.xmm_hi64_dead & (1u16 << dst_num)) != 0
+    } else {
+        (ctx.xmm_hi96_dead & (1u16 << dst_num)) != 0
+    };
+    let clobber_ok = if lead_copy_src.is_some() {
+        // Upper lanes of `dst` came from `lead_copy_src`, NOT old `dst` -> require dead upper lanes!
+        if !hi_dead {
+            return 0;
+        }
+        true
+    } else if is_f64 {
         (ctx.xmm_hi64_clobber_ok & (1u16 << dst_num)) != 0
     } else {
         (ctx.xmm_hi96_clobber_ok & (1u16 << dst_num)) != 0
     };
-    // Only beneficial when upper lanes must be preserved (otherwise each op already writes `dst_v`!).
-    if clobber_ok || !ctx.spec_fp {
+    if dst_host.is_some() && clobber_ok {
         return 0;
     }
-    let Some(src0_v) = xmm_host(i0.op1_register(), ctx.xmm_remap) else {
+    let init_lhs_opt = lead_copy_src.or(dst_host);
+    let src0_v = if f0.op1_register() == dst_reg {
+        init_lhs_opt.unwrap_or(14)
+    } else if let Some(v) = xmm_host(f0.op1_register(), ctx.xmm_remap) {
+        v
+    } else {
         return 0;
     };
-    let mut len = 1usize;
-    let mut ops = [(m0, src0_v); 8];
-    while len < ops.len() && k + len < insns.len() {
-        let prev = k + len - 1;
-        let cur = k + len;
+    let mut fp_len = 1usize;
+    let mut ops = [(fm0, src0_v); 8];
+    while fp_len < ops.len() && first_fp_idx + fp_len < insns.len() {
+        let prev = first_fp_idx + fp_len - 1;
+        let cur = first_fp_idx + fp_len;
         if fall_idx[prev] != Some(cur) || !can_consume(cur) {
             break;
         }
@@ -2082,18 +2150,29 @@ pub(super) fn try_fuse_scalar_fp_chain(
         {
             break;
         }
-        let Some(sv) = xmm_host(ci.op1_register(), ctx.xmm_remap) else {
+        let sv = if ci.op1_register() == dst_reg {
+            14
+        } else if let Some(v) = xmm_host(ci.op1_register(), ctx.xmm_remap) {
+            v
+        } else {
             break;
         };
-        ops[len] = (cm, if ci.op1_register() == dst_reg { 14 } else { sv });
-        len += 1;
+        ops[fp_len] = (cm, sv);
+        fp_len += 1;
     }
-    if len < 2 {
+    let total_len = fp_len + usize::from(lead_copy_src.is_some());
+    if total_len < 2 {
         return 0;
     }
     let ty = u32::from(is_f64) << 22;
-    for (idx, &(om, sv)) in ops[..len].iter().enumerate() {
-        let lhs = if idx == 0 { dst_v } else { 14 };
+    let init_lhs = if let Some(v) = init_lhs_opt {
+        v
+    } else {
+        a.vldr_uimm(14, 17, off::xmm(dst_num), if clobber_ok { 128 } else if is_f64 { 64 } else { 32 });
+        14
+    };
+    for (idx, &(om, sv)) in ops[..fp_len].iter().enumerate() {
+        let lhs = if idx == 0 { init_lhs } else { 14 };
         match om {
             Addss | Addsd => a.emit(0x1e20_2800 | ty | (sv << 16) | (lhs << 5) | 14),
             Subss | Subsd => a.emit(0x1e20_3800 | ty | (sv << 16) | (lhs << 5) | 14),
@@ -2102,9 +2181,15 @@ pub(super) fn try_fuse_scalar_fp_chain(
             _ => unreachable!(),
         }
     }
-    let lane_ins = if is_f64 { 0x6e08_0400 } else { 0x6e04_0400 };
-    a.emit(lane_ins | (14 << 5) | dst_v);
-    len
+    if let Some(dst_v) = dst_host {
+        let lane_ins = if is_f64 { 0x6e08_0400 } else { 0x6e04_0400 };
+        a.emit(lane_ins | (14 << 5) | dst_v);
+    } else {
+        // Spilled xmm14/15: store 128-bit `q14` when `clobber_ok` (scalar op already zeroed upper lanes -> no STLF stall!).
+        let st_w = if clobber_ok { 128 } else if is_f64 { 64 } else { 32 };
+        a.vstr_uimm(14, 17, off::xmm(dst_num), st_w);
+    }
+    total_len
 }
 
 /// 3-instruction shifted-operand ALU fusion:
@@ -2249,6 +2334,32 @@ pub(super) fn try_fuse_simd_pair(
                 return true;
             }
         }
+        // `xorps/xorpd/pxor d, d; cmp{eq,lt,le}{ps,pd} d, s` -> 1-insn ARM64 `#0.0` compare!
+        // (+0.0 == s -> fcmeq #0.0; +0.0 < s -> fcmgt #0.0; +0.0 <= s -> fcmge #0.0; all false on NaN.)
+        if !ctx1.daz_active
+            && matches!(m1, Cmpps | Cmppd)
+            && i1.op1_kind() == OpKind::Register
+            && i1.op1_register().is_xmm()
+            && i1.op1_register() != i0.op0_register()
+        {
+            let pred = i1.immediate8() & 7;
+            if let Some(base) = match pred {
+                0 => Some(0x4ea0_d800u32), // fcmeq vd, vs, #0.0
+                1 => Some(0x4ea0_c800u32), // fcmgt vd, vs, #0.0
+                2 => Some(0x6ea0_c800u32), // fcmge vd, vs, #0.0
+                _ => None,
+            } {
+                let s = if let Some(v) = xmm_host(i1.op1_register(), ctx1.xmm_remap) {
+                    v
+                } else {
+                    a.vldr_uimm(15, 17, off::xmm(i1.op1_register().number()), 128);
+                    15
+                };
+                let ty = u32::from(m1 == Cmppd) << 22;
+                a.emit(base | ty | (s << 5) | d);
+                return true;
+            }
+        }
     }
     if matches!(m0, Movd | Movq)
         && m1 == Pshufd
@@ -2296,7 +2407,8 @@ pub(super) fn try_fuse_simd_pair(
         let m_reg = i1.op1_register();
         let is_f64 = matches!(m1, Addsd | Subsd | Mulsd | Divsd);
         let nan_live = (ctx1.nan_payload_live & (1u16 << d_num)) != 0;
-        let skip_nan = ctx1.spec_fp
+        let skip_nan = ctx1.fast_fp
+            || ctx1.spec_fp
             || !nan_live
             || (matches!(m1, Addss | Mulss | Addsd | Mulsd) && s_reg == m_reg);
         let clobber_ok = if is_f64 {
@@ -2444,7 +2556,8 @@ pub(super) fn try_fuse_simd_pair(
         // 3-address packed FP (`movapd xmm_d, xmm_s; addpd/subpd/mulpd/divpd xmm_d, xmm_m`) when NaN payload dead or s==m!
         if matches!(m1, Addps | Subps | Mulps | Divps | Addpd | Subpd | Mulpd | Divpd) {
             let nan_live = (ctx1.nan_payload_live & (1u16 << d_num)) != 0;
-            let skip_nan = ctx1.spec_fp
+            let skip_nan = ctx1.fast_fp
+                || ctx1.spec_fp
                 || !nan_live
                 || (matches!(m1, Addps | Mulps | Addpd | Mulpd) && s_reg == m_reg);
             if skip_nan && s_reg.is_xmm() && m_reg.is_xmm() {
@@ -2477,7 +2590,8 @@ pub(super) fn try_fuse_simd_pair(
         if matches!(m1, Addss | Subss | Mulss | Divss | Addsd | Subsd | Mulsd | Divsd) {
             let is_f64 = matches!(m1, Addsd | Subsd | Mulsd | Divsd);
             let nan_live = (ctx1.nan_payload_live & (1u16 << d_num)) != 0;
-            let skip_nan = ctx1.spec_fp
+            let skip_nan = ctx1.fast_fp
+                || ctx1.spec_fp
                 || !nan_live
                 || (matches!(m1, Addss | Mulss | Addsd | Mulsd) && s_reg == m_reg);
             let clobber_ok = if is_f64 {
@@ -2515,7 +2629,7 @@ pub(super) fn try_fuse_simd_pair(
     } else if i1.op1_kind() == OpKind::Memory && i1_non_faulting && s_reg.is_xmm() {
         // 3-address reg-mem packed or scalar FP when `i1` is proven non-faulting (e.g. `.rdata` constant)!
         let nan_live = (ctx1.nan_payload_live & (1u16 << d_num)) != 0;
-        let skip_nan = ctx1.spec_fp || !nan_live;
+        let skip_nan = ctx1.fast_fp || ctx1.spec_fp || !nan_live;
         if skip_nan && matches!(m1, Addps | Subps | Mulps | Divps | Addpd | Subpd | Mulpd | Divpd) {
             let s = if let Some(v) = xmm_host(s_reg, ctx1.xmm_remap) {
                 v
@@ -3358,7 +3472,13 @@ fn emit_mov(a: &mut Asm, i: &I, w: u32, ctx: EmitCtx) -> Outcome {
                 a.imm(gpr(dst), v as u32 as u64);
             } else {
                 let masked = v & ((1u64 << w) - 1);
-                if masked == 0 {
+                let zbit = 1u16 << dst.full_register().number();
+                let hi_zero = !is_high_byte(dst)
+                    && ((w == 8 && (ctx.zext_hi56_zero & zbit) != 0)
+                        || (w == 16 && (ctx.zext_hi48_zero & zbit) != 0));
+                if hi_zero {
+                    a.imm(gpr(dst), masked);
+                } else if masked == 0 {
                     write_gpr(a, dst, w, ZR);
                 } else {
                     a.imm(T2, masked);
@@ -3761,7 +3881,11 @@ fn emit_update_cf_for_incdec(
     a: &mut Asm,
     cf_known: Option<bool>,
     cur_nzcv: Option<Nzcv>,
+    lazy_clear: bool,
 ) -> bool {
+    if lazy_clear {
+        return false;
+    }
     if let Some(cf) = cf_known {
         a.ldr_uimm(T3, 17, off::RFLAGS, 64);
         if cf {
@@ -3881,7 +4005,7 @@ fn emit_alu(
                 emit_flush_lazy(a);
                 clobbered_nzcv = true;
             } else {
-                clobbered_nzcv = emit_update_cf_for_incdec(a, cf_known, cur_nzcv);
+                clobbered_nzcv = emit_update_cf_for_incdec(a, cf_known, cur_nzcv, ctx.lazy_clear);
             }
         }
         let addr = if mem_dest || i.op1_kind() == OpKind::Memory {
@@ -4012,7 +4136,7 @@ fn emit_alu(
             }
             if mask != 0 {
                 if defer_mem_cf {
-                    clobbered_nzcv = emit_update_cf_for_incdec(a, cf_known, cur_nzcv);
+                    clobbered_nzcv = emit_update_cf_for_incdec(a, cf_known, cur_nzcv, ctx.lazy_clear);
                 }
                 match m {
                     And | Or | Xor | Test => emit_store_lazy_logic(a, w, res),
@@ -4233,10 +4357,10 @@ fn emit_alu(
     let defer_mem_cf = flush_incdec && mem_dest;
     let mut clobbered_nzcv = false;
     if flush_incdec && !defer_mem_cf {
-        clobbered_nzcv = emit_update_cf_for_incdec(a, cf_known, cur_nzcv);
+        clobbered_nzcv = emit_update_cf_for_incdec(a, cf_known, cur_nzcv, ctx.lazy_clear);
     }
     let ord = is_ordered_mem(i, ctx);
-    let addr = if mem_dest || mem_src {
+    let addr = if mem_dest || (mem_src && ctx.fwd_rhs_reg.is_none()) {
         Some(mem_addr(a, i, w, ctx))
     } else {
         None
@@ -4326,7 +4450,7 @@ fn emit_alu(
                     emit_store(a, dest, addr.unwrap(), w, ord, ctx);
                 }
                 if defer_mem_cf {
-                    clobbered_nzcv = emit_update_cf_for_incdec(a, cf_known, cur_nzcv);
+                    clobbered_nzcv = emit_update_cf_for_incdec(a, cf_known, cur_nzcv, ctx.lazy_clear);
                     if set {
                         if eff_sub {
                             a.sub_imm(ZR, l, im, sh12, w, true);
@@ -4438,8 +4562,12 @@ fn emit_alu(
             (l, T1)
         }
     } else if mem_src {
-        emit_load(a, T1, addr.unwrap(), w, ord, ctx);
-        (l, T1)
+        if let Some(fwd) = ctx.fwd_rhs_reg {
+            (l, fwd)
+        } else {
+            emit_load(a, T1, addr.unwrap(), w, ord, ctx);
+            (l, T1)
+        }
     } else {
         (l, gpr(i.op1_register()))
     };
@@ -4668,16 +4796,18 @@ fn emit_adc_sbb(
     {
         a.set(T2, if st.sub { LO } else { HS });
     } else {
-        if mem_dest || mem_src {
-            emit_flush_lazy(a);
-        } else {
-            emit_flush_lazy_cf(a);
+        if !ctx.lazy_clear {
+            if mem_dest || mem_src {
+                emit_flush_lazy(a);
+            } else {
+                emit_flush_lazy_cf(a);
+            }
         }
         a.ldr_uimm(T2, 17, off::RFLAGS, 64);
         a.bit(T2, T2, 0);
     }
     let ord = is_ordered_mem(i, ctx);
-    let addr = if mem_dest || mem_src {
+    let addr = if mem_dest || (mem_src && ctx.fwd_rhs_reg.is_none()) {
         Some(mem_addr(a, i, w, ctx))
     } else {
         None
@@ -4750,39 +4880,54 @@ fn emit_shift(a: &mut Asm, i: &I, w: u32, mask: u32, live_out: u32, ctx: EmitCtx
                     a.ror_imm(r, r, ror_k, w);
                     r
                 };
+                let need_of = (mask & F::OF) != 0;
                 if m == Rol {
-                    a.bits(T1, val, w - 1, 1);
                     a.bits(T0, val, 0, 1); // CF
-                    a.xor(T1, T1, T0); // OF
+                    if need_of {
+                        a.bits(T1, val, w - 1, 1);
+                        a.xor(T1, T1, T0); // OF
+                    }
                 } else {
-                    a.bits(T1, val, w - 2, 1);
                     a.bits(T0, val, w - 1, 1); // CF
-                    a.xor(T1, T1, T0); // OF
+                    if need_of {
+                        a.bits(T1, val, w - 2, 1);
+                        a.xor(T1, T1, T0); // OF
+                    }
                 }
                 if need_other {
-                    // Patch CF/OF override bits [63:60] = [1, 0(both), CF, OF] directly into lazy_op!
+                    // Patch CF/OF override bits [63:60] directly into lazy_op!
                     a.ldur(T2, 16, lazy_flags::OP_OFF, 64);
                     let is_canon = a.cbz(T2, 64);
-                    a.emit(0xb241_0129); // orr x9, x9, #(1 << 63)
-                    a.insert(T2, ZR, 62, 1); // cf_only = 0 (override both CF and OF)
-                    a.insert(T2, T0, 61, 1); // CF
-                    a.insert(T2, T1, 60, 1); // OF
+                    if need_of {
+                        a.emit(0xb241_0129); // orr x9, x9, #(1 << 63)
+                        a.insert(T2, ZR, 62, 1); // cf_only = 0 (override both CF and OF)
+                        a.insert(T2, T0, 61, 1); // CF
+                        a.insert(T2, T1, 60, 1); // OF
+                    } else {
+                        a.emit(0xb242_0529); // orr x9, x9, #(3 << 62) (ovr_en=1, cf_only=1)
+                        a.insert(T2, T0, 61, 1); // CF
+                    }
                     a.stur(T2, 16, lazy_flags::OP_OFF, 64);
                     let done = a.b_uncond();
                     a.patch(is_canon);
                     a.ldr_uimm(T2, 17, off::RFLAGS, 64);
                     a.insert(T2, T0, 0, 1);
-                    a.insert(T2, T1, 11, 1);
+                    if need_of {
+                        a.insert(T2, T1, 11, 1);
+                    }
                     a.str_uimm(T2, 17, off::RFLAGS, 64);
                     a.patch(done);
+                    return Outcome::clobber();
                 } else {
                     emit_clear_lazy(a);
                     a.ldr_uimm(T2, 17, off::RFLAGS, 64);
                     a.insert(T2, T0, 0, 1);
-                    a.insert(T2, T1, 11, 1);
+                    if need_of {
+                        a.insert(T2, T1, 11, 1);
+                    }
                     a.str_uimm(T2, 17, off::RFLAGS, 64);
+                    return Outcome::clobber().with_lazy_cleared();
                 }
-                return Outcome::clobber();
             } else {
                 // Variable CL rotate: count == 0 preserves all flags (including lazy_op).
                 let sf = u32::from(w == 64) << 31;
@@ -4914,10 +5059,8 @@ fn emit_shift(a: &mut Asm, i: &I, w: u32, mask: u32, live_out: u32, ctx: EmitCtx
                 _ => unreachable!(),
             }
         }
-        a.imm(T1, k as u64);
-        a.imm(T2, op_code);
-        a.stur(T2, 16, lazy_flags::OP_OFF, 64);
-        a.stp_off(T0, T1, 16, lazy_flags::LHS_OFF);
+        a.imm(T2, ((k as u64) << 7) | op_code | lazy_flags::IMM_FLAG);
+        a.stp_off(T2, T0, 16, lazy_flags::OP_OFF);
         return Outcome::keep();
     }
     // 8/16-bit shifts with dead flags: handle immediate count cleanly.
@@ -4930,6 +5073,16 @@ fn emit_shift(a: &mut Asm, i: &I, w: u32, mask: u32, live_out: u32, ctx: EmitCtx
         }
         let ord = is_ordered_mem(i, ctx);
         let mem_dest = i.op0_kind() == OpKind::Memory;
+        if !mem_dest && m == Shr && k > 0 && k < w && !is_high_byte(i.op0_register()) {
+            let zbit = 1u16 << i.op0_register().full_register().number();
+            let hi_zero = (w == 8 && (ctx.zext_hi56_zero & zbit) != 0)
+                || (w == 16 && (ctx.zext_hi48_zero & zbit) != 0);
+            if hi_zero {
+                let d = gpr(i.op0_register());
+                a.lsr_imm(d, d, k, 32); // 1-insn `lsr wd, wd, #k` (preserves zero upper bits!)
+                return Outcome::keep();
+            }
+        }
         let addr = if mem_dest {
             Some(mem_addr(a, i, w, ctx))
         } else {
@@ -5087,7 +5240,7 @@ fn emit_mul(a: &mut Asm, i: &I, w: u32, mask: u32, _live_out: u32, ctx: EmitCtx)
         a.insert(T2, T1, 0, 1);
         a.insert(T2, T1, 11, 1);
         a.str_uimm(T2, 17, off::RFLAGS, 64);
-        return Outcome::clobber();
+        return Outcome::clobber().with_lazy_cleared();
     }
     // 2-op or 3-op IMUL: dst = op(n-2) * op(n-1)
     let dst = gpr(i.op0_register());
@@ -5638,12 +5791,16 @@ fn emit_simd_fast(
                     && (ctx.aligned16_mask & (1u16 << i.memory_base().full_register().number())) != 0);
             match (i.op0_kind(), i.op1_kind()) {
                 (OpKind::Register, OpKind::Register) => {
-                    let s = load_xmm(a, i, 1, 128, 14, ctx).unwrap();
                     if let Some(d) = xmm_host(i.op0_register(), ctx.xmm_remap) {
-                        if d != s {
-                            a.emit(0x4ea01c00 | (s << 16) | (s << 5) | d);
+                        if let Some(s) = xmm_host(i.op1_register(), ctx.xmm_remap) {
+                            if d != s {
+                                a.emit(0x4ea01c00 | (s << 16) | (s << 5) | d);
+                            }
+                        } else {
+                            a.vldr_uimm(d, 17, off::xmm(i.op1_register().number()), 128);
                         }
                     } else {
+                        let s = load_xmm(a, i, 1, 128, 14, ctx).unwrap();
                         a.vstr_uimm(s, 17, off::xmm(i.op0_register().number()), 128);
                     }
                     Outcome::keep()
@@ -5660,11 +5817,7 @@ fn emit_simd_fast(
                         emit_vload(a, 14, addr, 128, ord, ctx);
                         a.vstr_uimm(14, 17, off::xmm(i.op0_register().number()), 128);
                     }
-                    if check_align {
-                        Outcome::clobber()
-                    } else {
-                        Outcome::keep()
-                    }
+                    Outcome::keep()
                 }
                 (OpKind::Memory, OpKind::Register) => {
                     let addr = mem_addr(a, i, 128, ctx);
@@ -5673,11 +5826,7 @@ fn emit_simd_fast(
                     }
                     let s = load_xmm(a, i, 1, 128, 14, ctx).unwrap();
                     emit_vstore(a, s, addr, 128, is_ordered_mem(i, ctx), ctx);
-                    if check_align {
-                        Outcome::clobber()
-                    } else {
-                        Outcome::keep()
-                    }
+                    Outcome::keep()
                 }
                 _ => Outcome::UNHANDLED,
             }
@@ -5798,9 +5947,12 @@ fn emit_simd_fast(
             {
                 let src_num = i.op1_register().number();
                 let idx = (imm & 3) as usize;
-                a.vldr_uimm(14, 17, off::xmm(dst_num) + idx * 4, 32);
+                let same_val = src_num == dst_num
+                    || ctx.xmm_alias[dst_num] == src_num as u8
+                    || ctx.xmm_alias[src_num] == dst_num as u8;
+                a.vldr_uimm(14, 17, off::xmm(if same_val { src_num } else { dst_num }) + idx * 4, 32);
                 a.emit(0x4e04_0400 | (14 << 5) | 14); // dup v14.4s, v14.s[0]
-                if src_num != dst_num {
+                if !same_val {
                     a.vldr_uimm(15, 17, off::xmm(src_num) + idx * 4, 32);
                     a.emit(0x4e04_0400 | (15 << 5) | 15); // dup v15.4s, v15.s[0]
                     a.emit(0x6e18_0400 | (15 << 5) | 14); // mov v14.d[1], v15.d[0]
@@ -6269,12 +6421,12 @@ fn emit_simd_fast(
                 return Outcome::UNHANDLED;
             };
             let d = gpr(i.op0_register());
+            // Narrow 4×u32 sign bits into 4×u16 lanes of d14 -> ONE single FP->GPR transfer!
             a.emit(0x6f21_0400 | (s << 5) | 14); // ushr v14.4s, vs.4s, #31
+            a.emit(0x0e61_29ce); // xtn v14.4h, v14.4s
             a.emit(0x9e66_01c6); // fmov x6, d14
-            a.emit(0x4e18_3dc7); // mov x7, v14.d[1]
-            a.emit(0xaa46_7cc6); // orr x6, x6, x6, lsr #31
-            a.emit(0xaa47_7ce7); // orr x7, x7, x7, lsr #31
-            a.emit(0x331e_04e6); // bfi w6, w7, #2, #2
+            a.emit(0xaa46_3cc6); // orr x6, x6, x6, lsr #15
+            a.emit(0xaa46_78c6); // orr x6, x6, x6, lsr #30
             a.emit(0x1200_0cc0 | d); // and w_d, w6, #0xf
             Outcome::keep()
         }
@@ -6302,7 +6454,8 @@ fn emit_simd_fast(
                 return Outcome::UNHANDLED;
             };
             let is_sqrt = matches!(m, Sqrtss | Sqrtsd);
-            let skip_nan = ctx.spec_fp
+            let skip_nan = ctx.fast_fp
+                || ctx.spec_fp
                 || (ctx.nan_payload_live & (1u16 << dst_num)) == 0
                 || (matches!(m, Addss | Mulss | Addsd | Mulsd)
                     && i.op1_kind() == OpKind::Register
@@ -6388,7 +6541,8 @@ fn emit_simd_fast(
             let is_f64 = matches!(m, Addpd | Subpd | Mulpd | Divpd | Sqrtpd);
             let ty = u32::from(is_f64) << 22;
             let is_sqrt = matches!(m, Sqrtps | Sqrtpd);
-            let skip_nan = ctx.spec_fp
+            let skip_nan = ctx.fast_fp
+                || ctx.spec_fp
                 || (ctx.nan_payload_live & (1u16 << dst_num)) == 0
                 || (matches!(m, Addps | Mulps | Addpd | Mulpd)
                     && i.op1_kind() == OpKind::Register
@@ -6809,15 +6963,25 @@ fn emit_simd_fast(
             };
             let out_v = dst_host.unwrap_or(14);
             let pred = i.immediate8() & 7;
+            let same_src = d == s
+                || (i.op1_kind() == OpKind::Register
+                    && i.op1_register().is_xmm()
+                    && (ctx.xmm_alias[dst_num] == i.op1_register().number() as u8
+                        || ctx.xmm_alias[i.op1_register().number()] == dst_num as u8));
             match pred {
                 0 => a.emit(0x4e20_e400 | ty | (s << 16) | (d << 5) | out_v), // fcmeq
                 1 => a.emit(0x6ea0_e400 | ty | (d << 16) | (s << 5) | out_v), // fcmgt s, d
                 2 => a.emit(0x6e20_e400 | ty | (d << 16) | (s << 5) | out_v), // fcmge s, d
                 3 => {
-                    a.emit(0x4e20_e400 | ty | (d << 16) | (d << 5) | 14);
-                    a.emit(0x4e20_e400 | ty | (s << 16) | (s << 5) | 15);
-                    a.emit(0x4e20_1c00 | (15 << 16) | (14 << 5) | out_v);
-                    a.emit(0x6e20_5800 | (out_v << 5) | out_v);
+                    if same_src {
+                        a.emit(0x4e20_e400 | ty | (s << 16) | (s << 5) | out_v);
+                        a.emit(0x6e20_5800 | (out_v << 5) | out_v);
+                    } else {
+                        a.emit(0x4e20_e400 | ty | (d << 16) | (d << 5) | 14);
+                        a.emit(0x4e20_e400 | ty | (s << 16) | (s << 5) | 15);
+                        a.emit(0x4e20_1c00 | (15 << 16) | (14 << 5) | out_v);
+                        a.emit(0x6e20_5800 | (out_v << 5) | out_v);
+                    }
                 }
                 4 => {
                     a.emit(0x4e20_e400 | ty | (s << 16) | (d << 5) | out_v);
@@ -6832,9 +6996,13 @@ fn emit_simd_fast(
                     a.emit(0x6e20_5800 | (out_v << 5) | out_v);
                 }
                 _ => {
-                    a.emit(0x4e20_e400 | ty | (d << 16) | (d << 5) | 14);
-                    a.emit(0x4e20_e400 | ty | (s << 16) | (s << 5) | 15);
-                    a.emit(0x4e20_1c00 | (15 << 16) | (14 << 5) | out_v);
+                    if same_src {
+                        a.emit(0x4e20_e400 | ty | (s << 16) | (s << 5) | out_v);
+                    } else {
+                        a.emit(0x4e20_e400 | ty | (d << 16) | (d << 5) | 14);
+                        a.emit(0x4e20_e400 | ty | (s << 16) | (s << 5) | 15);
+                        a.emit(0x4e20_1c00 | (15 << 16) | (14 << 5) | out_v);
+                    }
                 }
             }
             if dst_host.is_none() {
@@ -6975,8 +7143,8 @@ fn emit_align16_check(
             T0
         }
     };
-    a.emit(0xf2400c00 | (reg << 5) | ZR); // tst reg, #15
-    cold_traps.push((a.branch(NE), i.ip()));
+    a.emit(0x1200_0c00 | (reg << 5) | T2); // and w9, w_reg, #15 (preserves NZCV!)
+    cold_traps.push((a.cbnz(T2, 32), i.ip()));
 }
 
 fn emit_btx(a: &mut Asm, i: &I, w: u32, mask: u32, need_nzcv: bool) -> Outcome {

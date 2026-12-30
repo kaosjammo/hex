@@ -541,8 +541,10 @@ pub mod lazy_flags {
     pub const KIND_SUB: u64 = 3;
     pub const KIND_INC: u64 = 4;
     pub const KIND_DEC: u64 = 5;
-    /// Bit 5 set => packed 10-bit immediate in bits [15:6], op in bits [4:0] (Add/Sub 8..64).
+    /// Bit 5 set => packed immediate in bits [59:7], sign in bit 6, op in bits [4:0].
     pub const IMM_FLAG: u64 = 32;
+    /// Bit 6 set (with `IMM_FLAG`) => negate the packed magnitude in bits [59:7].
+    pub const IMM_NEG_FLAG: u64 = 64;
     /// Direct shift lazy-flag ops (32/64-bit, immediate count `1 <= rhs < width`).
     pub const OP_SHL32: u64 = 24;
     pub const OP_SHL64: u64 = 25;
@@ -563,12 +565,19 @@ pub mod lazy_flags {
         (kind << 2) | sc
     }
 
-    /// Encode `Add`/`Sub` with a small immediate `0 <= imm < 1024` into a single 16-bit
-    /// `MOVZ` word (`(imm << 6) | encode(kind, width) | IMM_FLAG`), cutting runtime lazy
-    /// flag emission to 2 instructions and 1 `STP` store.
+    /// Encode `Add`/`Sub` with a non-negative immediate `0 <= imm < (1 << 25)` into `lazy_op`
+    /// (`(imm << 7) | encode(kind, width) | IMM_FLAG`), cutting runtime lazy flag
+    /// emission to 2-3 instructions and 1 `STP` store (without touching `T1`).
     #[inline]
     pub const fn encode_imm(kind: u64, width: u32, imm: u64) -> u64 {
-        (imm << 6) | encode(kind, width) | IMM_FLAG
+        (imm << 7) | encode(kind, width) | IMM_FLAG
+    }
+
+    /// Encode `Add`/`Sub` with a negative immediate `-abs_imm` (`1 <= abs_imm < (1 << 25)`)
+    /// into `lazy_op` (`(abs_imm << 7) | encode(kind, width) | IMM_FLAG | IMM_NEG_FLAG`).
+    #[inline]
+    pub const fn encode_neg_imm(kind: u64, width: u32, abs_imm: u64) -> u64 {
+        (abs_imm << 7) | encode(kind, width) | IMM_FLAG | IMM_NEG_FLAG
     }
 
     pub fn reconstruct(base_rflags: u64, op: u64, lhs: u64, rhs: u64) -> u64 {
@@ -579,7 +588,7 @@ pub mod lazy_flags {
         let ovr_cf_only = ((op >> 62) & 1) != 0;
         let ovr_cf = (op >> 61) & 1;
         let ovr_of = (op >> 60) & 1;
-        let mut flags = reconstruct_inner(base_rflags, op & 0xffff, lhs, rhs);
+        let mut flags = reconstruct_inner(base_rflags, op & 0x0fff_ffff_ffff_ffff, lhs, rhs);
         if ovr_en {
             flags = (flags & !rflags::CF) | (ovr_cf * rflags::CF);
             if !ovr_cf_only {
@@ -594,7 +603,13 @@ pub mod lazy_flags {
             return base_rflags;
         }
         let (op, rhs) = if (op & IMM_FLAG) != 0 {
-            (op & 31, op >> 6)
+            let mag = op >> 7;
+            let v = if (op & IMM_NEG_FLAG) != 0 {
+                mag.wrapping_neg()
+            } else {
+                mag
+            };
+            (op & 31, v)
         } else {
             (op, rhs)
         };
