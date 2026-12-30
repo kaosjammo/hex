@@ -3037,6 +3037,7 @@ fn analyze_private_frame_loop(
         let m = i.mnemonic();
         if t.target_idx[k].is_some()
             || t.fall_idx[k] != Some(k + 1)
+            || i.flow_control() != iced_x86::FlowControl::Next
             || publish_alt[k]
             || rsp_escaped[k]
             || t.leaf_entry_push[k].is_some()
@@ -3565,6 +3566,7 @@ fn analyze_private_frame_gpr_loop(
         let m = i.mnemonic();
         if t.target_idx[k].is_some()
             || t.fall_idx[k] != Some(k + 1)
+            || i.flow_control() != iced_x86::FlowControl::Next
             || publish_alt[k]
             || rsp_escaped[k]
             || t.leaf_entry_push[k].is_some()
@@ -5607,6 +5609,11 @@ pub fn compile_trace_into_scratch(
         let mut pfl_steady_head: usize = 0;
         let mut pf_gpr_load_head: usize = 0;
         let mut pf_gpr_enter_branches = StackVec::<usize, 4>::new();
+        let mut pf_gpr_phase1_fp_nans: usize = usize::MAX;
+        let mut pf_gpr_phase1_fp_cmps: usize = usize::MAX;
+        let mut pf_gpr_phase1_fp_cvts: usize = usize::MAX;
+        let mut pf_gpr_phase1_fp_daz: usize = usize::MAX;
+        let mut pf_gpr_phase1_divs: usize = usize::MAX;
         let mut retry_no_pf_gpr = false;
         let mut pfl_saved_guest_len: usize = 0;
         let mut pfl_saved_guest_ranges: usize = 0;
@@ -5629,7 +5636,6 @@ pub fn compile_trace_into_scratch(
             let s_reg = slot.s_reg as u32;
             let sf = u32::from(slot.width == 64) << 31;
             let start = a.pos();
-            offsets[k] = start;
             let m = i.mnemonic();
             if m == Mov {
                 if i.op0_kind() == OpKind::Memory {
@@ -5648,6 +5654,8 @@ pub fn compile_trace_into_scratch(
                     }
                     aligned16_mask &= !(1u16 << i.op0_register().full_register().number());
                     update_zext(&mut zext, i);
+                    kill_ea_reg(&mut ea_cache, &mut ea_extra, dst);
+                    mem_cache.update(i, false, false, false, &zext);
                 }
             } else {
                 let opc = match m {
@@ -5666,6 +5674,8 @@ pub fn compile_trace_into_scratch(
                     a.op(sf | opc, dst, dst, s_reg);
                     aligned16_mask &= !(1u16 << i.op0_register().full_register().number());
                     update_zext(&mut zext, i);
+                    kill_ea_reg(&mut ea_cache, &mut ea_extra, dst);
+                    mem_cache.update(i, false, false, false, &zext);
                 }
                 cur_nzcv = None;
                 lazy_clear = false;
@@ -5784,7 +5794,9 @@ pub fn compile_trace_into_scratch(
             zext = [0u8; 16];
             aligned16_mask = 0;
         }
-        offsets[k] = a.pos();
+        if pfl_phase == 0 {
+            offsets[k] = a.pos();
+        }
         let is_ro_load = ro_load[k];
         let is_priv_stack = !rsp_escaped[k] && is_rsp_private_mem(i);
         let order_this = !no_tso && !is_ro_load && !is_priv_stack && !addr_dep_elided[k];
@@ -8039,7 +8051,12 @@ pub fn compile_trace_into_scratch(
                     .iter()
                     .any(|s| arm64_may_write_gpr(w, s.s_reg as u32))
             }) || cold_traps.len() > pfl_phase1_traps
-                || cold_daz_exits.len() > pfl_phase1_daz)
+                || cold_daz_exits.len() > pfl_phase1_daz
+                || cold_fp_nans.len() > pf_gpr_phase1_fp_nans
+                || cold_fp_cmps.len() > pf_gpr_phase1_fp_cmps
+                || cold_fp_cvts.len() > pf_gpr_phase1_fp_cvts
+                || cold_fp_daz.len() > pf_gpr_phase1_fp_daz
+                || cold_divs.len() > pf_gpr_phase1_divs)
         {
             retry_no_pf_gpr = true;
             break;
@@ -8136,6 +8153,11 @@ pub fn compile_trace_into_scratch(
             pfl_saved_guest_ranges = guest_ranges.len();
             pfl_phase1_traps = cold_traps.len();
             pfl_phase1_daz = cold_daz_exits.len();
+            pf_gpr_phase1_fp_nans = cold_fp_nans.len();
+            pf_gpr_phase1_fp_cmps = cold_fp_cmps.len();
+            pf_gpr_phase1_fp_cvts = cold_fp_cvts.len();
+            pf_gpr_phase1_fp_daz = cold_fp_daz.len();
+            pf_gpr_phase1_divs = cold_divs.len();
             pf_gpr_load_head = a.pos();
             for s in pg.slots.as_slice() {
                 a.ldr_uimm(s.s_reg as u32, 15, s.disp as usize, s.width as u32);

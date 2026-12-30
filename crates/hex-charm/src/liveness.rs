@@ -169,6 +169,7 @@ fn clobbers_gpr(i: &I, reg: u8) -> bool {
         ),
         Cmpxchg | Lahf | Xlatb => r == hex_state::RAX,
         Cmpxchg8b | Cmpxchg16b => matches!(r, hex_state::RAX | hex_state::RDX),
+        Pcmpestri | Pcmpistri | Vpcmpestri | Vpcmpistri => r == hex_state::RCX,
         Loop | Loope | Loopne => r == hex_state::RCX,
         _ => false,
     }
@@ -1033,6 +1034,10 @@ pub(crate) fn analyse_v2(
                         t.target_idx[p].is_some_and(|d| d > k && d <= max_back)
                             || t.fall_idx[p].is_some_and(|d| d > k && d <= max_back)
                     })
+                    && !(max_back + 1..n).any(|p| {
+                        t.target_idx[p].is_some_and(|d| d > k && d <= max_back)
+                            || t.fall_idx[p].is_some_and(|d| d > k && d <= max_back)
+                    })
                     && !(k..=max_back).any(|j| {
                         matches!(
                             t.insns[j].mnemonic(),
@@ -1058,7 +1063,9 @@ pub(crate) fn analyse_v2(
                         }
                     }
                     if preserved_mask != 0 {
-                        for p in &mut span_pinned[k..=max_back] {
+                        // Pin `1..=max_back` so no internal `alt_entry` in `1..k` can bypass
+                        // the dominating pre-loop span proof!
+                        for p in &mut span_pinned[1..=max_back] {
                             *p = true;
                         }
                     }

@@ -1571,3 +1571,246 @@ fn v2_wave4_shifts_fpcmp_alu8_and_pf_gpr_loop() {
         &b6.code[p1_target..=p1_bne]
     );
 }
+
+#[test]
+fn v2_wave4_review_regression_guards() {
+    let st_cfg = CharmConfig {
+        dead_flags: true,
+        trace_fusion: true,
+        single_thread: true,
+        escape_tso: true,
+        daz_active: false,
+        fp_exact: false,
+        strict_fp_nan: false,
+        ..CharmConfig::default()
+    };
+    let count_bne = |code: &[u32]| -> usize {
+        code.iter()
+            .filter(|&&w| (w & 0xff00_001f) == 0x5400_0001)
+            .count()
+    };
+
+    // Bug 1a: External conditional side-exit (`je +0x40`) inside `PrivateFrameGprLoop` `head..tail`
+    // must disqualify promotion (otherwise dirty promoted slots are lost on side-exit!).
+    let mut gpr_side_exit = [
+        0x89, 0x44, 0x24, 0x20, // mov [rsp+0x20], eax
+        0x89, 0x5c, 0x24, 0x30, // mov [rsp+0x30], ebx
+        // head (offset 8):
+        0x89, 0x44, 0x24, 0x24, // mov [rsp+0x24], eax
+        0x01, 0x5c, 0x24, 0x24, // add [rsp+0x24], ebx
+        0x85, 0xc0, // test eax, eax
+        0x74, 0x40, // je +0x40 (external side-exit!)
+        0x8b, 0x4c, 0x24, 0x28, // mov ecx, [rsp+0x28]
+        0x89, 0x4c, 0x24, 0x28, // mov [rsp+0x28], ecx
+        0x33, 0x44, 0x24, 0x24, // xor eax, [rsp+0x24]
+        0x8b, 0x5c, 0x24, 0x28, // mov ebx, [rsp+0x28]
+        0xff, 0xca, // dec edx
+        0x75, 0x00, // jne head (patched below)
+        0x31, 0xc0, // xor eax, eax
+        0xc3,
+    ];
+    let jne_idx = gpr_side_exit.len() - 4;
+    gpr_side_exit[jne_idx] = ((8isize - (jne_idx as isize + 1)) as i8) as u8;
+    let b1a = v2::compile_block(
+        0x1000,
+        &gpr_side_exit,
+        CharmConfig {
+            max_trace_blocks: 2,
+            ..st_cfg
+        },
+        false,
+    );
+    assert_eq!(
+        count_bne(&b1a.code),
+        1,
+        "side-exit Jcc inside head..tail must disqualify PrivateFrameGprLoop: {:x?}",
+        b1a.code
+    );
+
+    // Bug 1b: External conditional side-exit inside XMM `PrivateFrameLoop` must also disqualify PFL.
+    let mut xmm_side_exit = [
+        0x0f, 0x29, 0x44, 0x24, 0x20, // movaps [rsp+0x20], xmm0
+        0x0f, 0x29, 0x4c, 0x24, 0x30, // movaps [rsp+0x30], xmm1
+        0x0f, 0x29, 0x54, 0x24, 0x40, // movaps [rsp+0x40], xmm2
+        0x0f, 0x29, 0x5c, 0x24, 0x50, // movaps [rsp+0x50], xmm3
+        0x85, 0xc0, // test eax, eax
+        0x74, 0x40, // je +0x40 (external side-exit!)
+        0x41, 0xff, 0xc1, // inc r9d
+        0x41, 0x83, 0xf9, 0x08, // cmp r9d, 8
+        0x75, 0x00, // jne 0x1000 (patched below)
+    ];
+    let xlen = xmm_side_exit.len();
+    xmm_side_exit[xlen - 1] = (-(xlen as i8)) as u8;
+    let b1b = v2::compile_block(0x1000, &xmm_side_exit, st_cfg, false);
+    assert!(
+        count_bne(&b1b.code) <= 1,
+        "side-exit Jcc inside body must disqualify PrivateFrameLoop: {:x?}",
+        b1b.code
+    );
+
+    // Bug 2: Pre-loop branch targeting `Some(pg.head)` (`test edi, edi; je head; lea rax, [rax+1]; head: ...`)
+    // MUST land at Phase 0 (`offsets[pg.head]`), NEVER at Phase 1 (`pfl_steady_head`)!
+    let mut preloop_br = [
+        0x85, 0xff, // 0: test edi, edi (2)
+        0x74, 0x04, // 2: je +4 -> offset 8 (head!) (2)
+        0x48, 0x8d, 0x40, 0x01, // 4: lea rax, [rax+1] (4)
+        // head (offset 8):
+        0x83, 0xc6, 0x01, // add esi, 1 (kills incoming flags at join; covered by FlagOp::Add!)
+        0x89, 0x44, 0x24, 0x24, // mov [rsp+0x24], eax (#1)
+        0x8b, 0x4c, 0x24, 0x28, // mov ecx, [rsp+0x28] (#2)
+        0x89, 0x4c, 0x24, 0x28, // mov [rsp+0x28], ecx (#3)
+        0x8b, 0x44, 0x24, 0x24, // mov eax, [rsp+0x24] (#4)
+        0x89, 0x5c, 0x24, 0x24, // mov [rsp+0x24], ebx (#5)
+        0x8b, 0x5c, 0x24, 0x28, // mov ebx, [rsp+0x28] (#6)
+        0xff, 0xca, // dec edx
+        0x75, 0x00, // jne head (offset 8, patched below)
+        0x31, 0xc0, // xor eax, eax (outside trace via max_trace_blocks=2)
+        0xc3,
+    ];
+    let jne2 = preloop_br.len() - 4;
+    preloop_br[jne2] = ((8isize - (jne2 as isize + 1)) as i8) as u8;
+    let b2 = v2::compile_block(
+        0x1000,
+        &preloop_br,
+        CharmConfig {
+            max_trace_blocks: 2,
+            ..st_cfg
+        },
+        false,
+    );
+    let bne2: Vec<usize> = b2
+        .code
+        .iter()
+        .enumerate()
+        .filter_map(|(idx, &w)| ((w & 0xff00_001f) == 0x5400_0001).then_some(idx))
+        .collect();
+    assert_eq!(bne2.len(), 2, "expected PrivateFrameGprLoop to activate: {:x?}", b2.code);
+    // Find pre-loop `cbz w26, #imm` (`test edi, edi; je head`) or `b.eq #imm` and verify its target
+    // is BEFORE Phase 0's `b.ne` (`bne2[0]`), NOT Phase 1!
+    let pre_br = b2
+        .code
+        .iter()
+        .enumerate()
+        .take(bne2[0])
+        .find(|&(_, &w)| (w & 0xff00_001f) == 0x3400_001a || (w & 0xff00_001f) == 0x5400_0000);
+    let (br_idx, br_word) = pre_br.expect("expected pre-loop cbz/b.eq to head");
+    let br_imm = ((((br_word >> 5) & 0x7ffff) as i32) << 13) >> 13;
+    let br_target = (br_idx as isize + br_imm as isize) as usize;
+    assert!(
+        br_target < bne2[0],
+        "pre-loop branch to head must target Phase 0 (< {}), not Phase 1 (got {}): {:x?}",
+        bne2[0],
+        br_target,
+        b2.code
+    );
+
+    // Bug 3: `addss xmm0, xmm1` with `strict_fp_nan: true` emits a `cold_fp_nans` stub clobbering
+    // scratch GPRs -> Phase 1 post-emit guard must trigger `retry_no_pf_gpr` cleanly!
+    let mut fp_nan_loop = [
+        0x89, 0x44, 0x24, 0x20, // mov [rsp+0x20], eax
+        0x89, 0x5c, 0x24, 0x30, // mov [rsp+0x30], ebx
+        // head (offset 8):
+        0x89, 0x44, 0x24, 0x24, // mov [rsp+0x24], eax
+        0x01, 0x5c, 0x24, 0x24, // add [rsp+0x24], ebx
+        0x8b, 0x4c, 0x24, 0x28, // mov ecx, [rsp+0x28]
+        0xf3, 0x0f, 0x58, 0xc1, // addss xmm0, xmm1 (emits cold_fp_nans under strict_fp_nan!)
+        0x89, 0x4c, 0x24, 0x28, // mov [rsp+0x28], ecx
+        0x33, 0x44, 0x24, 0x24, // xor eax, [rsp+0x24]
+        0x8b, 0x5c, 0x24, 0x28, // mov ebx, [rsp+0x28]
+        0xff, 0xca, // dec edx
+        0x75, 0x00, // jne head (patched below)
+        0x31, 0xc0, // xor eax, eax
+        0xc3,
+    ];
+    let jne3 = fp_nan_loop.len() - 4;
+    fp_nan_loop[jne3] = ((8isize - (jne3 as isize + 1)) as i8) as u8;
+    let b3 = v2::compile_block(
+        0x1000,
+        &fp_nan_loop,
+        CharmConfig {
+            strict_fp_nan: true,
+            max_trace_blocks: 1,
+            ..st_cfg
+        },
+        false,
+    );
+    assert_eq!(
+        count_bne(&b3.code),
+        1,
+        "cold_fp_nans inside Phase 1 must trigger retry_no_pf_gpr: {:x?}",
+        b3.code
+    );
+
+    // Bug 4: Dominated-loop Page-Span must NOT preserve `w_span[RSP]` when a block AFTER `max_back`
+    // clobbers `RSP` and jumps back into `(k+1)..=max_back`!
+    let back_entry_after_loop = [
+        0x89, 0x44, 0x24, 0x20, // 0: mov [rsp+0x20], eax (4)
+        0x89, 0x5c, 0x24, 0x30, // 4: mov [rsp+0x30], ebx (4)
+        // k (offset 8):
+        0x89, 0x44, 0x24, 0x24, // 8: mov [rsp+0x24], eax (4)
+        // inner (offset 12):
+        0x83, 0xc0, 0x01, // 12: add eax, 1 (3)
+        0xff, 0xca, // 15: dec edx (2)
+        0x75, 0xf5, // 17: jne offset 8 (-11 = 0xf5) (2)
+        // after max_back (offset 19):
+        0x48, 0x81, 0xec, 0x00, 0x20, 0x00, 0x00, // 19: sub rsp, 0x2000 (7)
+        0xff, 0xce, // 26: dec esi (2)
+        0x75, 0xec, // 28: jne offset 12 (12 - 30 = -18 = 0xee? wait: 12-30=-18=0xee!)
+        0x31, 0xc0, // 30: xor eax, eax
+        0xc3,
+    ];
+    let mut back_entry_code = back_entry_after_loop;
+    back_entry_code[29] = ((12isize - 30isize) as i8) as u8;
+    let b4 = v2::compile_block(0x1000, &back_entry_code, st_cfg, false);
+    // Because `mov [rsp+0x24], eax` can fault after `sub rsp, 0x2000`, `dec edx` MUST preserve
+    // or publish lazy flags (`mov x9, #22` = 0xd280_02c9) before `jne`!
+    assert!(
+        b4.code.contains(&0xd280_02c9),
+        "back-entry from >max_back must block loop Page-Span preservation (expected lazy dec): {:x?}",
+        b4.code
+    );
+
+    // Bug 5: Dominated-loop Page-Span must pin `1..=max_back` so an internal `alt_entry` in `1..k`
+    // (`xor eax, eax` after a side-exit `je`) is NOT published bypassing `0..m`'s span proof!
+    let alt_bypass_code = [
+        0x89, 0x41, 0x20, // 0: mov [rcx+0x20], eax (3)
+        0x89, 0x59, 0x30, // 3: mov [rcx+0x30], ebx (3) -> w_span[RCX] = [0x20, 0x34)
+        0x85, 0xff, // 6: test edi, edi (2)
+        0x74, 0x40, // 8: je +0x40 (external side-exit -> makes offset 10 a block head!) (2)
+        0x31, 0xc0, // 10 (0x100a): xor eax, eax (in 1..k, must NOT become an alt_entry!) (2)
+        // k (offset 12):
+        0x89, 0x41, 0x24, // 12: mov [rcx+0x24], eax (3)
+        0xff, 0xca, // 15: dec edx (2)
+        0x75, 0xf9, // 17: jne offset 12 (12 - 19 = -7 = 0xf9) (2)
+        0x31, 0xc0, // 19: xor eax, eax (2)
+        0xc3, // 21: ret
+    ];
+    let b5 = v2::compile_block(0x1000, &alt_bypass_code, st_cfg, false);
+    assert!(
+        !b5.alt_entries.iter().any(|&(ip, _, _)| ip == 0x100a),
+        "internal block head in 1..k must not be published as alt_entry when loop Page-Span is preserved: {:?}",
+        b5.alt_entries
+    );
+
+    // Bug 6: `pcmpistri` implicitly writes `ECX`, so `clobbers_gpr` must prevent `w_span[RCX]`
+    // from being preserved across the loop header!
+    let pcmpistri_rcx_code = [
+        0x89, 0x41, 0x20, // 0: mov [rcx+0x20], eax (3)
+        0x89, 0x59, 0x30, // 3: mov [rcx+0x30], ebx (3)
+        // k (offset 6):
+        0x89, 0x41, 0x24, // 6: mov [rcx+0x24], eax (3) (must remain may_fault=true!)
+        0x66, 0x0f, 0x3a, 0x63, 0xc1, 0x08, // 9: pcmpistri xmm0, xmm1, 0x08 (writes ECX!) (6)
+        0xff, 0xca, // 15: dec edx (2)
+        0x75, 0xf3, // 17: jne offset 6 (6 - 19 = -13 = 0xf3) (2)
+        0x31, 0xc0, // 19: xor eax, eax (2)
+        0xc3, // 21: ret
+    ];
+    let b6 = v2::compile_block(0x1000, &pcmpistri_rcx_code, st_cfg, false);
+    // Since `mov [rcx+0x24], eax` can fault (RCX modified by pcmpistri!), `dec edx` MUST store
+    // lazy flags (`mov x9, #22` = 0xd280_02c9) before looping back to `k`!
+    assert!(
+        b6.code.contains(&0xd280_02c9),
+        "pcmpistri implicit RCX write must prevent w_span[RCX] loop preservation: {:x?}",
+        b6.code
+    );
+}
