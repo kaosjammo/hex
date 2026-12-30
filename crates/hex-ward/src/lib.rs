@@ -342,7 +342,7 @@ pub struct WardStats {
 
 const SLAB: usize = 1 << 20;
 const CHUNK: usize = 32 * 1024;
-const BUCKETS: usize = 1 << 16;
+const BUCKETS: usize = 1 << 14;
 
 // Contiguous 64 MiB VA reservation so all JIT slabs stay strictly within
 // ARM64's ±128 MiB B/BL direct-branch range (0 bytes physical RAM until committed).
@@ -667,8 +667,8 @@ impl CompactRanges {
     #[inline]
     fn detach_into(&mut self, removed: &mut Removed) {
         if let Some(mut ov) = self.0.take() {
-            ov.next = removed.0.take();
-            removed.0 = Some(ov);
+            ov.next = removed.overflow.take();
+            removed.overflow = Some(ov);
         }
     }
 }
@@ -844,6 +844,14 @@ impl<T, const SHIFT: usize> SlabPool<T, SHIFT> {
         self.free_head = NONE;
         self.free_count = 0;
     }
+    fn drain_excess(&mut self, out: &mut [Option<Box<[T]>>; 16]) {
+        let mut slot = 0;
+        while self.num_chunks > 1 && slot < out.len() {
+            self.num_chunks -= 1;
+            out[slot] = self.chunks[self.num_chunks].take();
+            slot += 1;
+        }
+    }
     fn push_chunk(&mut self, chunk: Box<[T]>) -> Option<Box<[T]>> {
         if self.num_chunks < POOL_MAX_CHUNKS {
             self.chunks[self.num_chunks] = Some(chunk);
@@ -863,12 +871,26 @@ fn page_bucket(page: u64) -> usize {
 
 // Neither the heap nor virtual memory calls are safe under the cache lock:
 // Wine can synchronously re-enter invalidate_range from either.
-#[derive(Default)]
-struct Removed(Option<Box<OverflowRanges>>);
+struct Removed {
+    overflow: Option<Box<OverflowRanges>>,
+    nodes: [Option<Box<[Node]>>; 16],
+    edges: [Option<Box<[Edge]>>; 16],
+    pages: [Option<Box<[PageNode]>>; 16],
+}
+impl Default for Removed {
+    fn default() -> Self {
+        Self {
+            overflow: None,
+            nodes: [const { None }; 16],
+            edges: [const { None }; 16],
+            pages: [const { None }; 16],
+        }
+    }
+}
 impl Drop for Removed {
     fn drop(&mut self) {
-        while let Some(mut ov) = self.0.take() {
-            self.0 = ov.next.take();
+        while let Some(mut ov) = self.overflow.take() {
+            self.overflow = ov.next.take();
         }
     }
 }
@@ -1282,6 +1304,9 @@ impl Table {
         self.incoming.fill(NONE);
         self.edges.reset_all();
         self.nodes.reset_all();
+        self.nodes.drain_excess(&mut removed.nodes);
+        self.edges.drain_excess(&mut removed.edges);
+        self.pages.drain_excess(&mut removed.pages);
         let old = self.stats.epoch;
         self.retired = self.slabs.take();
         self.stats.live_code_bytes = 0;

@@ -7,12 +7,12 @@
 //!    and transparently recompile any unaligned site once on first trap.
 use core::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering::Relaxed};
 
-const UNALIGNED_SLOTS: usize = 16384;
+const UNALIGNED_SLOTS: usize = 4096;
 const BLOOM_WORDS: usize = 512; // 4 KiB (32,768 bits) L1d-resident pre-filter
 static UNALIGNED_BLOOM: [AtomicU64; BLOOM_WORDS] = [const { AtomicU64::new(0) }; BLOOM_WORDS];
 static UNALIGNED_SITES: [AtomicU64; UNALIGNED_SLOTS] = [const { AtomicU64::new(0) }; UNALIGNED_SLOTS];
 static UNALIGNED_COUNT: AtomicU64 = AtomicU64::new(0);
-static NEW_UNALIGNED_SITES: [AtomicU64; 1024] = [const { AtomicU64::new(0) }; 1024];
+static NEW_UNALIGNED_SITES: [AtomicU64; 256] = [const { AtomicU64::new(0) }; 256];
 static NEW_UNALIGNED_COUNT: AtomicU64 = AtomicU64::new(0);
 static UNALIGNED_OVERFLOW: AtomicBool = AtomicBool::new(false);
 static VEH_INSTALLED: AtomicBool = AtomicBool::new(false);
@@ -106,7 +106,7 @@ pub fn install_veh() {
 
 #[inline]
 fn hash_rip(rip: u64) -> usize {
-    ((rip.wrapping_mul(0x9e3779b97f4a7c15)) >> (64 - 14)) as usize
+    ((rip.wrapping_mul(0x9e3779b97f4a7c15)) >> (64 - 12)) as usize
 }
 
 #[inline]

@@ -19,9 +19,10 @@ use Phase::*;
 pub struct Local {
     pub inline: Option<hex_charm::v2::Ibc>,
     pub cache: Option<hex_ward::ThreadCache>,
-    pub scratch: hex_charm::v2::V2Scratch,
+    pub scratch: Option<Box<hex_charm::v2::V2Scratch>>,
     pub guard: Option<hex_ward::JitGuard>,
     pub turns: u64,
+    pub last_compile_turn: u64,
     pub recover_misalign_rip: u64,
     pub self_healed_resume: bool,
     pub hits: u64,
@@ -84,14 +85,15 @@ fn slot() -> *mut *mut Local {
 }
 pub fn init() {
     let cfg = config::get();
-    // Allocate v2 `Ibc` lazily on first JIT entry in `dispatch.rs` so idle / short-lived
-    // threads that never run translated x64 code allocate zero IBC RAM!
+    // Allocate `Ibc` and `V2Scratch` lazily so transient threads that never run or compile
+    // x64 code stay inside the 256 B small slab class with zero extra OS page allocations.
     let local = Box::new(Local {
         inline: None,
         cache: (cfg.ibc && !cfg.v2).then(hex_ward::ThreadCache::new),
-        scratch: hex_charm::v2::V2Scratch::default(),
+        scratch: None,
         guard: None,
         turns: 0,
+        last_compile_turn: 0,
         recover_misalign_rip: 0,
         self_healed_resume: false,
         hits: 0,
@@ -116,6 +118,9 @@ pub fn local() -> *mut Local {
 }
 pub fn finish() {
     if area() != 0 && !local().is_null() {
+        unsafe {
+            *((area() + 0x48) as *mut usize) = 0;
+        }
         let mut t = unsafe { Box::from_raw(slot().replace(core::ptr::null_mut())) };
         crate::runtime::drain_tls_cache(&mut t.alloc_heads, &mut t.alloc_counts);
         t.switch(Dispatch);

@@ -855,6 +855,9 @@ mod runtime_cache {
         nt_path: Vec<u16>,
         records: Vec<(u32, u32, u32)>,
         buf: Vec<u8>,
+        spill_file: Option<Handle>,
+        spilled_bytes: u64,
+        spill_failed: bool,
         initial_unaligned_count: usize,
     }
 
@@ -870,6 +873,9 @@ mod runtime_cache {
         nt_path: Vec::new(),
         records: Vec::new(),
         buf: Vec::new(),
+        spill_file: None,
+        spilled_bytes: 0,
+        spill_failed: false,
         initial_unaligned_count: 0,
     });
 
@@ -1318,14 +1324,73 @@ mod runtime_cache {
         }
         let rva = (rip - base) as u32;
         let mut rec = REC.lock();
-        let off = rec.buf.len();
+        let local_off = rec.buf.len();
+        let abs_off = rec.spilled_bytes.saturating_add(local_off as u64);
         if let Some(len) = encode_trace_payload(&mut rec.buf, base, guest_len, cold_offset, scratch)
-            && let (Ok(off_u32), Ok(len_u32)) = (u32::try_from(off), u32::try_from(len))
+            && let (Ok(off_u32), Ok(len_u32)) = (u32::try_from(abs_off), u32::try_from(len))
         {
             rec.records.push((rva, off_u32, len_u32));
+            if rec.buf.len() >= STREAM_WIN_SIZE && !rec.spill_failed {
+                if rec.spill_file.is_none() {
+                    rec.spill_file = open_spill_file(&rec.nt_path);
+                    if rec.spill_file.is_none() {
+                        rec.spill_failed = true;
+                    }
+                }
+                if let Some(ref f) = rec.spill_file {
+                    if write_exact_at(f.0, rec.spilled_bytes as usize, &rec.buf) {
+                        rec.spilled_bytes = rec.spilled_bytes.saturating_add(rec.buf.len() as u64);
+                        rec.buf.clear();
+                        if rec.buf.capacity() > STREAM_WIN_SIZE * 2 {
+                            rec.buf.shrink_to(STREAM_WIN_SIZE);
+                        }
+                    } else {
+                        rec.spill_failed = true;
+                    }
+                }
+            }
         } else {
-            rec.buf.truncate(off);
+            rec.buf.truncate(local_off);
         }
+    }
+
+    fn open_spill_file(nt_path: &[u16]) -> Option<Handle> {
+        let mut path = nt_path.to_vec();
+        path.extend(".rec".encode_utf16());
+        let len_u16 = u16::try_from(path.len() * 2).ok()?;
+        let unicode = Unicode {
+            len: len_u16,
+            cap: len_u16,
+            data: path.as_ptr(),
+        };
+        let attr = Attributes {
+            len: size_of::<Attributes>() as u32,
+            root: 0,
+            name: &unicode,
+            flags: 64,
+            sd: 0,
+            qos: 0,
+        };
+        let mut io = [0usize; 2];
+        let mut handle = Handle(0);
+        // DELETE | FILE_GENERIC_READ | FILE_GENERIC_WRITE with FILE_DELETE_ON_CLOSE so
+        // abnormal process termination never leaves orphaned spill files behind.
+        let status = unsafe {
+            NtCreateFile(
+                &mut handle.0,
+                0x13019f,
+                &attr,
+                io.as_mut_ptr(),
+                core::ptr::null(),
+                0x80,
+                0,
+                5,
+                0x1060,
+                0,
+                0,
+            )
+        };
+        (status >= 0 && handle.0 != 0).then_some(handle)
     }
 
     fn write_exact_at(file: usize, offset: usize, src: &[u8]) -> bool {
@@ -1538,9 +1603,30 @@ mod runtime_cache {
         let mut copy_buf = alloc::vec![0u8; STREAM_WIN_SIZE];
         for &(_, is_new, off, len) in &dedup {
             if is_new {
-                let slice = &rec.buf[off as usize..(off + len) as usize];
-                if !push_bytes(slice, true) {
-                    return;
+                let off_u64 = off as u64;
+                if off_u64 < rec.spilled_bytes {
+                    let Some(ref sf) = rec.spill_file else {
+                        return;
+                    };
+                    let mut left = len as usize;
+                    let mut roff = off as usize;
+                    while left > 0 {
+                        let take = left.min(copy_buf.len());
+                        if !StreamedGrimoire::read_exact_at(sf.0, roff, &mut copy_buf[..take]) {
+                            return;
+                        }
+                        if !push_bytes(&copy_buf[..take], true) {
+                            return;
+                        }
+                        roff += take;
+                        left -= take;
+                    }
+                } else {
+                    let rel = (off_u64 - rec.spilled_bytes) as usize;
+                    let slice = &rec.buf[rel..rel + len as usize];
+                    if !push_bytes(slice, true) {
+                        return;
+                    }
                 }
             } else if let Some(ex) = existing_stream.as_ref() {
                 let mut left = len as usize;
@@ -1574,6 +1660,8 @@ mod runtime_cache {
         let new_count = rec.records.len();
         rec.records = Vec::new();
         rec.buf = Vec::new();
+        rec.spill_file = None;
+        rec.spilled_bytes = 0;
         drop(dedup);
         drop(existing_stream);
 

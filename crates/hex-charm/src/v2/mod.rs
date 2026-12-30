@@ -1411,26 +1411,30 @@ impl V2Scratch {
     /// Trim abnormally grown temporary buffers after compiling a large trace so per-thread
     /// scratch arenas do not retain peak spike memory permanently.
     pub fn trim_if_oversized(&mut self) {
-        if self.code.capacity() > 4096 {
-            self.code.clear();
-            self.code.shrink_to(2048);
+        fn trim_vec<T>(v: &mut Vec<T>, max_cap: usize, target: usize) {
+            if v.capacity() > max_cap {
+                v.clear();
+                v.shrink_to(target);
+            }
         }
-        if self.v.code.capacity() > 1024 {
-            self.v.code.clear();
-            self.v.code.shrink_to(256);
-        }
-        if self.probe.code.capacity() > 1024 {
-            self.probe.code.clear();
-            self.probe.code.shrink_to(256);
-        }
-        if self.insn_map.capacity() > 512 {
-            self.insn_map.clear();
-            self.insn_map.shrink_to(256);
-        }
-        if self.flag_recipes.capacity() > 256 {
-            self.flag_recipes.clear();
-            self.flag_recipes.shrink_to(64);
-        }
+        self.trace.trim_if_oversized();
+        trim_vec(&mut self.code, 4096, 2048);
+        trim_vec(&mut self.v.code, 1024, 256);
+        trim_vec(&mut self.probe.code, 1024, 256);
+        trim_vec(&mut self.guest_ranges, 64, 16);
+        trim_vec(&mut self.insn_map, 512, 256);
+        trim_vec(&mut self.flag_recipes, 256, 64);
+        trim_vec(&mut self.link_sites, 128, 32);
+        trim_vec(&mut self.links, 128, 32);
+        trim_vec(&mut self.alt_entries, 128, 32);
+        trim_vec(&mut self.cold_traps, 64, 16);
+        trim_vec(&mut self.cold_divs, 32, 8);
+        trim_vec(&mut self.cold_fp_nans, 32, 8);
+        trim_vec(&mut self.cold_fp_cmps, 32, 8);
+        trim_vec(&mut self.cold_fp_cvts, 32, 8);
+        trim_vec(&mut self.cold_fp_daz, 32, 8);
+        trim_vec(&mut self.out_zext, 256, 128);
+        trim_vec(&mut self.out_nzcv, 256, 128);
     }
 }
 

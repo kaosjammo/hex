@@ -43,7 +43,11 @@ pub fn effective_daz_active() -> bool {
 #[inline]
 pub fn note_mxcsr_daz(mxcsr: u32) {
     if (mxcsr & 0x40) != 0 && !DAZ_ACTIVE.swap(true, Ordering::SeqCst) {
-        hex_ward::invalidate_all();
+        if config::get().v2 {
+            hex_ward::flush_and_reclaim();
+        } else {
+            hex_ward::invalidate_all();
+        }
     }
 }
 
@@ -96,7 +100,11 @@ fn mark_fp_exact_site(rip: u64) {
 
 pub fn enter_multithreaded() {
     if !MULTI_THREADED.swap(true, Ordering::SeqCst) {
-        hex_ward::invalidate_all();
+        if config::get().v2 {
+            hex_ward::flush_and_reclaim();
+        } else {
+            hex_ward::invalidate_all();
+        }
     }
 }
 
@@ -495,7 +503,11 @@ fn compile_v2_fast(
     cfg: config::Config,
 ) -> Option<CompiledEntry> {
     let st = effective_single_thread(cfg);
-    let scratch = unsafe { &mut (*profile::local()).scratch };
+    let t = unsafe { &mut *profile::local() };
+    t.last_compile_turn = t.turns;
+    let scratch = t
+        .scratch
+        .get_or_insert_with(|| alloc::boxed::Box::new(hex_charm::v2::V2Scratch::default()));
     let (guest_len, raw_cold_offset, from_grimoire, xmm_remap) =
         if !st && let Some((glen, coff)) = crate::grimoire_v2::lookup_into(rip, scratch) {
             (glen, coff, true, [0xff, 0xff])
@@ -1134,6 +1146,12 @@ unsafe extern "C" fn hex_rune_dispatch(raw: *mut GuestState, source: u64) -> ! {
             {
                 t.leave();
                 t.flush();
+                if t.turns & 4095 == 0
+                    && t.scratch.is_some()
+                    && t.turns.saturating_sub(t.last_compile_turn) >= 4096
+                {
+                    t.scratch = None;
+                }
             }
             unsafe {
                 ProcessPendingCrossProcessEmulatorWork();
@@ -1144,7 +1162,10 @@ unsafe extern "C" fn hex_rune_dispatch(raw: *mut GuestState, source: u64) -> ! {
             }
         }
         t.turns = t.turns.wrapping_add(1);
-        note_mxcsr_daz(state.mxcsr);
+        if (state.mxcsr & 0x40) != 0 && !effective_daz_active() {
+            t.leave();
+            note_mxcsr_daz(state.mxcsr);
+        }
         if t.guard.is_none() && !cfg.legacy() {
             t.guard = Some(hex_ward::enter_jit());
         }
@@ -1161,7 +1182,7 @@ unsafe extern "C" fn hex_rune_dispatch(raw: *mut GuestState, source: u64) -> ! {
         }
         if let Some(cache) = &mut t.inline {
             // In v2 every revoked block patches its offset-0 NOP gate to RET, so stale IBC
-            // slots bounce cleanly back to hex_v2_exit -> dispatcher. Only wipe the 256 KiB
+            // slots bounce cleanly back to hex_v2_exit -> dispatcher. Only wipe the 64 KiB
             // IBC table when physical slabs retire (epoch `stamp` changes).
             cache.sync(stamp, stamp);
         }

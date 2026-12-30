@@ -171,6 +171,14 @@ impl LabelMap {
         self.min_ip = u64::MAX;
         self.max_ip = 0;
     }
+    pub fn trim_if_oversized(&mut self) {
+        if self.entries.capacity() > 256 {
+            self.entries.clear();
+            self.entries.shrink_to(128);
+            self.min_ip = u64::MAX;
+            self.max_ip = 0;
+        }
+    }
 }
 
 #[derive(Default)]
@@ -220,6 +228,23 @@ impl Trace {
         self.has_flag_writer = false;
         self.has_ro_call = false;
         self.is_linear = false;
+    }
+    pub(crate) fn trim_if_oversized(&mut self) {
+        fn trim_vec<T>(v: &mut Vec<T>, max_cap: usize, target: usize) {
+            if v.capacity() > max_cap {
+                v.clear();
+                v.shrink_to(target);
+            }
+        }
+        trim_vec(&mut self.insns, 256, 128);
+        self.labels.trim_if_oversized();
+        trim_vec(&mut self.target_idx, 256, 128);
+        trim_vec(&mut self.fall_idx, 256, 128);
+        trim_vec(&mut self.leaf_entry_push, 256, 128);
+        trim_vec(&mut self.inlined_ret, 256, 128);
+        trim_vec(&mut self.exit_live, 64, 16);
+        trim_vec(&mut self.ro_call_targets, 64, 16);
+        trim_vec(&mut self.peek_ranges, 64, 16);
     }
     #[inline]
     pub fn exit_live_of(&self, ip: u64) -> u32 {

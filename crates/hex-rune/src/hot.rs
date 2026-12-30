@@ -1,25 +1,56 @@
 //! Optional, untimed census of translated entries (including chained hits).
 //! Fixed process-lifetime storage stays valid across retirement and faults.
-use alloc::vec::Vec;
-use core::sync::atomic::{AtomicU64, AtomicUsize, Ordering::Relaxed};
+use alloc::{alloc::{Layout, alloc_zeroed, dealloc}, vec::Vec};
+use core::sync::atomic::{
+    AtomicPtr, AtomicU64, AtomicUsize,
+    Ordering::{AcqRel, Acquire, Relaxed},
+};
 const N: usize = 131072;
 static NEXT: AtomicUsize = AtomicUsize::new(0);
-static HITS: [AtomicU64; N] = [const { AtomicU64::new(0) }; N];
-static SIZE: [AtomicUsize; N] = [const { AtomicUsize::new(0) }; N];
-static RIPS: [AtomicU64; N] = [const { AtomicU64::new(0) }; N];
+static TABLE: AtomicPtr<HotTable> = AtomicPtr::new(core::ptr::null_mut());
+
+struct HotTable {
+    hits: [AtomicU64; N],
+    size: [AtomicUsize; N],
+    rips: [AtomicU64; N],
+}
+
+fn table() -> &'static HotTable {
+    let p = TABLE.load(Acquire);
+    if !p.is_null() {
+        return unsafe { &*p };
+    }
+    let layout = Layout::new::<HotTable>();
+    let fresh = unsafe { alloc_zeroed(layout) as *mut HotTable };
+    assert!(!fresh.is_null(), "hot census allocation failed");
+    match TABLE.compare_exchange(core::ptr::null_mut(), fresh, AcqRel, Acquire) {
+        Ok(_) => unsafe { &*fresh },
+        Err(existing) => {
+            unsafe { dealloc(fresh.cast::<u8>(), layout) };
+            unsafe { &*existing }
+        }
+    }
+}
 
 pub fn prefix(rip: u64, bytes: usize) -> Vec<u32> {
+    let t = table();
     let k = NEXT.fetch_add(1, Relaxed);
     assert!(k < N, "hot census capacity exceeded");
-    SIZE[k].store(bytes, Relaxed);
-    RIPS[k].store(rip, Relaxed);
-    hex_charm::v2::count_entry(HITS[k].as_ptr() as u64)
+    t.size[k].store(bytes, Relaxed);
+    t.rips[k].store(rip, Relaxed);
+    hex_charm::v2::count_entry(t.hits[k].as_ptr() as u64)
 }
 pub fn report() {
-    let mut rows: Vec<_> = HITS
+    let p = TABLE.load(Acquire);
+    if p.is_null() {
+        return;
+    }
+    let t = unsafe { &*p };
+    let mut rows: Vec<_> = t
+        .hits
         .iter()
-        .zip(&SIZE)
-        .zip(&RIPS)
+        .zip(&t.size)
+        .zip(&t.rips)
         .filter_map(|((n, b), r)| {
             let hits = n.load(Relaxed);
             (hits > 0).then(|| (hits, b.load(Relaxed), r.load(Relaxed)))

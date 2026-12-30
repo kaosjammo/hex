@@ -12,7 +12,7 @@ use core::{
     ptr::null_mut,
     sync::atomic::{
         AtomicBool, AtomicPtr, AtomicUsize,
-        Ordering::{Acquire, Relaxed, Release, SeqCst},
+        Ordering::{AcqRel, Acquire, Relaxed, Release, SeqCst},
     },
 };
 
@@ -113,6 +113,15 @@ impl<const SHIFT: usize> ByteChunkArena<SHIFT> {
         unsafe {
             *self.cur_chunk.get() = 0;
             *self.cur_used.get() = 0;
+            for c in 1..ARENA_MAX_CHUNKS {
+                let ptr = self.chunks[c].swap(null_mut(), AcqRel);
+                if !ptr.is_null() {
+                    drop(Box::from_raw(core::ptr::slice_from_raw_parts_mut(
+                        ptr,
+                        Self::CHUNK_LEN,
+                    )));
+                }
+            }
         }
     }
 }
@@ -276,6 +285,10 @@ impl Registry {
             return false;
         };
         meta.epoch_delta = delta;
+        if slab.blocks.len() == slab.blocks.capacity() {
+            let grow = (slab.blocks.capacity() / 2).clamp(16, 256);
+            slab.blocks.reserve_exact(grow);
+        }
         if slab.blocks.last().is_none_or(|b| b.start_off < meta.start_off) {
             slab.blocks.push(meta);
         } else {
@@ -976,6 +989,9 @@ pub fn reclaim_before_epoch(min_live_epoch: u64) {
             });
             !slab.blocks.is_empty()
         });
+        if index.slabs.is_empty() {
+            index.slabs.shrink_to_fit();
+        }
     });
     if read(|index| index.stats.live_blocks == 0) {
         unsafe {
