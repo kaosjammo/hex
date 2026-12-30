@@ -716,6 +716,8 @@ fn update_zext(zext: &mut [u8; 16], i: &iced_x86::Instruction) {
                         m,
                         Add | Sub
                             | Adc
+                            | Adcx
+                            | Adox
                             | Sbb
                             | Or
                             | Xor
@@ -1375,6 +1377,8 @@ fn update_ea_cache(
         Inc | Dec
             | Bt
             | Adc
+            | Adcx
+            | Adox
             | Sbb
             | Rol
             | Ror
@@ -2519,7 +2523,19 @@ fn update_xmm_hi_zero(i: &iced_x86::Instruction, h64_zero: &mut u16, h96_zero: &
         *h96_zero = 0;
         return;
     }
-    if i.op0_kind() != OpKind::Register || !i.op0_register().is_xmm() {
+    if i.op0_kind() != OpKind::Register {
+        return;
+    }
+    if i.op0_register().is_ymm() || i.op0_register().is_zmm() {
+        let n = i.op0_register().number();
+        if n < 16 {
+            let db = 1u16 << n;
+            *h64_zero &= !db;
+            *h96_zero &= !db;
+        }
+        return;
+    }
+    if !i.op0_register().is_xmm() {
         return;
     }
     let db = 1u16 << i.op0_register().number();
@@ -4797,7 +4813,7 @@ pub fn compile_trace_into_scratch(
                 .map_or(hex_state::FlagRecipe::NONE, |l| l.fault_recipes[k])
         };
         let no_fuse_peel = loop_peel && k == 0;
-        let may_flush_before_mem = matches!(i.mnemonic(), Adc | Sbb)
+        let may_flush_before_mem = matches!(i.mnemonic(), Adc | Sbb | Adcx | Adox)
             || (matches!(i.mnemonic(), Inc | Dec) && mask != 0 && (live_out & iced_x86::RflagsBits::CF) != 0);
         let rax_dead = matches!(i.mnemonic(), Mul | Imul)
             && i.op_count() == 1

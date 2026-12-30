@@ -41,12 +41,13 @@ static void test_cpuid_and_xgetbv(void) {
     if (r[0] < 0x0d) fail("cpuid max leaf", r[0], 0x0d);
 
     cpuidex(1, 0, r);
-    uint32_t need_ecx1 = (1u << 12) | (1u << 26) | (1u << 27) | (1u << 28); // FMA|XSAVE|OSXSAVE|AVX
-    if ((r[2] & need_ecx1) != need_ecx1) fail("cpuid(1).ecx AVX/FMA/XSAVE", r[2], need_ecx1);
+    uint32_t need_ecx1 =
+        (1u << 12) | (1u << 26) | (1u << 27) | (1u << 28) | (1u << 29); // FMA|XSAVE|OSXSAVE|AVX|F16C
+    if ((r[2] & need_ecx1) != need_ecx1) fail("cpuid(1).ecx AVX/FMA/XSAVE/F16C", r[2], need_ecx1);
 
     cpuidex(7, 0, r);
-    uint32_t need_ebx7 = (1u << 3) | (1u << 5) | (1u << 8); // BMI1|AVX2|BMI2
-    if ((r[1] & need_ebx7) != need_ebx7) fail("cpuid(7,0).ebx AVX2/BMI", r[1], need_ebx7);
+    uint32_t need_ebx7 = (1u << 3) | (1u << 5) | (1u << 8) | (1u << 19); // BMI1|AVX2|BMI2|ADX
+    if ((r[1] & need_ebx7) != need_ebx7) fail("cpuid(7,0).ebx AVX2/BMI/ADX", r[1], need_ebx7);
 
     cpuidex(0x0d, 0, r);
     if (r[0] != 7 || r[1] != 0x340 || r[2] != 0x340 || r[3] != 0)
@@ -612,6 +613,48 @@ static void test_page_crossing_seh_and_xrstor_rfbm4(void) {
     if (got_mx != saved_mx) fail("xrstor RFBM=4 MXCSR", got_mx, saved_mx);
 }
 
+static void test_f16c_and_adx(void) {
+    // F16C 256-bit roundtrip: 8 half-floats -> 8 f32 -> 8 half-floats (RN)
+    __attribute__((aligned(32))) uint16_t h_in[8] = {
+        0x0000, 0x8000, 0x3c00, 0xc000, 0x3e00, 0x0001, 0x7c00, 0xfc00
+    };
+    __attribute__((aligned(32))) float f_mid[8] = {0};
+    __attribute__((aligned(32))) uint16_t h_out[8] = {0};
+    __asm__ __volatile__(
+        "vcvtph2ps (%[hi]), %%ymm0\n\t"
+        "vmovups %%ymm0, (%[fm])\n\t"
+        "vcvtps2ph $0, %%ymm0, (%[ho])\n\t"
+        "vzeroupper\n\t"
+        : : [hi]"r"(h_in), [fm]"r"(f_mid), [ho]"r"(h_out)
+        : "memory", "ymm0"
+    );
+    if (f_mid[2] != 1.0f || f_mid[3] != -2.0f || f_mid[4] != 1.5f) {
+        fail("vcvtph2ps f32 values", (uint64_t)f_mid[4], 1);
+    }
+    for (int i = 0; i < 8; i++) {
+        if (h_out[i] != h_in[i]) fail("f16c roundtrip", h_out[i], h_in[i]);
+    }
+    // ADX dual carry-chain: interleaved ADCX + ADOX preserving orthogonal carry & ZF
+    uint64_t a0 = 0xffffffffffffffffull, a1 = 10;
+    uint64_t b0 = 0xffffffffffffffffull, b1 = 20;
+    uint64_t rflags_out = 0;
+    __asm__ __volatile__(
+        "xor %%eax, %%eax\n\t" // clears CF=0, OF=0, sets ZF=1
+        "adcx %[add0], %[a0]\n\t" // a0 = 0, CF = 1, OF = 0, ZF = 1
+        "adox %[add1], %[b0]\n\t" // b0 = 1, OF = 1, CF = 1, ZF = 1
+        "adcx %[zero], %[a1]\n\t" // a1 = 11, CF = 0, OF = 1, ZF = 1
+        "adox %[zero], %[b1]\n\t" // b1 = 21, OF = 0, CF = 0, ZF = 1
+        "pushfq\n\t"
+        "popq %[rf]\n\t"
+        : [a0]"+r"(a0), [a1]"+r"(a1), [b0]"+r"(b0), [b1]"+r"(b1), [rf]"=r"(rflags_out)
+        : [add0]"r"(1ull), [add1]"r"(2ull), [zero]"r"(0ull)
+        : "rax", "cc"
+    );
+    if (a0 != 0 || a1 != 11) fail("adcx chain", a1, 11);
+    if (b0 != 1 || b1 != 21) fail("adox chain", b1, 21);
+    if ((rflags_out & 0x841ull) != 0x40ull) fail("adx preserved ZF/CF/OF", rflags_out & 0x841ull, 0x40ull);
+}
+
 int main(void) {
     test_cpuid_and_xgetbv();
     test_xsave_roundtrip();
@@ -619,6 +662,7 @@ int main(void) {
     test_avx2_fma3_kernel();
     test_seh_ymm_preservation();
     test_page_crossing_seh_and_xrstor_rfbm4();
+    test_f16c_and_adx();
     printf("PASS_AVX2_XSAVE_SEH\n");
     return 0;
 }

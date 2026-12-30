@@ -341,3 +341,53 @@ fn slab_chunk_hole_reuse_and_compact_metadata() {
     flush_and_reclaim();
     assert_eq!(stats().total_mapped_bytes, 0);
 }
+
+#[cfg(target_os = "linux")]
+#[test]
+fn shared_range_arena_alt_entries_and_overflow_pad_gates() {
+    let _serial = SERIAL.lock().unwrap();
+    flush_and_reclaim();
+    let guard = enter_jit();
+    let nop = 0xd503201f;
+    // 10-word trace: [0]=primary gate, [1]=primary direct, [2]=pad_gate0, [3]=pad_gate1,
+    // [4]=pad_gate2, [5]=alt0 gate, [6]=alt0 direct, [7]=alt1 gate, [8]=alt1 direct, [9]=RET
+    let body = [nop, nop, nop, nop, nop, nop, nop, nop, nop, RET];
+    let host = emit(&body).unwrap();
+    let entry = CompiledEntry {
+        guest_rip: 0x10000,
+        guest_len: 8,
+        instructions: 4,
+        host_start: host,
+        host_len: body.len() * 4,
+    };
+    let ticket = lookup(0x10000).unwrap_err();
+    let ranges = [(0x10000u64, 8usize), (0x20000u64, 16usize)];
+    let alts = [
+        (0u64, 8u32, u32::MAX),   // pad_gate0 (inline)
+        (0u64, 12u32, u32::MAX),  // overflow pad_gate1 (range_arena)
+        (0u64, 16u32, u32::MAX),  // overflow pad_gate2 (range_arena)
+        (0x20000u64, 20u32, 24u32), // alt0
+        (0x20008u64, 28u32, 32u32), // alt1
+    ];
+    assert!(unsafe { publish_v2_multi(entry, ticket, ranges.to_vec(), &[], &alts, true) });
+    assert!(lookup(0x10000).is_ok());
+    assert!(lookup(0x20000).is_ok());
+    assert!(lookup(0x20008).is_ok());
+    let word = |pc| unsafe { (pc as *const u32).read() };
+    // All gates start as NOP.
+    for off in [0usize, 8, 12, 16, 20, 28] {
+        assert_eq!(word(host + off), nop);
+    }
+    // Invalidating secondary range 0x20000..0x20010 must invalidate primary + both alts AND
+    // revoke primary gate, pad_gate0, overflow pad_gate1/2, and both alt gates!
+    invalidate_range(0x20000, 16);
+    assert!(lookup(0x10000).is_err());
+    assert!(lookup(0x20000).is_err());
+    assert!(lookup(0x20008).is_err());
+    for off in [0usize, 8, 12, 16, 20, 28] {
+        assert_ne!(word(host + off), nop, "gate at +{off} was not revoked");
+    }
+    drop(guard);
+    flush_and_reclaim();
+    assert_eq!(stats().total_mapped_bytes, 0);
+}

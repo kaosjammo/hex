@@ -505,6 +505,7 @@ fn compile_v2_fast(
     let st = effective_single_thread(cfg);
     let t = unsafe { &mut *profile::local() };
     t.last_compile_turn = t.turns;
+    t.last_compile_tick = profile::ticks();
     let scratch = t
         .scratch
         .get_or_insert_with(|| alloc::boxed::Box::new(hex_charm::v2::V2Scratch::default()));
@@ -1136,6 +1137,12 @@ unsafe extern "C" fn hex_rune_dispatch(raw: *mut GuestState, source: u64) -> ! {
         let t = unsafe { &mut *local };
         if t.turns & 31 == 0 && cfg.v2 && t.turns > 0 {
             crate::grimoire_v2::maybe_release_view();
+            if t.scratch.is_some()
+                && (t.turns.saturating_sub(t.last_compile_turn) >= 256
+                    || profile::ticks().saturating_sub(t.last_compile_tick) >= profile::freq())
+            {
+                t.scratch = None;
+            }
         }
         let poll_mask = if cfg.v2 { 255 } else { 4095 };
         if !cfg.ibc

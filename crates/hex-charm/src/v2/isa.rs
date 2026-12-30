@@ -1392,24 +1392,35 @@ pub(super) fn load_avx_lane(a: &mut Asm, i: &I, op: u32, hi: bool, scratch: u32,
                     }
                 }
                 other => {
-                    // Materialize addr into EA + 16.
+                    // Materialize addr + 16 into EA without clobbering T0/T1/T2 (live in vtest/vround).
                     match other {
                         Addr::UImm12 { base, off: o } => {
-                            a.imm(T0, (o + 16) as u64);
-                            a.add(EA, base, T0);
+                            let tot = o + 16;
+                            if tot < 4096 {
+                                a.add_imm(EA, base, tot as u32, false, 64, false);
+                            } else {
+                                a.add_imm(EA, base, (tot >> 12) as u32, true, 64, false);
+                                if (tot & 0xfff) != 0 {
+                                    a.add_imm(EA, EA, (tot & 0xfff) as u32, false, 64, false);
+                                }
+                            }
                         }
                         Addr::SImm9 { base, simm9 } => {
-                            a.imm(T0, (simm9 as i64 + 16) as u64);
-                            a.add(EA, base, T0);
+                            let tot = simm9 + 16;
+                            a.add_imm(EA, base, tot as u32, false, 64, false);
                         }
                         Addr::Reg {
                             base,
                             index,
+                            opt,
                             scaled,
-                            ..
                         } => {
                             let sh = if scaled { 4 } else { 0 };
-                            a.op(0x8b00_0000 | (sh << 10), EA, base, index);
+                            if opt == 3 {
+                                a.op(0x8b00_0000 | (sh << 10), EA, base, index);
+                            } else {
+                                a.op(0x8b20_0000 | (opt << 13) | (sh << 10), EA, base, index);
+                            }
                             a.add_imm(EA, EA, 16, false, 64, false);
                         }
                         Addr::Base(b) => {

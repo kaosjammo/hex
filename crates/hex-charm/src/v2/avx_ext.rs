@@ -1,8 +1,8 @@
 //! Extended VEX / AVX / AVX2 / FMA3 and XSAVE/FXSAVE direct AArch64 lowering for RUNE v2.
 use super::emit::{
-    Addr, EA, EmitCtx, Outcome, T0, T1, T2, T3, emit_clear_lazy, emit_load, emit_store,
-    emit_sync_fpsr_to_mxcsr, emit_sync_mxcsr_to_fpcr, emit_vload, emit_vstore, gpr, is_high_byte,
-    is_ordered_mem, mem_addr, read_gpr_zext,
+    Addr, EA, EmitCtx, Outcome, T0, T1, T2, T3, emit_clear_lazy, emit_flush_lazy, emit_load,
+    emit_store, emit_sync_fpsr_to_mxcsr, emit_sync_mxcsr_to_fpcr, emit_vload, emit_vstore, gpr,
+    is_high_byte, is_ordered_mem, mem_addr, read_gpr_zext,
 };
 use super::isa::{load_avx_lane, load_xmm_any, store_avx_lane, vec_reg_num, zero_ymm_hi};
 use hex_spell::arm64::{Asm, EQ, HS, NE, ZR};
@@ -435,6 +435,33 @@ pub(super) fn supports(i: &I, has_crypto: bool) -> bool {
                 && i.op2_register().number() != i.memory_index().number()
         }
 
+        // F16C half-precision conversions (128 & 256-bit)
+        Vcvtph2ps => {
+            i.op_count() == 2
+                && i.op0_kind() == OpKind::Register
+                && (i.op0_register().is_xmm() || i.op0_register().is_ymm())
+                && ((i.op1_kind() == OpKind::Register && i.op1_register().is_xmm())
+                    || i.op1_kind() == OpKind::Memory)
+        }
+        Vcvtps2ph => {
+            i.op_count() == 3
+                && ((i.op0_kind() == OpKind::Register && i.op0_register().is_xmm())
+                    || i.op0_kind() == OpKind::Memory)
+                && i.op1_kind() == OpKind::Register
+                && (i.op1_register().is_xmm() || i.op1_register().is_ymm())
+                && i.try_immediate(2).is_ok()
+        }
+
+        // ADX dual carry-chain additions (32 & 64-bit)
+        Adcx | Adox => {
+            i.op_count() == 2
+                && i.op0_kind() == OpKind::Register
+                && (i.op0_register().is_gpr32() || i.op0_register().is_gpr64())
+                && ((i.op1_kind() == OpKind::Register
+                    && (i.op1_register().is_gpr32() || i.op1_register().is_gpr64()))
+                    || i.op1_kind() == OpKind::Memory)
+        }
+
         _ => false,
     }
 }
@@ -463,6 +490,12 @@ pub(super) fn emit(
             | Xrstor64
     ) {
         return emit_xsave_xrstor(a, i, ctx, cold_traps);
+    }
+    if matches!(m, Vcvtph2ps | Vcvtps2ph) {
+        return emit_f16c(a, i, ctx);
+    }
+    if matches!(m, Adcx | Adox) {
+        return emit_adcx_adox(a, i, mask, ctx);
     }
     if matches!(m, Vmaskmovps | Vmaskmovpd | Vpmaskmovd | Vpmaskmovq) {
         return emit_maskmov(a, i, ctx);
@@ -740,6 +773,17 @@ fn emit_xsave_xrstor(
     if let Some((p1, p2)) = skip_mxcsr_check {
         a.patch(p1);
         a.patch(p2);
+    }
+
+    // Pre-probe the highest readable byte of the restore area BEFORE mutating any guest state
+    // so a page-crossing #PF leaves x87/MXCSR/XMM/YMM 100% unmodified.
+    if is_x {
+        a.op(0x8a00_0000, T0, T1, T2); // RFBM & XSTATE_BV
+        let skip_avx_probe = a.emit_tbz_placeholder(T0, 2);
+        a.ldr_uimm(T0, EA, 0x338, 64);
+        a.patch(skip_avx_probe);
+    } else {
+        a.ldr_uimm(T0, EA, 0x1f8, 64);
     }
 
     // Bit 0: restore or init x87
@@ -1751,8 +1795,15 @@ fn emit_vround(a: &mut Asm, i: &I, ctx: EmitCtx) -> Outcome {
         a.emit(opc | (s << 5) | d);
         if check_pe {
             // Inexact iff ordered (fcmeq(s,s)) and changed (!fcmeq(d,s)). Quiet on qNaN.
-            a.emit(0x4e20_e400 | sz_bit | (s << 16) | (s << 5) | 13);
-            a.emit(0x4e20_e400 | sz_bit | (s << 16) | (d << 5) | 14);
+            // Copy `s` to `v14` when `s == 13` so writing `v13` does not clobber `s` before `fcmeq(d, s)`.
+            let s_cmp = if s == 13 {
+                a.emit(0x4ea0_1c00 | (13 << 16) | (13 << 5) | 14);
+                14
+            } else {
+                s
+            };
+            a.emit(0x4e20_e400 | sz_bit | (s_cmp << 16) | (s_cmp << 5) | 13);
+            a.emit(0x4e20_e400 | sz_bit | (s_cmp << 16) | (d << 5) | 14);
             a.emit(0x4e60_1c00 | (14 << 16) | (13 << 5) | 13); // bic v13, v13, v14
             a.emit(0x6ea0_a400 | (13 << 16) | (13 << 5) | 13); // umaxp
             a.emit(0x9e66_0000 | (13 << 5) | T1);
@@ -2028,17 +2079,18 @@ fn emit_vrcp_rsqrt(a: &mut Asm, i: &I, ctx: EmitCtx) -> Outcome {
     let is_rsqrt = matches!(m, Vrsqrtps | Vrsqrtss);
     let d_num = vec_reg_num(i.op0_register());
     if is_scalar {
-        let s1 = load_xmm_any(a, i, 1, 128, 15, ctx);
+        // Compute 1.0f / s2 (or 1.0f / sqrt(s2)) into s14 FIRST so neither `d == s2` nor
+        // `d_num >= 14` (`d == 15` clobbered by `fmov s15, #1.0f`) can alias `s1` or `s2`.
         let s2 = load_xmm_any(a, i, 2, 32, 14, ctx);
-        let d = if d_num < 14 { d_num as u32 } else { 15 };
-        if d != s1 {
-            a.emit(0x4ea0_1c00 | (s1 << 16) | (s1 << 5) | d);
-        }
-        // Compute 1.0f / s2 or 1.0f / sqrt(s2) (accurate to < 1 ULP, well within x86 1.5*2^-12 spec!).
         a.emit(if is_rsqrt { 0x1e21_c000 } else { 0x1e20_4000 } | (s2 << 5) | 14); // fsqrt/fmov s14, s2
         a.imm(T0, 0x3f80_0000);
         a.emit(0x1e27_0000 | (T0 << 5) | 15); // fmov s15, #1.0f
         a.emit(0x1e20_1800 | (14 << 16) | (15 << 5) | 14); // fdiv s14, s15, s14
+        let s1 = load_xmm_any(a, i, 1, 128, 15, ctx);
+        let d = if d_num < 14 { d_num as u32 } else { 15 };
+        if d != s1 {
+            a.emit(0x4ea0_1c00 | (s1 << 16) | (s1 << 5) | d);
+        }
         a.emit(0x6e04_0400 | (14 << 5) | d);
         store_avx_lane(a, d_num, false, d);
         zero_ymm_hi(a, d_num);
@@ -2765,4 +2817,91 @@ fn emit_packed_ext(a: &mut Asm, i: &I, ctx: EmitCtx) -> Outcome {
         }
     }
     Outcome::keep()
+}
+
+fn emit_f16c(a: &mut Asm, i: &I, ctx: EmitCtx) -> Outcome {
+    match i.mnemonic() {
+        Vcvtph2ps => {
+            let is256 = i.op0_register().is_ymm();
+            let d_num = vec_reg_num(i.op0_register());
+            let src_v = load_xmm_any(a, i, 1, if is256 { 128 } else { 64 }, 14, ctx);
+            if is256 {
+                a.emit(0x4e21_7800 | (src_v << 5) | 15); // fcvtl2 v15.4s, src_v.8h
+                a.emit(0x0e21_7800 | (src_v << 5) | 14); // fcvtl v14.4s, src_v.4h
+                store_avx_lane(a, d_num, false, 14);
+                store_avx_lane(a, d_num, true, 15);
+            } else {
+                a.emit(0x0e21_7800 | (src_v << 5) | 14); // fcvtl v14.4s, src_v.4h
+                store_avx_lane(a, d_num, false, 14);
+                zero_ymm_hi(a, d_num);
+            }
+            Outcome::keep()
+        }
+        Vcvtps2ph => {
+            let is256 = i.op1_register().is_ymm();
+            let imm = i.try_immediate(2).unwrap() as u8;
+            let src_lo = load_avx_lane(a, i, 1, false, 14, ctx);
+            if is256 {
+                let _ = load_avx_lane(a, i, 1, true, 15, ctx);
+            }
+            let custom_rm = (imm & 4) == 0;
+            if custom_rm {
+                let arm_rm: u64 = match imm & 3 {
+                    0 => 0, // RN
+                    1 => 2, // RM (-inf)
+                    2 => 1, // RP (+inf)
+                    _ => 3, // RZ
+                };
+                a.emit(0xd53b_4400 | T2); // mrs x9, fpcr
+                a.mov(T1, T2);
+                a.imm(T0, arm_rm);
+                a.insert(T1, T0, 22, 2);
+                a.emit(0xd51b_4400 | T1); // msr fpcr, x7
+            }
+            a.emit(0x0e21_6800 | (src_lo << 5) | 14); // fcvtn v14.4h, src_lo.4s
+            if is256 {
+                a.emit(0x4e21_6800 | (15 << 5) | 14); // fcvtn2 v14.8h, v15.4s
+            }
+            if custom_rm {
+                a.emit(0xd51b_4400 | T2); // msr fpcr, x9
+            }
+            if i.op0_kind() == OpKind::Memory {
+                let w = if is256 { 128 } else { 64 };
+                let addr = mem_addr(a, i, w, ctx);
+                emit_vstore(a, 14, addr, w, is_ordered_mem(i, ctx), ctx);
+            } else {
+                let d_num = vec_reg_num(i.op0_register());
+                store_avx_lane(a, d_num, false, 14);
+                zero_ymm_hi(a, d_num);
+            }
+            Outcome::keep()
+        }
+        _ => Outcome::UNHANDLED,
+    }
+}
+
+fn emit_adcx_adox(a: &mut Asm, i: &I, mask: u32, ctx: EmitCtx) -> Outcome {
+    let w = if i.op0_register().is_gpr64() { 64 } else { 32 };
+    let sf = u32::from(w == 64) << 31;
+    let flag_bit: u32 = if i.mnemonic() == Adox { 11 } else { 0 };
+    emit_flush_lazy(a);
+    let rhs = if i.op1_kind() == OpKind::Memory {
+        let addr = mem_addr(a, i, w, ctx);
+        emit_load(a, T1, addr, w, is_ordered_mem(i, ctx), ctx);
+        T1
+    } else {
+        gpr(i.op1_register())
+    };
+    let dst = gpr(i.op0_register());
+    a.ldr_uimm(T2, 17, off::RFLAGS, 64);
+    a.bit(T0, T2, flag_bit);
+    // `subs xzr, T0, #1` sets CPSR.C = T0[0] for T0 in {0, 1}.
+    a.sub_imm(ZR, T0, 1, false, 64, true);
+    a.op(sf | 0x3a00_0000, dst, dst, rhs); // adcs dst, dst, rhs
+    if mask != 0 {
+        a.set(T0, HS);
+        a.insert(T2, T0, flag_bit, 1);
+        a.str_uimm(T2, 17, off::RFLAGS, 64);
+    }
+    Outcome::clobber()
 }

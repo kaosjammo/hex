@@ -25,7 +25,7 @@ use hex_state::{FlagOp, FlagRecipe};
 pub const MAGIC: [u8; 8] = *b"HEXGRIM2";
 pub const FORMAT_VERSION: u32 = 1;
 /// Bump whenever RUNE v2 codegen, register mapping, or ABI layout changes.
-pub const CODEGEN_REV: u32 = 22;
+pub const CODEGEN_REV: u32 = 23;
 pub const HEADER_SIZE: usize = 88;
 pub const DIR_ENTRY_SIZE: usize = 16;
 pub const TRACE_HDR_SIZE: usize = 24;
@@ -1231,6 +1231,7 @@ mod runtime_cache {
         if !is_active() || VIEW_CLOSING.load(Acquire) {
             return None;
         }
+        let mut closed_now = false;
         let res = {
             let mut guard = STREAM.lock();
             if let Some(s) = guard.as_mut() {
@@ -1242,6 +1243,7 @@ mod runtime_cache {
                     if total >= 500 && hits * 100 >= total * 98 {
                         VIEW_CLOSING.store(true, Release);
                         *guard = None;
+                        closed_now = true;
                     }
                 }
                 r
@@ -1249,6 +1251,9 @@ mod runtime_cache {
                 None
             }
         };
+        if closed_now {
+            trim_recorder_after_close();
+        }
         let res = res?;
         // If a brand-new unaligned site was discovered during this run, reject any
         // cached trace whose instruction map contains that site so it recompiles cleanly.
@@ -1262,7 +1267,31 @@ mod runtime_cache {
         Some(res)
     }
 
-    /// Release the streamed `.grim` reader (~320 KiB dir+window) once warmup settles.
+    fn trim_recorder_after_close() {
+        let mut rec = REC.lock();
+        if !rec.buf.is_empty() && !rec.spill_failed {
+            if rec.spill_file.is_none() {
+                rec.spill_file = open_spill_file(&rec.nt_path);
+                if rec.spill_file.is_none() {
+                    rec.spill_failed = true;
+                }
+            }
+            if let Some(ref f) = rec.spill_file {
+                if write_exact_at(f.0, rec.spilled_bytes as usize, &rec.buf) {
+                    rec.spilled_bytes = rec.spilled_bytes.saturating_add(rec.buf.len() as u64);
+                    rec.buf = Vec::new();
+                } else {
+                    rec.spill_failed = true;
+                }
+            }
+        } else if rec.buf.is_empty() && rec.buf.capacity() > 0 {
+            rec.buf = Vec::new();
+        }
+        rec.records.shrink_to_fit();
+    }
+
+    /// Release the streamed `.grim` reader (~320 KiB dir+window) and spill/shrink
+    /// the recorder staging buffer once warmup settles.
     pub fn maybe_release_view() {
         if VIEW_CLOSING.load(Relaxed) {
             return;
@@ -1282,6 +1311,7 @@ mod runtime_cache {
             return;
         }
         *STREAM.lock() = None;
+        trim_recorder_after_close();
     }
 
     pub fn record_trace(
