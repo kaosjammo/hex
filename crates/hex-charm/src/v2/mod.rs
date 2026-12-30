@@ -879,29 +879,6 @@ struct MemVal {
     priv_stack: bool,
 }
 
-/// Conservative check whether any emitted AArch64 word may modify scratch register `T3` (`x10`).
-#[inline]
-fn emitted_clobbers_t3(code: &[u32]) -> bool {
-    for &w in code {
-        if (w & 0x1f) == 10 {
-            return true;
-        }
-        // BL / BLR / BR / RET / SVC / exception / branch-with-link may clobber x10.
-        if (w >> 26) == 0b100101 || (w & 0xfe00_0000) == 0xd600_0000 {
-            return true;
-        }
-        // LDP / LDNP / LDPSW with Rt2 == x10.
-        if ((w >> 10) & 0x1f) == 10 && (w & 0x3a40_0000) == 0x2840_0000 {
-            return true;
-        }
-        // Exclusives / LSE atomics / pre- or post-index writeback on x10.
-        if (w & 0x3b00_0000) == 0x0800_0000 || (w & 0x3b20_0c00) == 0x3820_0000 {
-            return true;
-        }
-    }
-    false
-}
-
 #[derive(Default)]
 struct MemValCache {
     slots: [MemVal; 4],
@@ -1193,10 +1170,54 @@ impl MemValCache {
         }
         if i.has_lock_prefix()
             || i.is_string_instruction()
+            || rsp_escapes(i)
             || matches!(
                 m,
-                Call | Ret | Jmp | Leave | Enter | Mfence | Lfence | Sfence | Xchg | Xadd
-                    | Cmpxchg | Cmpxchg8b | Cmpxchg16b
+                Call | Ret
+                    | Jmp
+                    | Leave
+                    | Enter
+                    | Mfence
+                    | Lfence
+                    | Sfence
+                    | Xchg
+                    | Xadd
+                    | Cmpxchg
+                    | Cmpxchg8b
+                    | Cmpxchg16b
+                    | Fxsave
+                    | Fxsave64
+                    | Fxrstor
+                    | Fxrstor64
+                    | Xsave
+                    | Xsave64
+                    | Xsaveopt
+                    | Xsaveopt64
+                    | Xsavec
+                    | Xsavec64
+                    | Xrstor
+                    | Xrstor64
+                    | Xgetbv
+                    | Cpuid
+                    | Rdtsc
+                    | Rdtscp
+                    | Stmxcsr
+                    | Vstmxcsr
+                    | Vmaskmovps
+                    | Vmaskmovpd
+                    | Vpmaskmovd
+                    | Vpmaskmovq
+                    | Vgatherdps
+                    | Vgatherdpd
+                    | Vgatherqps
+                    | Vgatherqpd
+                    | Vpgatherdd
+                    | Vpgatherdq
+                    | Vpgatherqd
+                    | Vpgatherqq
+                    | Maskmovq
+                    | Maskmovdqu
+                    | Vmaskmovdqu
             )
         {
             self.clear();
@@ -1236,15 +1257,21 @@ impl MemValCache {
                     return;
                 }
             }
-            if is_priv_stack && i.memory_base() == R::RSP && i.memory_index() == R::None {
+            if is_priv_stack
+                && i.segment_prefix() == R::None
+                && i.memory_base() == R::RSP
+                && i.memory_index() == R::None
+            {
                 let disp64 = i.memory_displacement64() as i64;
-                let sz = (i.memory_size().size() as i32).max(1);
-                if (i32::MIN as i64..=i32::MAX as i64).contains(&disp64) {
+                let sz = i.memory_size().size() as i32;
+                if sz > 0 && (i32::MIN as i64..=i32::MAX as i64).contains(&disp64) {
                     self.kill_rsp_overlap(disp64 as i32, sz);
                 } else {
                     self.clear();
                 }
-            } else if i.is_stack_instruction() {
+            } else {
+                // Indexed RSP writes, post-escape RSP writes, stack pushes, or potentially-aliasing
+                // pointer writes (`[rcx]`, `[rbp-off]`, etc.) conservatively clear the stack cache.
                 self.clear();
             }
             if i.op0_kind() == OpKind::Register && i.op0_register().is_gpr() {
@@ -4656,6 +4683,16 @@ pub fn compile_trace_into_scratch(
             l.fault_recipes
                 .iter()
                 .any(|r| r.rhs_reg == hex_state::SCRATCH_T1)
+                || l.push_recipes
+                    .iter()
+                    .any(|r| r.rhs_reg == hex_state::SCRATCH_T1)
+                || l.exit_recipes
+                    .iter()
+                    .any(|r| r.rhs_reg == hex_state::SCRATCH_T1)
+                || l.fall_recipes
+                    .iter()
+                    .any(|r| r.rhs_reg == hex_state::SCRATCH_T1)
+                || l.loop_peel_recipe.rhs_reg == hex_state::SCRATCH_T1
         });
         // 1-instruction `T0` (`x6`) forwarding after `CMP [base+disp], 0; JE/JNE` -> `MOV/MOVZX dst, [base+disp]`
         // (eliminates the redundant second `LDAPR` in loops like OpenTTD `VehicleTick` `140b06c0f..140b06c1d`!).
@@ -4935,6 +4972,7 @@ pub fn compile_trace_into_scratch(
             }
         }
         let fwd_rhs_reg = if !addr_dep_anchor[k]
+            && !rsp_escaped[k]
             && (!has_t1_recipe || matches!(i.mnemonic(), And | Or | Xor))
         {
             mem_cache.find_alu_rhs(i)
@@ -6351,6 +6389,69 @@ pub fn compile_trace_into_scratch(
             }
             fall = Some(next.next_ip());
         } else if !no_fuse_peel
+            && k + 2 < t.insns.len()
+            && i.mnemonic() == Mov
+            && t.insns[k + 1].mnemonic() == Not
+            && t.insns[k + 2].mnemonic() == Sar
+            && t.fall_idx[k] == Some(k + 1)
+            && t.fall_idx[k + 1] == Some(k + 2)
+            && (linear || (!joins[k + 1] && !joins[k + 2]))
+            && !publish_alt[k + 1]
+            && !publish_alt[k + 2]
+            && t.leaf_entry_push[k + 1].is_none()
+            && t.leaf_entry_push[k + 2].is_none()
+            && t.inlined_ret[k + 1].is_none()
+            && t.inlined_ret[k + 2].is_none()
+            && t.unsupported != Some(t.insns[k + 1].ip())
+            && t.unsupported != Some(t.insns[k + 2].ip())
+            && !live.as_ref().is_some_and(|l| l.save_t0[k + 2] || l.need_nzcv[k + 2])
+            && (live.as_ref().map_or(liveness::ALL, |l| l.mem_out[k + 2])
+                & live.as_ref().map_or_else(
+                    || liveness::writes(&t.insns[k + 2]),
+                    |l| l.writes[k + 2] as u32,
+                ))
+                == 0
+            && emit::try_fuse_mov_not_sar(&mut a, i, &t.insns[k + 1], &t.insns[k + 2])
+        {
+            if a.pos() != start {
+                insn_map.push(((start * 4) as u32, i.ip(), i.len() as u8));
+                if recipe.op != FlagOp::None && can_fault(i) {
+                    flag_recipes.push(((start * 4) as u32, recipe));
+                }
+            }
+            emitted_map = true;
+            cur_nzcv = None;
+            let mid = &t.insns[k + 1];
+            let last = &t.insns[k + 2];
+            update_zext(&mut zext, last);
+            mem_cache.update(i, false, false, false, &zext);
+            mem_cache.update(mid, false, false, false, &zext);
+            mem_cache.update(last, false, false, false, &zext);
+            update_ea_cache(
+                &mut ea_cache,
+                &mut ea_extra,
+                last,
+                false,
+                use_lrcpc,
+                cfg.img_anchor,
+                &a.code[start..],
+            );
+            k += 1;
+            offsets[k] = a.pos();
+            guest_len += mid.len();
+            match guest_ranges.last_mut() {
+                Some((ip, n)) if ip.wrapping_add(*n as u64) == mid.ip() => *n += mid.len(),
+                _ => guest_ranges.push((mid.ip(), mid.len())),
+            }
+            k += 1;
+            offsets[k] = a.pos();
+            guest_len += last.len();
+            match guest_ranges.last_mut() {
+                Some((ip, n)) if ip.wrapping_add(*n as u64) == last.ip() => *n += last.len(),
+                _ => guest_ranges.push((last.ip(), last.len())),
+            }
+            fall = Some(last.next_ip());
+        } else if !no_fuse_peel
             && k + 1 < t.insns.len()
             && i.mnemonic() == Mov
             && i.op0_kind() == OpKind::Register
@@ -6493,7 +6594,7 @@ pub fn compile_trace_into_scratch(
             update_zext(&mut zext, i);
             mem_cache.update(i, is_priv_stack, is_ro_load, true, &zext);
             kill_ea_reg(&mut ea_cache, &mut ea_extra, emit::gpr(i.op0_register()));
-        } else if !addr_dep_anchor[k] && mem_cache.try_forward(&mut a, i) {
+        } else if !addr_dep_anchor[k] && !rsp_escaped[k] && mem_cache.try_forward(&mut a, i) {
             update_zext(&mut zext, i);
             mem_cache.update(i, is_priv_stack, is_ro_load, true, &zext);
             kill_ea_reg(&mut ea_cache, &mut ea_extra, emit::gpr(i.op0_register()));
@@ -6541,7 +6642,7 @@ pub fn compile_trace_into_scratch(
                 }
                 mem_cache.update(i, is_priv_stack, is_ro_load, false, &zext);
                 handled_t3_update = true;
-                if mem_cache.has_t3() && emitted_clobbers_t3(&a.code[start..]) {
+                if mem_cache.has_t3() && a.code[start..].iter().any(|&w| arm64_may_write_gpr(w, 10)) {
                     mem_cache.kill_reg(16);
                 }
                 // Record private-stack 32/64-bit RMW result left in host scratch `T3` (`x10`)
@@ -6687,7 +6788,10 @@ pub fn compile_trace_into_scratch(
         {
             aligned16_mask &= !(1u16 << i.op0_register().full_register().number());
         }
-        if !handled_t3_update && mem_cache.has_t3() && emitted_clobbers_t3(&a.code[start..]) {
+        if !handled_t3_update
+            && mem_cache.has_t3()
+            && a.code[start..].iter().any(|&w| arm64_may_write_gpr(w, 10))
+        {
             mem_cache.kill_reg(16);
         }
         if !handled_lazy_update && lazy_clear {
@@ -6714,32 +6818,16 @@ pub fn compile_trace_into_scratch(
             out_nzcv[k] = cur_nzcv;
         }
         if let Some(end) = spec_fp_end[k] {
+            let nan_start = a.pos();
             if emit_fp_nan_checks(&mut a, end, xmm_remap, &mut cold_fp_deopts) {
                 cur_nzcv = None;
-                if !handled_t3_update && mem_cache.has_t3() && emitted_clobbers_t3(&a.code[start..]) {
-            mem_cache.kill_reg(16);
-        }
-        if !handled_lazy_update && lazy_clear {
-            for j in k_start..=k {
-                let ji = &t.insns[j];
-                let wj = live
-                    .as_ref()
-                    .map_or_else(|| liveness::writes(ji) as u16, |l| l.writes[j]);
-                if wj != 0
-                    || matches!(
-                        ji.mnemonic(),
-                        Call | Ret | Syscall | Sysret | Int | Int3
-                    )
-                    || ji.is_jcc_short_or_near()
-                    || ji.is_jmp_short_or_near()
-                {
-                    lazy_clear = false;
-                    break;
-                }
-            }
-        }
-        if !linear && !i.is_jmp_short_or_near() {
+                if !linear && !i.is_jmp_short_or_near() {
                     out_nzcv[k] = None;
+                }
+                if mem_cache.has_t3()
+                    && a.code[nan_start..].iter().any(|&w| arm64_may_write_gpr(w, 10))
+                {
+                    mem_cache.kill_reg(16);
                 }
             }
         }

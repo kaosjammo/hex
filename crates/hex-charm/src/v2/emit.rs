@@ -927,8 +927,13 @@ pub(super) fn emit_recipe_to_lazy(a: &mut Asm, r: hex_state::FlagRecipe) {
             }
         }
         FlagOp::Cmp => {
-            if r.rhs_reg < 16 {
-                emit_store_lazy_binop(a, lazy_flags::KIND_SUB, w, lhs, V2_GPRS[r.rhs_reg as usize] as u32);
+            if r.rhs_reg < 16 || r.rhs_reg == hex_state::SCRATCH_T1 {
+                let rhs = if r.rhs_reg < 16 {
+                    V2_GPRS[r.rhs_reg as usize] as u32
+                } else {
+                    T1
+                };
+                emit_store_lazy_binop(a, lazy_flags::KIND_SUB, w, lhs, rhs);
             } else {
                 let imm = (r.imm as i64 as u64) & (u64::MAX >> (64 - w));
                 emit_store_lazy_binop_imm(a, lazy_flags::KIND_SUB, w, lhs, imm);
@@ -1740,6 +1745,50 @@ pub(super) fn try_fuse_not_sar(a: &mut Asm, i0: &I, i1: &I) -> bool {
     let sf = u32::from(w == 64) << 31;
     // orn rd, xzr/wzr, rd, asr #k == mvn rd, rd, asr #k (shift_ty = 2 for ASR)
     a.emit(sf | 0x2a20_0000 | (2u32 << 22) | (d << 16) | (k << 10) | (ZR << 5) | d);
+    true
+}
+
+/// ALCHEMY Wave 2 lookahead for silicon-cleared `invert`:
+/// `MOV D, S; NOT D; SAR D, #k` (32/64-bit, `0 < k < w`, dead shift flags, no RSP) ->
+/// single `MVN D, S, ASR #k` (`ORN Rd, XZR/WZR, Rs, ASR #k`).
+/// Recovers 1,743 sites where `try_fuse_mov_op` previously consumed `MOV+NOT` early.
+pub(super) fn try_fuse_mov_not_sar(a: &mut Asm, i0: &I, i1: &I, i2: &I) -> bool {
+    if i0.has_lock_prefix()
+        || i1.has_lock_prefix()
+        || i2.has_lock_prefix()
+        || i0.mnemonic() != Mov
+        || i1.mnemonic() != Not
+        || i2.mnemonic() != Sar
+        || i0.op0_kind() != OpKind::Register
+        || i0.op1_kind() != OpKind::Register
+        || i1.op0_kind() != OpKind::Register
+        || i2.op0_kind() != OpKind::Register
+        || i0.op0_register() != i1.op0_register()
+        || i0.op0_register() != i2.op0_register()
+    {
+        return false;
+    }
+    if i0.op0_register().full_register() == Reg::RSP
+        || i0.op1_register().full_register() == Reg::RSP
+    {
+        return false;
+    }
+    let w = width(i0, 0);
+    if !matches!(w, 32 | 64) || width(i1, 0) != w || width(i2, 0) != w {
+        return false;
+    }
+    let Ok(raw) = i2.try_immediate(1) else {
+        return false;
+    };
+    let k = (raw as u32) & (w - 1);
+    if k == 0 {
+        return false;
+    }
+    let d = gpr(i0.op0_register());
+    let s = gpr(i0.op1_register());
+    let sf = u32::from(w == 64) << 31;
+    // orn rd, xzr/wzr, rs, asr #k == mvn rd, rs, asr #k (shift_ty = 2 for ASR)
+    a.emit(sf | 0x2a20_0000 | (2u32 << 22) | (s << 16) | (k << 10) | (ZR << 5) | d);
     true
 }
 
@@ -4344,7 +4393,14 @@ fn emit_alu(
     if !write && !set && mask == 0 {
         if i.op0_kind() == OpKind::Memory || i.op1_kind() == OpKind::Memory {
             let addr = mem_addr(a, i, w, ctx);
-            emit_load(a, T0, addr, w, is_ordered_mem(i, ctx), ctx);
+            // Load `op1` memory operands into `T1` (`x7`) so any downstream `SCRATCH_T1`
+            // fault/exit `FlagRecipe` for `Cmp`/`Test r32/r64, [mem]` observes the exact RHS!
+            let dst = if i.op1_kind() == OpKind::Memory {
+                T1
+            } else {
+                T0
+            };
+            emit_load(a, dst, addr, w, is_ordered_mem(i, ctx), ctx);
         }
         return Outcome::keep();
     }
@@ -7143,8 +7199,8 @@ fn emit_align16_check(
             T0
         }
     };
-    a.emit(0x1200_0c00 | (reg << 5) | T2); // and w9, w_reg, #15 (preserves NZCV!)
-    cold_traps.push((a.cbnz(T2, 32), i.ip()));
+    a.emit(0x1200_0c00 | (reg << 5) | T0); // and w6, w_reg, #15 (preserves NZCV & ea_extra x9/x10!)
+    cold_traps.push((a.cbnz(T0, 32), i.ip()));
 }
 
 fn emit_btx(a: &mut Asm, i: &I, w: u32, mask: u32, need_nzcv: bool) -> Outcome {

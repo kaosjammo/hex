@@ -701,8 +701,13 @@ fn v2_wave2_fast_fp_density_and_forwarding() {
     ];
     let b = v2::compile_block(0x1000, &align_nzcv, fast_cfg, false);
     assert!(
-        b.code.contains(&0x1200_0c09),
-        "expected non-NZCV-clobbering `and w9, w0, #0xf` in {:x?}",
+        b.code.contains(&0x1200_0c06),
+        "expected non-NZCV-clobbering `and w6, w0, #0xf` (T0, preserving ea_extra x9) in {:x?}",
+        b.code
+    );
+    assert!(
+        !b.code.contains(&0x1200_0c09),
+        "alignment check must not clobber T2/x9 (used by ea_extra[1]): {:x?}",
         b.code
     );
     assert!(
@@ -807,6 +812,193 @@ fn v2_wave2_fast_fp_density_and_forwarding() {
     assert!(
         !b.code.contains(&0x3dc0_6e2e), // ldr q14, [x17, #432]
         "spilled scalar FP chain should not reload q14 mid-chain: {:x?}",
+        b.code
+    );
+}
+
+#[test]
+fn v2_wave2_review_regression_guards_and_mov_not_sar() {
+    let cfg = CharmConfig {
+        dead_flags: true,
+        trace_fusion: true,
+        single_thread: true,
+        escape_tso: true,
+        daz_active: false,
+        fp_exact: false,
+        strict_fp_nan: false,
+        ..CharmConfig::default()
+    };
+
+    // 1. Regression for Bug #1: 3 parallel indexed aligned `movaps` loads using `ea_extra[1]` (`x9`).
+    //    `movaps xmm0,[r8+rax*4]; movaps xmm1,[r9+rax*4]; movaps xmm2,[r10+rax*4+0x10]; movaps xmm3,[r10+rax*4+0x20]; ret`
+    let three_arr = [
+        0x41, 0x0f, 0x28, 0x04, 0x80, // movaps xmm0, [r8+rax*4]
+        0x41, 0x0f, 0x28, 0x0c, 0x81, // movaps xmm1, [r9+rax*4]
+        0x41, 0x0f, 0x28, 0x54, 0x82, 0x10, // movaps xmm2, [r10+rax*4+0x10]
+        0x41, 0x0f, 0x28, 0x5c, 0x82, 0x20, // movaps xmm3, [r10+rax*4+0x20]
+        0xc3, // ret
+    ];
+    let b = v2::compile_block(0x1000, &three_arr, cfg, false);
+    // `and w9, w9, #0xf` (0x1200_0d29) would wipe `ea_extra[1]` (`x9`) to 0 before `ldr q2/q3, [x9, #off]`!
+    assert!(
+        !b.code.contains(&0x1200_0d29),
+        "emit_align16_check must NEVER clobber ea_extra[1] (x9): {:x?}",
+        b.code
+    );
+
+    // 2a. Regression for Bug #2a: `SCRATCH_T1` in `exit_recipes` for `cmp eax, [rbx]; jne +0x40; ret`.
+    //     Must sink `KIND_SUB(x8, x7)` (`stp x8, x7, [x16, #-120]` = 0xa938_9e08), NOT `KIND_SUB(x8, 0)`!
+    let cmp_ext = [
+        0x3b, 0x03, // cmp eax, [rbx]
+        0x75, 0x40, // jne 0x1044 (external exit with live flags!)
+        0x31, 0xc0, // xor eax, eax (kills flags on fall-through)
+        0xc3, // ret
+    ];
+    let b = v2::compile_block(0x1000, &cmp_ext, cfg, false);
+    let stp_x8_x7_lhs = 0xa938_9e08; // stp x8, x7, [x16, #-120]
+    assert!(
+        b.code.contains(&stp_x8_x7_lhs),
+        "SCRATCH_T1 Cmp exit recipe must store T1 (x7), not imm 0: {:x?}",
+        b.code
+    );
+
+    // 2b. Regression for Bug #2b: `MemValCache` must NOT forward `[rsp+8]` into `cmp eax, [rsp+8]`
+    //     when `exit_recipes` uses `SCRATCH_T1` (`ldr w7, [x15, #8]` = 0xb940_09e7 must execute!).
+    let cmp_memcache_ext = [
+        0x89, 0x4c, 0x24, 0x08, // mov [rsp+8], ecx
+        0x3b, 0x44, 0x24, 0x08, // cmp eax, [rsp+8]
+        0x75, 0x40, // jne 0x104a (external exit!)
+        0x31, 0xc0, // xor eax, eax
+        0xc3, // ret
+    ];
+    let b = v2::compile_block(0x1000, &cmp_memcache_ext, cfg, false);
+    let ldr_w7_rsp8 = 0xb940_09e7; // ldr w7, [x15, #8]
+    assert!(
+        b.code.contains(&ldr_w7_rsp8),
+        "Cmp with SCRATCH_T1 exit recipe must load T1 (w7) instead of forwarding MemValCache: {:x?}",
+        b.code
+    );
+
+    // 2c. Regression for Bug #2c: dead-flag `cmp eax, [rcx]` followed by faulting `mov edx, [rdx]`
+    //     must load `[rcx]` into `T1` (`w7`), NOT `T0` (`w6`), to match `SCRATCH_T1` fault recipe!
+    let cmp_dead_fault = [
+        0x3b, 0x01, // cmp eax, [rcx]
+        0x8b, 0x12, // mov edx, [rdx] (may fault -> needs Cmp fault recipe!)
+        0x31, 0xc0, // xor eax, eax (kills flags)
+        0xc3, // ret
+    ];
+    let b = v2::compile_block(0x1000, &cmp_dead_fault, cfg, false);
+    let ldr_w7_x0 = 0xb940_0007; // ldr w7, [x0]
+    let ldr_w6_x0 = 0xb940_0006; // ldr w6, [x0]
+    assert!(
+        b.code.contains(&ldr_w7_x0) && !b.code.contains(&ldr_w6_x0),
+        "dead-flag `cmp eax, [rcx]` before faulting load must load into T1 (w7): {:x?}",
+        b.code
+    );
+    assert!(
+        b.flag_recipes
+            .iter()
+            .any(|&(_, r)| r.op == hex_state::FlagOp::Cmp && r.rhs_reg == hex_state::SCRATCH_T1),
+        "expected FlagOp::Cmp with SCRATCH_T1 fault recipe, got {:?}",
+        b.flag_recipes
+    );
+
+    // 3a. Regression for Bug #3 repro 1: indexed RSP write must invalidate `T3` cache!
+    //     `add [rsp], eax; mov [rsp+rcx*4], ebx; add edx, [rsp]; xor eax, eax; ret`
+    let repro_idx_rsp = [
+        0x01, 0x04, 0x24, // add [rsp], eax
+        0x89, 0x1c, 0x8c, // mov [rsp+rcx*4], ebx
+        0x03, 0x14, 0x24, // add edx, [rsp]
+        0x31, 0xc0, // xor eax, eax
+        0xc3, // ret
+    ];
+    let b = v2::compile_block(0x1000, &repro_idx_rsp, cfg, false);
+    let bad_add_w1_w10 = 0x0b0a_0021; // add w1, w1, w10 (stale T3!)
+    assert!(
+        !b.code.contains(&bad_add_w1_w10),
+        "indexed RSP write must invalidate cached T3 before `add edx, [rsp]`: {:x?}",
+        b.code
+    );
+
+    // 3b. Regression for Bug #3 repro 2: post-escape RSP write must invalidate cache!
+    //     `mov [rsp+0x10], eax; lea rcx, [rsp+0x20]; mov [rsp+0x10], ebx; add edx, [rsp+0x10]; xor eax, eax; ret`
+    let repro_post_esc = [
+        0x89, 0x44, 0x24, 0x10, // mov [rsp+0x10], eax
+        0x48, 0x8d, 0x4c, 0x24, 0x20, // lea rcx, [rsp+0x20]
+        0x89, 0x5c, 0x24, 0x10, // mov [rsp+0x10], ebx
+        0x03, 0x54, 0x24, 0x10, // add edx, [rsp+0x10]
+        0x31, 0xc0, // xor eax, eax
+        0xc3, // ret
+    ];
+    let b = v2::compile_block(0x1000, &repro_post_esc, cfg, false);
+    let bad_add_w1_w8 = 0x0b08_0021; // add w1, w1, w8 (stale eax!)
+    assert!(
+        !b.code.contains(&bad_add_w1_w8),
+        "post-escape RSP write must not forward stale eax: {:x?}",
+        b.code
+    );
+
+    // 3c. Regression for Bug #3 repro 3: escaped alias write `[rcx]` must invalidate `[rsp+0x10]`!
+    //     `mov [rsp+0x10], eax; lea rcx, [rsp+0x10]; mov [rcx], ebx; add edx, [rsp+0x10]; xor eax, eax; ret`
+    let repro_alias = [
+        0x89, 0x44, 0x24, 0x10, // mov [rsp+0x10], eax
+        0x48, 0x8d, 0x4c, 0x24, 0x10, // lea rcx, [rsp+0x10]
+        0x89, 0x19, // mov [rcx], ebx
+        0x03, 0x54, 0x24, 0x10, // add edx, [rsp+0x10]
+        0x31, 0xc0, // xor eax, eax
+        0xc3, // ret
+    ];
+    let b = v2::compile_block(0x1000, &repro_alias, cfg, false);
+    assert!(
+        !b.code.contains(&bad_add_w1_w8),
+        "escaped alias write `[rcx]` must not forward stale `[rsp+0x10]`: {:x?}",
+        b.code
+    );
+
+    // 4. ALCHEMY Wave 2 lookahead: `MOV D, S; NOT D; SAR D, #k` -> single `MVN D, S, ASR #k`!
+    let mov_not_sar64 = [
+        0x48, 0x89, 0xc8, // mov rax, rcx
+        0x48, 0xf7, 0xd0, // not rax
+        0x48, 0xc1, 0xf8, 0x05, // sar rax, 5
+        0x31, 0xd2, // xor edx, edx
+        0xc3, // ret
+    ];
+    let b = v2::compile_block(0x1000, &mov_not_sar64, cfg, false);
+    let expected_mvn64 = 0xaa20_0000 | (2 << 22) | (0 << 16) | (5 << 10) | (31 << 5) | 8;
+    assert!(
+        b.code.contains(&expected_mvn64),
+        "expected mvn x8, x0, asr #5 in {:x?}",
+        b.code
+    );
+
+    let mov_not_sar32 = [
+        0x89, 0xc8, // mov eax, ecx
+        0xf7, 0xd0, // not eax
+        0xc1, 0xf8, 0x03, // sar eax, 3
+        0x31, 0xd2, // xor edx, edx
+        0xc3, // ret
+    ];
+    let b = v2::compile_block(0x1000, &mov_not_sar32, cfg, false);
+    let expected_mvn32 = 0x2a20_0000 | (2 << 22) | (0 << 16) | (3 << 10) | (31 << 5) | 8;
+    assert!(
+        b.code.contains(&expected_mvn32),
+        "expected mvn w8, w0, asr #3 in {:x?}",
+        b.code
+    );
+
+    // Negative test: `MOV+NOT+SHR` MUST NEVER fuse into `MVN LSR`!
+    let mov_not_shr64 = [
+        0x48, 0x89, 0xc8, // mov rax, rcx
+        0x48, 0xf7, 0xd0, // not rax
+        0x48, 0xc1, 0xe8, 0x05, // shr rax, 5
+        0x31, 0xd2, // xor edx, edx
+        0xc3, // ret
+    ];
+    let b = v2::compile_block(0x1000, &mov_not_shr64, cfg, false);
+    let bad_mvn_lsr = 0xaa20_0000 | (1 << 22) | (0 << 16) | (5 << 10) | (31 << 5) | 8;
+    assert!(
+        !b.code.contains(&bad_mvn_lsr),
+        "MOV+NOT+SHR must NOT fuse into MVN LSR: {:x?}",
         b.code
     );
 }
