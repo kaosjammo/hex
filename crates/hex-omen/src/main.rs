@@ -88,6 +88,8 @@ fn main() -> io::Result<()> {
         let (mut state, mut scratch) = read_state(&mut input)?;
         let start = state.rip;
         let mut blocks = std::collections::BTreeMap::new();
+        let mut daz_active = (state.mxcsr & 0x40) != 0;
+        let mut fp_exact = false;
         let mut words = 0u32;
         let mut steps = 0;
         // Count and dump each distinct entry once, even on a loop. SPELL
@@ -101,6 +103,10 @@ fn main() -> io::Result<()> {
         while let Some(rest) = bytes.get(state.rip.wrapping_sub(start) as usize..) {
             if rest.is_empty() {
                 break;
+            }
+            if !daz_active && (state.mxcsr & 0x40) != 0 {
+                daz_active = true;
+                blocks.clear();
             }
             steps += 1;
             assert!(steps <= 1024, "runaway OMEN snippet");
@@ -117,6 +123,8 @@ fn main() -> io::Result<()> {
                             has_crc32: tier[0] == 2,
                             has_crypto: tier[0] == 2,
                             escape_tso: tier[0] == 2,
+                            daz_active,
+                            fp_exact: fp_exact || daz_active,
                             ..Default::default()
                         };
                         hex_charm::v2::compile_block(state.rip, rest, cfg, tier[0] != 9).code
@@ -151,6 +159,11 @@ fn main() -> io::Result<()> {
                 } else {
                     run(&mut state);
                 }
+            }
+            if state.exit_kind == hex_state::ExitKind::FpDeopt as u32 {
+                fp_exact = true;
+                blocks.clear();
+                continue;
             }
             if state.exit_kind != hex_state::ExitKind::Continue as u32 {
                 break;

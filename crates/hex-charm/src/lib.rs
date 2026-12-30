@@ -27,6 +27,15 @@ pub struct CharmConfig {
     pub escape_tso: bool,
     /// v2 diagnostics only. Ordinary guest accesses lose TSO ordering.
     pub v2_diag_no_barriers: bool,
+    /// Sound single-thread mode: set ONLY while the process has 1 thread (revoked on Thread 2).
+    pub single_thread: bool,
+    /// True if `MXCSR.DAZ` (bit 6) has ever been observed set in this process.
+    /// When false, `cmpss/cmpsd/cmpps/cmppd` and `cvttpd2dq` use fast native NEON paths
+    /// with a runtime guard on `ldmxcsr/fxrstor/xrstor`.
+    pub daz_active: bool,
+    /// True to force per-instruction exact NaN checking instead of `FPSR.IOC`-guarded
+    /// speculative hardware FP (set automatically for any site that triggers `ExitKind::FpDeopt`).
+    pub fp_exact: bool,
     /// Host supports Armv8.3-A LRCPC (LDAPR/LDAPRB/LDAPRH).
     pub has_lrcpc: bool,
     /// Host supports Armv8.4-A LRCPC2 (LDAPUR/STLUR with ±256-byte signed offset).
@@ -59,6 +68,9 @@ impl Default for CharmConfig {
             trace_fusion: true,
             escape_tso: false,
             v2_diag_no_barriers: false,
+            single_thread: false,
+            daz_active: true,
+            fp_exact: true,
             has_lrcpc: false,
             has_lrcpc2: false,
             has_lse: false,
@@ -108,6 +120,8 @@ pub struct CompiledCharm {
     /// For a fault in guest code, copy X[pins[g]] into gpr[g] for non-zero
     /// entries before recovery. This map is invariant across all trace joins.
     pub pins: [u8; 16],
+    /// Trace-local remapping of guest `xmm14`/`xmm15` into unused host `v0..v13` (`0xff` = unremapped).
+    pub xmm_remap: [u8; 2],
     pub block_count: usize,
 }
 
@@ -155,6 +169,7 @@ pub fn compile_trace(
         link_sites: Vec::new(),
         alt_entries: Vec::new(),
         pins,
+        xmm_remap: [0xff, 0xff],
         block_count: t.blocks,
     };
     let live = cfg.dead_flags.then(|| liveness::analyse(&t));

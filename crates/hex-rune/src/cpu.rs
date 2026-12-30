@@ -82,14 +82,33 @@ impl core::fmt::Display for HostArm64Features {
     }
 }
 
-// Windows PF_* indices for CX8, MMX, SSE, TSC, PAE, SSE2, DAZ, NX,
-// SSE3 (13), CX16 (14), fast fail (23), RDTSCP (32), SSSE3 (36), SSE4.1 (37), SSE4.2 (38).
+#[inline]
+fn v2_enabled() -> bool {
+    #[cfg(target_arch = "arm64ec")]
+    {
+        crate::config::get().v2
+    }
+    #[cfg(not(target_arch = "arm64ec"))]
+    {
+        true
+    }
+}
+
+// Windows PF_* indices:
+// - RUNE v2: CX8, MMX, SSE, TSC, PAE, SSE2, DAZ, NX, SSE3 (13), CX16 (14), fast fail (23),
+//   RDTSCP (32), SSSE3 (36), SSE4.1 (37), SSE4.2 (38).
+// - Legacy Stage 3A / SPELL: conservative baseline SSE2 + CX16 + RDTSCP (no SSE3..SSE4.2).
 // Do not advertise AVX (39), AVX2 (40), FMA, or XSAVE (17).
 pub fn feature(index: u32) -> u8 {
-    u8::from(matches!(
-        index,
-        2 | 3 | 6 | 8 | 9 | 10 | 11 | 12 | 13 | 14 | 23 | 32 | 36 | 37 | 38
-    ))
+    feature_for_engine(index, v2_enabled())
+}
+
+pub fn feature_for_engine(index: u32, v2: bool) -> u8 {
+    u8::from(match index {
+        2 | 3 | 6 | 8 | 9 | 10 | 11 | 12 | 14 | 23 | 32 => true,
+        13 | 36 | 37 | 38 => v2,
+        _ => false,
+    })
 }
 
 #[repr(C)]
@@ -111,46 +130,66 @@ pub fn update(info: &mut Info) {
 }
 
 pub fn cpuid(state: &mut GuestState) {
+    cpuid_for_engine(state, v2_enabled());
+}
+
+pub fn cpuid_for_engine(state: &mut GuestState, v2: bool) {
     let leaf = state.gpr[RAX] as u32;
     let subleaf = state.gpr[RCX] as u32;
-    let crypto_bits = if HOST_CRYPTO.load(Ordering::Acquire) {
+    let crypto_bits = if v2 && HOST_CRYPTO.load(Ordering::Acquire) {
         (1 << 1) | (1 << 25) // PCLMULQDQ | AES
     } else {
         0
     };
-    let [a, b, c, d] = match (leaf, subleaf) {
-        (0, _) => [
-            7,
-            u32::from_le_bytes(*b"Genu"),
-            u32::from_le_bytes(*b"ntel"),
-            u32::from_le_bytes(*b"ineI"),
-        ],
-        // Leaf 1 ECX: SSE3(0), SSSE3(9), CX16(13), SSE4.1(19), SSE4.2(20), MOVBE(22), POPCNT(23)
-        // + PCLMULQDQ(1)/AES(25) when host crypto is present. FMA/XSAVE/OSXSAVE/AVX stay 0.
-        (1, _) => [
-            0x6f6,
-            8 << 8,
-            (1 << 0)
-                | (1 << 9)
-                | (1 << 13)
-                | (1 << 19)
-                | (1 << 20)
-                | (1 << 22)
-                | (1 << 23)
-                | crypto_bits,
-            0x078b_fbff,
-        ],
-        // Leaf 7 subleaf 0 EBX: BMI1(3), BMI2(8). AVX2(5) stays 0.
-        (7, 0) => [0, (1 << 3) | (1 << 8), 0, 0],
-        (0x80000000, _) => [0x80000001, 0, 0, 0],
-        // Extended leaf 0x80000001 ECX: LAHF_LM(0), ABM/LZCNT(5).
-        (0x80000001, _) => [
-            0,
-            0,
-            (1 << 0) | (1 << 5),
-            (1 << 11) | (1 << 20) | (1 << 27) | (1 << 29),
-        ],
-        _ => [0; 4],
+    let [a, b, c, d] = if v2 {
+        match (leaf, subleaf) {
+            (0, _) => [
+                7,
+                u32::from_le_bytes(*b"Genu"),
+                u32::from_le_bytes(*b"ntel"),
+                u32::from_le_bytes(*b"ineI"),
+            ],
+            // Leaf 1 ECX: SSE3(0), SSSE3(9), CX16(13), SSE4.1(19), SSE4.2(20), MOVBE(22), POPCNT(23)
+            // + PCLMULQDQ(1)/AES(25) when host crypto is present. FMA/XSAVE/OSXSAVE/AVX stay 0.
+            (1, _) => [
+                0x6f6,
+                8 << 8,
+                (1 << 0)
+                    | (1 << 9)
+                    | (1 << 13)
+                    | (1 << 19)
+                    | (1 << 20)
+                    | (1 << 22)
+                    | (1 << 23)
+                    | crypto_bits,
+                0x078b_fbff,
+            ],
+            // Leaf 7 subleaf 0 EBX: BMI1(3), BMI2(8). AVX2(5) stays 0.
+            (7, 0) => [0, (1 << 3) | (1 << 8), 0, 0],
+            (0x80000000, _) => [0x80000001, 0, 0, 0],
+            // Extended leaf 0x80000001 ECX: LAHF_LM(0), ABM/LZCNT(5).
+            (0x80000001, _) => [
+                0,
+                0,
+                (1 << 0) | (1 << 5),
+                (1 << 11) | (1 << 20) | (1 << 27) | (1 << 29),
+            ],
+            _ => [0; 4],
+        }
+    } else {
+        // Legacy Stage 3A / SPELL: conservative AMD64 baseline (SSE2 + CX16 + RDTSCP).
+        match leaf {
+            0 => [
+                1,
+                u32::from_le_bytes(*b"Genu"),
+                u32::from_le_bytes(*b"ntel"),
+                u32::from_le_bytes(*b"ineI"),
+            ],
+            1 => [0x6f6, 8 << 8, 1 << 13, 0x078b_fbff],
+            0x80000000 => [0x80000001, 0, 0, 0],
+            0x80000001 => [0, 0, 1, (1 << 11) | (1 << 20) | (1 << 27) | (1 << 29)],
+            _ => [0; 4],
+        }
     };
     for (reg, value) in [(RAX, a), (RBX, b), (RCX, c), (RDX, d)] {
         state.gpr[reg] = value as u64;
@@ -169,6 +208,26 @@ mod tests {
         );
         assert_eq!(HostArm64Features(Some(0)).to_string(), "none");
         assert_eq!(HostArm64Features(None).to_string(), "unknown");
+    }
+
+    #[test]
+    fn legacy_engine_hides_extended_cpuid() {
+        let mut legacy = GuestState::default();
+        legacy.gpr[RAX] = 0;
+        cpuid_for_engine(&mut legacy, false);
+        assert_eq!(legacy.gpr[RAX], 1);
+        legacy.gpr[RAX] = 1;
+        cpuid_for_engine(&mut legacy, false);
+        assert_eq!(legacy.gpr[RCX], 1 << 13);
+        legacy.gpr[RAX] = 7;
+        legacy.gpr[RCX] = 0;
+        cpuid_for_engine(&mut legacy, false);
+        assert_eq!(legacy.gpr[RBX], 0);
+        assert_eq!(feature_for_engine(13, false), 0);
+        assert_eq!(feature_for_engine(36, false), 0);
+        assert_eq!(feature_for_engine(37, false), 0);
+        assert_eq!(feature_for_engine(38, false), 0);
+        assert_eq!(feature_for_engine(14, false), 1);
     }
 
     #[test]

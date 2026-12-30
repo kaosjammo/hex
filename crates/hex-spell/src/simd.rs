@@ -579,16 +579,13 @@ impl Asm {
             }
             return Ok(());
         }
-        if matches!(m, Minps | Maxps | Minpd | Maxpd) {
+        if matches!(m, Minps | Minpd | Maxps | Maxpd) {
             if matches!(m, Minps | Minpd) {
-                self.emit(0x6ea0e422 | ty); // fcmgt v2, v1, v0 (v1 > v0 => v0 < v1)
+                self.emit(0x6ea0_e422 | ty); // fcmgt v2, v1, v0
             } else {
-                self.emit(0x6ea1e402 | ty); // fcmgt v2, v0, v1 (v0 > v1)
+                self.emit(0x6ea1_e402 | ty); // fcmgt v2, v0, v1
             }
-            // Select v0 where mask v2 is 1, else v1: v1 ^ ((v0 ^ v1) & v2) (max 2 live vectors for v2 lower)
-            self.emit(0x6e211c00); // eor v0, v0, v1
-            self.emit(0x4e221c00); // and v0, v0, v2
-            self.emit(0x6e211c00); // eor v0, v0, v1
+            self.emit(0x6ee2_1c20); // bif v0.16b, v1.16b, v2.16b
             self.vstore(0, STATE, o, 128);
             return Ok(());
         }

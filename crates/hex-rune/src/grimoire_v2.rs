@@ -25,7 +25,7 @@ use hex_state::{FlagOp, FlagRecipe};
 pub const MAGIC: [u8; 8] = *b"HEXGRIM2";
 pub const FORMAT_VERSION: u32 = 1;
 /// Bump whenever RUNE v2 codegen, register mapping, or ABI layout changes.
-pub const CODEGEN_REV: u32 = 12;
+pub const CODEGEN_REV: u32 = 18;
 pub const HEADER_SIZE: usize = 88;
 pub const DIR_ENTRY_SIZE: usize = 16;
 pub const TRACE_HDR_SIZE: usize = 24;
@@ -155,6 +155,9 @@ pub fn compute_abi_flags(
         | ((c.v2_diag_no_barriers as u64) << 9)
         | ((c.has_lrcpc2 as u64) << 10)
         | ((c.has_crc32 as u64) << 11)
+        | ((c.single_thread as u64) << 12)
+        | ((c.daz_active as u64) << 13)
+        | ((c.fp_exact as u64) << 14)
         | (((c.max_trace_blocks as u64) & 0xff) << 16)
         | (((c.max_trace_insns as u64) & 0xffff) << 24)
         | ((CODEGEN_REV as u64) << 48)
@@ -201,6 +204,13 @@ fn flag_op_from_u8(v: u8) -> Option<FlagOp> {
         15 => Some(FlagOp::DecCpsrC),
         16 => Some(FlagOp::DecCpsrCInv),
         17 => Some(FlagOp::Bt),
+        18 => Some(FlagOp::Rol),
+        19 => Some(FlagOp::Ror),
+        20 => Some(FlagOp::Imul),
+        21 => Some(FlagOp::Shl),
+        22 => Some(FlagOp::Shr),
+        23 => Some(FlagOp::Sar),
+        24 => Some(FlagOp::FpCmp),
         _ => None,
     }
 }
@@ -392,6 +402,7 @@ pub struct LoadedGrimoire<'a> {
 }
 
 impl<'a> LoadedGrimoire<'a> {
+    #[allow(dead_code)]
     pub fn parse_and_validate(bytes: &'a [u8], expected: ImageIdentity) -> Option<Self> {
         if bytes.len() < HEADER_SIZE || bytes[..8] != MAGIC {
             return None;
@@ -523,6 +534,7 @@ impl<'a> LoadedGrimoire<'a> {
 /// Build a complete serialized `HEXGRIM2` file by merging optional existing loaded
 /// entries with newly recorded traces (last write per `guest_rva` wins, so
 /// self-healed unaligned recompilations supersede earlier entries).
+#[allow(dead_code)]
 pub fn build_file(
     id: ImageIdentity,
     unaligned: &[u64],
@@ -638,7 +650,7 @@ mod runtime_cache {
         dispatch::read,
         runtime::{log, peb},
     };
-    use alloc::{boxed::Box, format};
+    use alloc::format;
     use core::cell::UnsafeCell;
     use core::sync::atomic::Ordering::*;
 
@@ -750,28 +762,6 @@ mod runtime_cache {
             len: u32,
             class: u32,
         ) -> i32;
-        fn NtCreateSection(
-            section: *mut usize,
-            access: u32,
-            attr: usize,
-            size: usize,
-            protect: u32,
-            flags: u32,
-            file: usize,
-        ) -> i32;
-        fn NtMapViewOfSection(
-            section: usize,
-            process: isize,
-            base: *mut usize,
-            zero: usize,
-            commit: usize,
-            offset: usize,
-            len: *mut usize,
-            inherit: u32,
-            alloc: u32,
-            protect: u32,
-        ) -> i32;
-        fn NtUnmapViewOfSection(process: isize, base: usize) -> i32;
         fn NtClose(handle: usize) -> i32;
     }
 
@@ -1175,55 +1165,6 @@ mod runtime_cache {
         }
     }
 
-    fn try_map_existing(nt_path: &[u16], id: ImageIdentity) -> Option<(usize, LoadedGrimoire<'static>)> {
-        let len = u16::try_from(nt_path.len() * 2).ok()?;
-        let unicode = Unicode {
-            len,
-            cap: len,
-            data: nt_path.as_ptr(),
-        };
-        let attr = Attributes {
-            len: size_of::<Attributes>() as u32,
-            root: 0,
-            name: &unicode,
-            flags: 64,
-            sd: 0,
-            qos: 0,
-        };
-        let mut io = [0usize; 2];
-        let mut file = Handle(0);
-        let mut section = Handle(0);
-        unsafe {
-            if NtOpenFile(&mut file.0, 0x100081, &attr, io.as_mut_ptr(), 5, 0x60) < 0 {
-                return None;
-            }
-            let mut info = [0u64; 3];
-            if NtQueryInformationFile(file.0, io.as_mut_ptr(), info.as_mut_ptr(), 24, 5) < 0 {
-                return None;
-            }
-            let size = info[1] as usize;
-            if size < HEADER_SIZE
-                || size > 256 * 1024 * 1024
-                || NtCreateSection(&mut section.0, 4, 0, 0, 2, 0x8000000, file.0) < 0
-            {
-                return None;
-            }
-            let mut addr = 0usize;
-            let mut map_len = 0usize;
-            if NtMapViewOfSection(section.0, -1, &mut addr, 0, 0, 0, &mut map_len, 2, 0, 2) < 0 {
-                return None;
-            }
-            if map_len >= size {
-                let bytes = core::slice::from_raw_parts(addr as *const u8, size);
-                if let Some(loaded) = LoadedGrimoire::parse_and_validate(bytes, id) {
-                    return Some((addr, loaded));
-                }
-            }
-            NtUnmapViewOfSection(-1, addr);
-        }
-        None
-    }
-
     pub fn init(cfg: Config, cache_dir: &[u16], explicit_enable: bool) {
         if !cfg.v2 || cfg.hot || !cfg.cache {
             return;
@@ -1252,10 +1193,17 @@ mod runtime_cache {
             if !unaligned.is_empty() {
                 crate::tso_guard::seed_unaligned(&unaligned);
             }
-            ENTRY_COUNT.store(streamed.header.entry_count as u64, Release);
+            let cnt = streamed.header.entry_count;
+            ENTRY_COUNT.store(cnt as u64, Release);
             *STREAM.lock() = Some(streamed);
             VIEW_CLOSING.store(false, Release);
             LAST_HIT_TICK.store(cntvct(), Relaxed);
+            // Existing cache was recorded under `mt=1` (`single_thread=false`): pre-enable
+            // multi-threaded mode at ProcessInit so warm runs hit all cached startup traces
+            // directly instead of compiling & invalidating ~12k throwaway `mt=0` traces!
+            if cnt > 0 {
+                crate::dispatch::mark_multi_threaded_from_cache();
+            }
         }
 
         let mut rec = REC.lock();
@@ -1378,6 +1326,33 @@ mod runtime_cache {
         }
     }
 
+    fn write_exact_at(file: usize, offset: usize, src: &[u8]) -> bool {
+        let mut done = 0usize;
+        let mut io = [0usize; 2];
+        while done < src.len() {
+            let off = (offset + done) as i64;
+            let chunk = (src.len() - done).min(4 * 1024 * 1024);
+            let st = unsafe {
+                NtWriteFile(
+                    file,
+                    0,
+                    0,
+                    0,
+                    io.as_mut_ptr(),
+                    src.as_ptr().add(done),
+                    chunk as u32,
+                    (&off as *const i64) as usize,
+                    0,
+                )
+            };
+            if st < 0 || io[1] == 0 {
+                return false;
+            }
+            done += io[1];
+        }
+        true
+    }
+
     pub fn flush_to_disk() {
         if DISABLED.load(Acquire) {
             log(format_args!(
@@ -1390,48 +1365,83 @@ mod runtime_cache {
             return;
         }
         ACTIVE.store(false, Release);
-        let rec = REC.lock();
+        let mut rec = REC.lock();
         let Some(id) = rec.identity else {
             return;
         };
         let unaligned = crate::tso_guard::snapshot_unaligned();
         let has_existing = ENTRY_COUNT.load(Acquire) > 0 || HIT_COUNT.load(Relaxed) > 0;
-        if (rec.records.is_empty() || (has_existing && rec.records.len() < 32))
+        if (rec.records.is_empty() || (has_existing && rec.records.len() < 128))
             && unaligned.len() <= rec.initial_unaligned_count
         {
             return;
         }
         VIEW_CLOSING.store(true, SeqCst);
-        *STREAM.lock() = None;
-        let mut loaded_ptr: *mut LoadedGrimoire<'static> = core::ptr::null_mut();
-        let mut temp_view = 0usize;
-        if has_existing
-            && let Some((addr, loaded)) = try_map_existing(&rec.nt_path, id)
-        {
-            temp_view = addr;
-            loaded_ptr = Box::into_raw(Box::new(loaded));
+        let mut existing_stream = STREAM.lock().take();
+        if has_existing && existing_stream.is_none() {
+            existing_stream = try_open_streamed(&rec.nt_path, id).map(|(s, _)| s);
         }
-        let loaded_ref = unsafe { loaded_ptr.as_ref() };
-        let file_bytes = build_file(id, &unaligned, loaded_ref, &rec.records, &rec.buf);
-        // Unmap the existing read-only view BEFORE overwriting on Windows/Wine to avoid
-        // STATUS_SHARING_VIOLATION.
-        if !loaded_ptr.is_null() {
-            unsafe {
-                drop(Box::from_raw(loaded_ptr));
+
+        // Build deduplicated directory without mapping or buffering the full file in RAM
+        // (eliminates the ~37 MiB Peak PSS spike at ProcessTerm on large binaries like OpenTTD!).
+        let ex_len = existing_stream.as_ref().map_or(0, |s| s.dir.len());
+        let mut entries: Vec<(u32, u32, bool, u32, u32)> =
+            Vec::with_capacity(ex_len + rec.records.len());
+        if let Some(ex) = existing_stream.as_ref() {
+            for &(rva, off, len) in &ex.dir {
+                entries.push((rva, 0, false, off, len));
             }
         }
-        if temp_view != 0 {
-            unsafe {
-                NtUnmapViewOfSection(-1, temp_view);
+        for (seq, &(rva, off, len)) in rec.records.iter().enumerate() {
+            entries.push((rva, (seq as u32).saturating_add(1), true, off, len));
+        }
+        entries.sort_unstable_by_key(|&(rva, seq, _, _, _)| (rva, seq));
+        let mut dedup: Vec<(u32, bool, u32, u32)> = Vec::with_capacity(entries.len());
+        for (rva, _, is_new, off, len) in entries {
+            if let Some(last) = dedup.last_mut()
+                && last.0 == rva
+            {
+                *last = (rva, is_new, off, len);
+            } else {
+                dedup.push((rva, is_new, off, len));
             }
         }
-        let Some(len_u16) = u16::try_from(rec.nt_path.len() * 2).ok() else {
+
+        let unaligned_off = HEADER_SIZE;
+        let dir_off = unaligned_off + unaligned.len() * 8;
+        let payload_base = dir_off + dedup.len() * DIR_ENTRY_SIZE;
+        let mut hdr = [0u8; HEADER_SIZE];
+        hdr[0..8].copy_from_slice(&MAGIC);
+        hdr[8..12].copy_from_slice(&FORMAT_VERSION.to_le_bytes());
+        hdr[12..16].copy_from_slice(&CODEGEN_REV.to_le_bytes());
+        hdr[24..32].copy_from_slice(&id.image_base.to_le_bytes());
+        hdr[32..40].copy_from_slice(&id.img_anchor.to_le_bytes());
+        hdr[40..44].copy_from_slice(&id.timestamp.to_le_bytes());
+        hdr[44..48].copy_from_slice(&id.size_of_image.to_le_bytes());
+        hdr[48..52].copy_from_slice(&id.entry_rva.to_le_bytes());
+        hdr[52..56].copy_from_slice(&(unaligned.len() as u32).to_le_bytes());
+        hdr[56..64].copy_from_slice(&id.text_hash.to_le_bytes());
+        hdr[64..72].copy_from_slice(&id.abi_flags.to_le_bytes());
+        hdr[72..76].copy_from_slice(&(unaligned_off as u32).to_le_bytes());
+        hdr[76..80].copy_from_slice(&(dedup.len() as u32).to_le_bytes());
+        hdr[80..84].copy_from_slice(&(dir_off as u32).to_le_bytes());
+        hdr[84..88].copy_from_slice(&0u32.to_le_bytes());
+
+        // When merging with an existing open file, stage to `<nt_path>.tmp` (FILE_DELETE_ON_CLOSE)
+        // in 64 KiB chunks, close the existing reader, then stream-copy `.tmp` -> `<nt_path>`.
+        // When writing fresh (no existing file), stream directly to `<nt_path>`!
+        let needs_tmp = existing_stream.is_some();
+        let mut target_path = rec.nt_path.clone();
+        if needs_tmp {
+            target_path.extend(".tmp".encode_utf16());
+        }
+        let Some(len_u16) = u16::try_from(target_path.len() * 2).ok() else {
             return;
         };
         let unicode = Unicode {
             len: len_u16,
             cap: len_u16,
-            data: rec.nt_path.as_ptr(),
+            data: target_path.as_ptr(),
         };
         let attr = Attributes {
             len: size_of::<Attributes>() as u32,
@@ -1442,20 +1452,25 @@ mod runtime_cache {
             qos: 0,
         };
         let mut io = [0usize; 2];
-        let mut file = Handle(0);
-        // FILE_GENERIC_WRITE = 0x120116, FILE_ATTRIBUTE_NORMAL = 0x80, FILE_OVERWRITE_IF = 5,
-        // FILE_SYNCHRONOUS_IO_NONALERT | FILE_NON_DIRECTORY_FILE = 0x60
+        let mut out_file = Handle(0);
+        // If `needs_tmp`: DELETE | FILE_GENERIC_READ | FILE_GENERIC_WRITE = 0x13019f,
+        // options = FILE_DELETE_ON_CLOSE (0x1000) | FILE_SYNCHRONOUS_IO_NONALERT | FILE_NON_DIRECTORY_FILE (0x60).
+        let (access, options) = if needs_tmp {
+            (0x13019fu32, 0x1060u32)
+        } else {
+            (0x120116u32, 0x60u32)
+        };
         let status = unsafe {
             NtCreateFile(
-                &mut file.0,
-                0x120116,
+                &mut out_file.0,
+                access,
                 &attr,
                 io.as_mut_ptr(),
                 core::ptr::null(),
                 0x80,
                 0,
                 5,
-                0x60,
+                options,
                 0,
                 0,
             )
@@ -1464,34 +1479,156 @@ mod runtime_cache {
             log(format_args!("grimoire_v2 save open failed status={status:#x}"));
             return;
         }
-        let mut written = 0usize;
-        while written < file_bytes.len() {
-            let chunk = (file_bytes.len() - written).min(4 * 1024 * 1024);
-            let off = written as i64;
+
+        let mut hasher = FastHasher64::new(0xcbf2_9ce4_8422_2325);
+        hasher.update(&hdr[24..]);
+        let mut stage = alloc::vec![0u8; STREAM_WIN_SIZE];
+        let mut stage_len = 0usize;
+        let mut file_pos = 0usize;
+        let flush_stage = |file: usize, buf: &[u8], len: &mut usize, pos: &mut usize| -> bool {
+            if *len == 0 {
+                return true;
+            }
+            let ok = write_exact_at(file, *pos, &buf[..*len]);
+            *pos += *len;
+            *len = 0;
+            ok
+        };
+        let mut push_bytes = |data: &[u8], hash: bool| -> bool {
+            if hash {
+                hasher.update(data);
+            }
+            let mut rem = data;
+            while !rem.is_empty() {
+                let space = stage.len() - stage_len;
+                let take = rem.len().min(space);
+                stage[stage_len..stage_len + take].copy_from_slice(&rem[..take]);
+                stage_len += take;
+                rem = &rem[take..];
+                if stage_len == stage.len()
+                    && !flush_stage(out_file.0, &stage, &mut stage_len, &mut file_pos)
+                {
+                    return false;
+                }
+            }
+            true
+        };
+
+        if !push_bytes(&hdr, false) {
+            return;
+        }
+        for &rip in &unaligned {
+            if !push_bytes(&rip.to_le_bytes(), true) {
+                return;
+            }
+        }
+        let mut cur_off = payload_base as u32;
+        for &(rva, _, _, len) in &dedup {
+            let mut de = [0u8; DIR_ENTRY_SIZE];
+            de[0..4].copy_from_slice(&rva.to_le_bytes());
+            de[4..8].copy_from_slice(&cur_off.to_le_bytes());
+            de[8..12].copy_from_slice(&len.to_le_bytes());
+            if !push_bytes(&de, true) {
+                return;
+            }
+            cur_off = cur_off.wrapping_add(len);
+        }
+        let mut copy_buf = alloc::vec![0u8; STREAM_WIN_SIZE];
+        for &(_, is_new, off, len) in &dedup {
+            if is_new {
+                let slice = &rec.buf[off as usize..(off + len) as usize];
+                if !push_bytes(slice, true) {
+                    return;
+                }
+            } else if let Some(ex) = existing_stream.as_ref() {
+                let mut left = len as usize;
+                let mut roff = off as usize;
+                while left > 0 {
+                    let take = left.min(copy_buf.len());
+                    if !StreamedGrimoire::read_exact_at(ex.file.0, roff, &mut copy_buf[..take]) {
+                        return;
+                    }
+                    if !push_bytes(&copy_buf[..take], true) {
+                        return;
+                    }
+                    roff += take;
+                    left -= take;
+                }
+            } else {
+                return;
+            }
+        }
+        if !flush_stage(out_file.0, &stage, &mut stage_len, &mut file_pos) {
+            return;
+        }
+        let checksum = hasher.finish();
+        hdr[16..24].copy_from_slice(&checksum.to_le_bytes());
+        if !write_exact_at(out_file.0, 0, &hdr) {
+            return;
+        }
+        let total_written = file_pos;
+
+        // Free recording buffers and close existing reader BEFORE overwriting final path.
+        let new_count = rec.records.len();
+        rec.records = Vec::new();
+        rec.buf = Vec::new();
+        drop(dedup);
+        drop(existing_stream);
+
+        if needs_tmp {
+            let Some(flen_u16) = u16::try_from(rec.nt_path.len() * 2).ok() else {
+                return;
+            };
+            let funicode = Unicode {
+                len: flen_u16,
+                cap: flen_u16,
+                data: rec.nt_path.as_ptr(),
+            };
+            let fattr = Attributes {
+                len: size_of::<Attributes>() as u32,
+                root: 0,
+                name: &funicode,
+                flags: 64,
+                sd: 0,
+                qos: 0,
+            };
+            let mut final_file = Handle(0);
             let st = unsafe {
-                NtWriteFile(
-                    file.0,
-                    0,
-                    0,
-                    0,
+                NtCreateFile(
+                    &mut final_file.0,
+                    0x120116,
+                    &fattr,
                     io.as_mut_ptr(),
-                    file_bytes.as_ptr().add(written),
-                    chunk as u32,
-                    (&off as *const i64) as usize,
+                    core::ptr::null(),
+                    0x80,
+                    0,
+                    5,
+                    0x60,
+                    0,
                     0,
                 )
             };
-            if st < 0 || io[1] == 0 {
-                log(format_args!("grimoire_v2 save write failed status={st:#x}"));
+            if st < 0 {
+                log(format_args!("grimoire_v2 save final open failed status={st:#x}"));
                 return;
             }
-            written += io[1];
+            let mut pos = 0usize;
+            while pos < total_written {
+                let take = (total_written - pos).min(copy_buf.len());
+                if !StreamedGrimoire::read_exact_at(out_file.0, pos, &mut copy_buf[..take])
+                    || !write_exact_at(final_file.0, pos, &copy_buf[..take])
+                {
+                    log(format_args!("grimoire_v2 save stream copy failed at {pos}"));
+                    return;
+                }
+                pos += take;
+            }
         }
         if cfg!(feature = "trace") {
             log(format_args!(
                 "grimoire_v2 saved bytes={} records={} unaligned={}",
-                written,
-                rec.records.len(),
+                total_written,
+                new_count,
                 unaligned.len()
             ));
         }
@@ -1614,6 +1751,42 @@ mod tests {
         let mut wrong_text = id;
         wrong_text.text_hash ^= 1;
         assert!(LoadedGrimoire::parse_and_validate(&merged, wrong_text).is_none());
+    }
+
+    #[test]
+    fn flag_op_roundtrip_all_variants() {
+        let ops = [
+            FlagOp::None,
+            FlagOp::Add,
+            FlagOp::Sub,
+            FlagOp::Cmp,
+            FlagOp::Logic,
+            FlagOp::Test,
+            FlagOp::Inc,
+            FlagOp::Dec,
+            FlagOp::ZeroConst,
+            FlagOp::IncCf0,
+            FlagOp::IncCf1,
+            FlagOp::DecCf0,
+            FlagOp::DecCf1,
+            FlagOp::IncCpsrC,
+            FlagOp::IncCpsrCInv,
+            FlagOp::DecCpsrC,
+            FlagOp::DecCpsrCInv,
+            FlagOp::Bt,
+            FlagOp::Rol,
+            FlagOp::Ror,
+            FlagOp::Imul,
+            FlagOp::Shl,
+            FlagOp::Shr,
+            FlagOp::Sar,
+            FlagOp::FpCmp,
+        ];
+        for (i, &op) in ops.iter().enumerate() {
+            assert_eq!(op as u8, i as u8);
+            assert_eq!(flag_op_from_u8(op as u8), Some(op));
+        }
+        assert_eq!(flag_op_from_u8(ops.len() as u8), None);
     }
 
     #[test]

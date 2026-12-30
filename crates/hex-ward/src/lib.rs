@@ -2142,6 +2142,17 @@ unsafe fn publish_inner(
             }
             let mut batch = FlushBatch::new();
             if found != NONE {
+                // If another thread already published a live persistent trace for this exact
+                // guest RIP while we were compiling, keep the winning entry intact! Replacing it
+                // would revoke its `pad_gates` while leaving its `alt_entries` pointing into the
+                // revoked body (causing repeated REVOKE_STUB exits on every iteration).
+                let existing_persistent = {
+                    let prev = t.nodes.get(found);
+                    persistent && prev.is_persistent() && prev.guest_len > 1
+                };
+                if existing_persistent {
+                    return PublishStep::Done(false);
+                }
                 let sb = {
                     let prev = t.nodes.get(found);
                     (prev.is_persistent() && prev.has_any_gate())

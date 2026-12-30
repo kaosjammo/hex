@@ -213,6 +213,8 @@ hex_v2_flush_flags:
     stp x6, x7, [x16, #-0x20]
     ldp x6, x7, [x16, #-0x78]
     stur xzr, [x16, #-0x80]
+    tbnz x9, #63, .Llf_with_ovr
+.Llf_no_ovr:
     lsr x10, x9, #6
     tst x9, #32
     csel x7, x10, x7, ne
@@ -415,10 +417,34 @@ hex_v2_flush_flags:
     ldp x6, x7, [x16, #-0x20]
     ret
 
+.Llf_with_ovr:
+    // Save original lazy_op (bits [63:60] = [ovr_en, cf_only, CF, OF]) and LR in
+    // dead lazy_lhs/lazy_rhs slots (lazy_op is already cleared to 0).
+    stp x9, x30, [x16, #-0x78]
+    and x9, x9, #0xffff
+    bl .Llf_no_ovr
+    ldp x9, x30, [x16, #-0x78]
+    ldr x10, [x17, #0x88]
+    ubfx x12, x9, #61, #1
+    bfxil x10, x12, #0, #1
+    tbnz x9, #62, .Llf_ovr_store
+    ubfx x12, x9, #60, #1
+    bfi x10, x12, #11, #1
+.Llf_ovr_store:
+    str x10, [x17, #0x88]
+    ret
+
 // Fast CF-only materialisation for non-faulting register INC/DEC and ADC/SBB.
 // Preserves all guest regs, x6, x7, x11, x16, x17, sp, v0..v15. Clobbers x9, x10, x12, NZCV.
 hex_v2_flush_cf:
     stur xzr, [x16, #-0x80]
+    tbz x9, #63, .Lcf_no_ovr
+    ldr x10, [x17, #0x88]
+    ubfx x12, x9, #61, #1
+    bfxil x10, x12, #0, #1
+    str x10, [x17, #0x88]
+    ret
+.Lcf_no_ovr:
     and w10, w9, #31
     cmp w10, #14
     b.ne .Lcf_not_sub32_fast

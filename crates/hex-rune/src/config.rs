@@ -10,6 +10,8 @@ pub struct Config {
     pub chain: bool,
     pub ibc: bool,
     pub cache: bool,
+    #[cfg_attr(not(target_arch = "arm64ec"), allow(dead_code))]
+    pub single_thread: bool,
     pub profile: bool,
     #[allow(dead_code)]
     pub strict_tso: bool,
@@ -34,6 +36,7 @@ impl Config {
             chain: true,
             ibc: true,
             cache: true,
+            single_thread: true,
             profile: false,
             strict_tso: false,
             strict_fp_nan: false,
@@ -174,6 +177,7 @@ pub fn init() {
                     v2.strict_fp_nan = flag;
                     cfg.strict_fp_nan = flag;
                 }
+                "HEX_SINGLE_THREAD" => v2.single_thread = flag,
                 "HEX_V2_DIAG_UNSAFE_NO_BARRIERS" => v2.charm.v2_diag_no_barriers = flag,
                 "HEX_V2_CHAIN" => v2.chain = flag,
                 "HEX_V2_INLINE_IBC" => v2.ibc = flag,

@@ -206,6 +206,11 @@ fn is_cpsr_cf_recipe(op: hex_state::FlagOp) -> bool {
     )
 }
 
+#[inline]
+fn uses_cpsr_recipe(op: hex_state::FlagOp) -> bool {
+    is_cpsr_cf_recipe(op) || op == hex_state::FlagOp::FpCmp
+}
+
 fn make_flag_recipe(
     i: &I,
     cf_is_canonical: bool,
@@ -217,6 +222,18 @@ fn make_flag_recipe(
         return None;
     }
     let m = i.mnemonic();
+    if matches!(m, Ucomiss | Ucomisd | Comiss | Comisd) {
+        return Some((
+            FlagRecipe {
+                op: FlagOp::FpCmp,
+                width: 64,
+                lhs_reg: 0xff,
+                rhs_reg: 0xff,
+                imm: 0,
+            },
+            None,
+        ));
+    }
     let w = hex_spell::width(i, 0);
     // Support `BT r32/r64, imm` (updates CF only on top of materialized OF/SF/ZF/AF/PF).
     if m == Bt
@@ -443,9 +460,79 @@ fn make_flag_recipe(
                 } else {
                     None
                 }
+            } else if matches!(m, Add | Sub)
+                && matches!(w, 32 | 64)
+                && i.op1_kind() == OpKind::Memory
+            {
+                Some((
+                    FlagRecipe {
+                        op,
+                        width: w as u8,
+                        lhs_reg,
+                        rhs_reg: hex_state::SCRATCH_T1,
+                        imm: 0,
+                    },
+                    None,
+                ))
             } else {
                 None
             }
+        }
+        // 2-op or 3-op IMUL r32/r64, r32/r64, imm32: defer smulh + CF/OF to fault-time recipe!
+        Imul if matches!(w, 32 | 64) && i.op_count() >= 2 => {
+            let k_lhs = i.op_count() - 2;
+            let k_rhs = i.op_count() - 1;
+            if i.op_kind(k_lhs) == OpKind::Register
+                && i.op_register(k_lhs).is_gpr()
+                && !is_high_byte(i.op_register(k_lhs))
+                && let Ok(v) = i.try_immediate(k_rhs)
+            {
+                let sv = if w == 32 { v as i32 as i64 } else { v as i64 };
+                if sv >= i32::MIN as i64 && sv <= i32::MAX as i64 {
+                    let src_reg = i.op_register(k_lhs).full_register().number() as u8;
+                    let rec_lhs = if src_reg == lhs_reg {
+                        hex_state::SCRATCH_T0
+                    } else {
+                        src_reg
+                    };
+                    return Some((
+                        FlagRecipe {
+                            op: FlagOp::Imul,
+                            width: w as u8,
+                            lhs_reg: rec_lhs,
+                            rhs_reg: 0xff,
+                            imm: sv as i32,
+                        },
+                        None,
+                    ));
+                }
+            }
+            None
+        }
+        // 32/64-bit immediate SHL/SAL/SHR/SAR r, imm (nonzero): defer lazy shift flags via SCRATCH_T0!
+        Shl | Sal | Shr | Sar if matches!(w, 32 | 64) => {
+            if let Ok(v) = i.try_immediate(1) {
+                let k = (v as u32) & (w - 1);
+                if k != 0 {
+                    let op = match m {
+                        Shl | Sal => FlagOp::Shl,
+                        Shr => FlagOp::Shr,
+                        Sar => FlagOp::Sar,
+                        _ => unreachable!(),
+                    };
+                    return Some((
+                        FlagRecipe {
+                            op,
+                            width: w as u8,
+                            lhs_reg: hex_state::SCRATCH_T0,
+                            rhs_reg: 0xff,
+                            imm: k as i32,
+                        },
+                        None,
+                    ));
+                }
+            }
+            None
         }
         _ => None,
     }
@@ -516,13 +603,18 @@ fn preserves_nzcv_in_v2(i: &I) -> bool {
         Leave => i.code() != iced_x86::Code::Leavew,
         Bswap => matches!(w, 32 | 64),
         Cbw | Cwde | Cdqe | Cwd | Cdq | Cqo | Not => true,
-        Movups | Movupd | Movdqu | Movss | Movsd | Movd | Movq | Pxor | Xorps | Xorpd | Por
-        | Orps | Orpd | Pand | Andps | Andpd | Pandn | Andnps | Andnpd | Paddb | Paddw | Paddd
-        | Paddq | Psubb | Psubw | Psubd | Psubq | Pcmpeqb | Pcmpeqw | Pcmpeqd | Pcmpgtb | Pcmpgtw
-        | Pcmpgtd | Pmullw | Pmaxsw | Pminsw | Pmaxub | Pminub | Addss | Addsd | Subss | Subsd
-        | Mulss | Mulsd | Divss | Divsd | Sqrtss | Sqrtsd | Minss | Minsd | Maxss | Maxsd
-        | Cvtsi2ss | Cvtsi2sd | Cvtss2sd | Cvtsd2ss | Cvtss2si | Cvtsd2si | Cvttss2si | Cvttsd2si
-        | Pmovmskb => {
+        Movups | Movupd | Movdqu | Movss | Movsd | Movlpd | Movhpd | Movlps | Movhps | Shufpd
+        | Shufps | Pxor | Xorps | Xorpd | Por | Orps | Orpd | Pand | Andps | Andpd | Pandn
+        | Andnps | Andnpd | Paddb | Paddw | Paddd | Paddq | Psubb | Psubw | Psubd | Psubq
+        | Pcmpeqb | Pcmpeqw | Pcmpeqd | Pcmpgtb | Pcmpgtw | Pcmpgtd | Pmullw | Pmaxsw | Pminsw
+        | Pmaxub | Pminub | Unpcklps | Unpcklpd | Punpcklbw | Punpcklwd | Punpckldq
+        | Punpcklqdq | Unpckhps | Unpckhpd | Punpckhbw | Punpckhwd | Punpckhdq | Punpckhqdq
+        | Cvtsi2ss | Cvtsi2sd | Cvtss2sd | Cvtsd2ss | Movlhps | Movhlps => true,
+        Minps | Minpd | Maxps | Maxpd => {
+            (!i.op0_register().is_xmm() || i.op0_register().number() < 14)
+                || (i.op1_kind() == OpKind::Register && i.op1_register().number() < 14)
+        }
+        Movd | Movq | Pmovmskb | Movmskps | Movmskpd | Pmuludq => {
             (!i.op0_register().is_xmm() || i.op0_register().number() < 14)
                 && (!i.op1_register().is_xmm() || i.op1_register().number() < 14)
         }
@@ -641,8 +733,13 @@ pub(crate) struct V2Live {
     pub fault_recipes: SmallArr<hex_state::FlagRecipe, 64>,
     /// Fault-time flag reconstruction recipe for `leaf_entry_push[k]` (before RSP decrements).
     pub push_recipes: SmallArr<hex_state::FlagRecipe, 64>,
+    /// True if instruction `k` must save its pre-op LHS in `T0` (`x6`) for a downstream fault recipe.
+    pub save_t0: SmallArr<bool, 64>,
     /// Cold-exit lazy-flag recipe to sink into an external taken `Jcc` or `JMP` exit stub.
     pub exit_recipes: SmallArr<hex_state::FlagRecipe, 64>,
+    /// Fall-through lazy-flag recipe to emit after a backward loop-continue `Jcc` when the taken
+    /// target kills flags (e.g. `ucomiss; ja loop_head` rejecting pixels before shading).
+    pub fall_recipes: SmallArr<hex_state::FlagRecipe, 64>,
     /// True at instruction `k` iff incoming `st.nzcv` and `st.recipe` are both `None`
     /// (safe to expose `k` as an independent canonical entry point in WARD).
     pub clean_entry: SmallArr<bool, 64>,
@@ -734,6 +831,49 @@ impl Default for FwdState {
     }
 }
 
+fn preserves_t1_before_fault(i: &I) -> bool {
+    if i.has_lock_prefix()
+        || i.is_string_instruction()
+        || i.is_stack_instruction()
+        || i.segment_prefix() != iced_x86::Register::None
+        || matches!(i.mnemonic(), Div | Idiv | Call | Ret | Jmp)
+    {
+        return false;
+    }
+    let disp = i.memory_displacement64() as i64;
+    if !(-0xff_ffff..=0xff_ffff).contains(&disp) && !i.is_ip_rel_memory_operand() {
+        return false;
+    }
+    matches!(
+        i.mnemonic(),
+        Mov | Movzx | Movsx | Movsxd | Add | Sub | And | Or | Xor | Cmp | Test
+    ) && matches!(hex_spell::width(i, 0), 8 | 16 | 32 | 64)
+}
+
+fn preserves_t1_after(i: &I) -> bool {
+    match i.mnemonic() {
+        Nop | Fnop | Endbr64 | Endbr32 | Pause | Prefetchw | Prefetchnta | Prefetcht0
+        | Prefetcht1 | Prefetcht2 => true,
+        Mov if i.op0_kind() == OpKind::Register
+            && i.op1_kind() == OpKind::Register
+            && matches!(hex_spell::width(i, 0), 32 | 64) =>
+        {
+            true
+        }
+        Mov if i.op0_kind() == OpKind::Memory
+            && i.op1_kind() == OpKind::Register
+            && i.segment_prefix() == iced_x86::Register::None
+            && !i.has_lock_prefix()
+            && matches!(hex_spell::width(i, 0), 8 | 16 | 32 | 64)
+            && ((-0xff_ffff..=0xff_ffff).contains(&(i.memory_displacement64() as i64))
+                || i.is_ip_rel_memory_operand()) =>
+        {
+            true
+        }
+        _ => false,
+    }
+}
+
 fn is_sinkable_recipe(op: hex_state::FlagOp) -> bool {
     matches!(
         op,
@@ -743,12 +883,16 @@ fn is_sinkable_recipe(op: hex_state::FlagOp) -> bool {
             | hex_state::FlagOp::Logic
             | hex_state::FlagOp::Test
             | hex_state::FlagOp::ZeroConst
+            | hex_state::FlagOp::FpCmp
     )
 }
 
 pub(crate) fn analyse_v2(
     t: &Trace,
     unique_pred: &[Option<(u16, bool)>],
+    ro_safe: &[bool],
+    rsp_escaped: &[bool],
+    may_align_fault: bool,
     enable_recipes: bool,
 ) -> V2Live {
     let n = t.insns.len();
@@ -764,7 +908,9 @@ pub(crate) fn analyse_v2(
             cf_known: SmallArr::filled(None, n),
             fault_recipes: SmallArr::filled(hex_state::FlagRecipe::NONE, n),
             push_recipes: SmallArr::filled(hex_state::FlagRecipe::NONE, n),
+            save_t0: SmallArr::filled(false, n),
             exit_recipes: SmallArr::filled(hex_state::FlagRecipe::NONE, n),
+            fall_recipes: SmallArr::filled(hex_state::FlagRecipe::NONE, n),
             clean_entry: SmallArr::filled(true, n),
             join_nzcv: SmallArr::filled(None, if linear { 0 } else { n }),
         };
@@ -773,7 +919,19 @@ pub(crate) fn analyse_v2(
     let mut kills_arr = SmallArr::<u32, 64>::filled(0, n);
     let mut faults_arr = SmallArr::<bool, 64>::filled(false, n);
     let mut has_adc_sbb_mem_inc_dec = false;
+    // Page-Span Non-Faulting Access Theorem (within linear basic-block spans):
+    // Track per-GPR proven-valid readable and writable [lo, hi) spans (< 4096 bytes).
+    // If [reg + a] and [reg + b] succeeded with b - a <= 4096, any access strictly within
+    // [a, b] lies on the same OS page(s) and cannot fault!
+    let mut r_span = [(i64::MAX, i64::MIN); 16];
+    let mut w_span = [(i64::MAX, i64::MIN); 16];
+    let mut aligned16: u16 = 0;
     for (k, i) in t.insns.iter().enumerate() {
+        if k > 0 && (t.fall_idx[k - 1] != Some(k) || (!linear && unique_pred[k].is_none())) {
+            r_span = [(i64::MAX, i64::MIN); 16];
+            w_span = [(i64::MAX, i64::MIN); 16];
+            aligned16 = 0;
+        }
         let w = writes(i);
         writes_arr[k] = w as u16;
         if w != 0 {
@@ -785,7 +943,108 @@ pub(crate) fn analyse_v2(
                 has_adc_sbb_mem_inc_dec = true;
             }
         }
-        faults_arr[k] = may_fault(i);
+        let mut mf = may_fault(i);
+        if mf && ro_safe.get(k).copied().unwrap_or(false) {
+            mf = false;
+        }
+        if mf
+            && !i.is_string_instruction()
+            && !i.is_stack_instruction()
+            && !i.has_lock_prefix()
+            && !matches!(i.mnemonic(), Div | Idiv)
+            && i.segment_prefix() == iced_x86::Register::None
+            && i.memory_base().is_gpr64()
+            && i.memory_index() == iced_x86::Register::None
+        {
+            let base = i.memory_base().full_register().number();
+            let disp = i.memory_displacement64() as i64;
+            let sz = (i.memory_size().size() as i64).max(1);
+            let lo = disp;
+            let hi = disp.saturating_add(sz);
+            let needs_align16 = matches!(i.mnemonic(), Movaps | Movapd | Movdqa);
+            let align_ok = !needs_align16 || ((aligned16 & (1u16 << base)) != 0 && (disp & 15) == 0);
+            // Multi-byte LDAPR/STLR can raise EXCEPTION_DATATYPE_MISALIGNMENT even on a proven-valid
+            // page (self-healed via ResetToConsistentState); only suppress `mf` when plain LDR/STR
+            // is guaranteed (1-byte, 16-byte, unordered/single-thread, non-escaped RSP, or aligned16).
+            let no_align_fault = !may_align_fault
+                || sz <= 1
+                || sz >= 16
+                || (base == hex_state::RSP && !rsp_escaped.get(k).copied().unwrap_or(true))
+                || ((aligned16 & (1u16 << base)) != 0 && (disp & (sz - 1)) == 0);
+            let is_write = i.op0_kind() == OpKind::Memory
+                && !matches!(
+                    i.mnemonic(),
+                    Cmp | Test | Bt | Comiss | Comisd | Ucomiss | Ucomisd
+                );
+            if align_ok && no_align_fault {
+                let sp = if is_write { w_span[base] } else { r_span[base] };
+                if sp.0 <= lo && hi <= sp.1 && sp.1.saturating_sub(sp.0) <= 4096 {
+                    mf = false;
+                }
+            }
+            // Record this access as proven-valid after `i` succeeds:
+            if needs_align16 && (disp & 15) == 0 {
+                aligned16 |= 1u16 << base;
+            }
+            let upd = |sp: &mut (i64, i64)| {
+                if sp.0 > sp.1 {
+                    *sp = (lo, hi);
+                } else {
+                    let nlo = sp.0.min(lo);
+                    let nhi = sp.1.max(hi);
+                    if nhi.saturating_sub(nlo) <= 4096 {
+                        *sp = (nlo, nhi);
+                    } else if hi.saturating_sub(lo) <= 4096 {
+                        *sp = (lo, hi);
+                    }
+                }
+            };
+            upd(&mut r_span[base]);
+            if is_write {
+                upd(&mut w_span[base]);
+            }
+        }
+        faults_arr[k] = mf;
+        // Update/invalidate spans for instructions modifying registers or leaving the block:
+        if i.flow_control() != iced_x86::FlowControl::Next
+            || i.is_string_instruction()
+            || i.has_lock_prefix()
+            || matches!(i.mnemonic(), Call | Ret | Jmp | Leave | Enter)
+        {
+            if !i.is_jcc_short_or_near() {
+                r_span = [(i64::MAX, i64::MIN); 16];
+                w_span = [(i64::MAX, i64::MIN); 16];
+                aligned16 = 0;
+            }
+        } else if matches!(i.mnemonic(), Add | Sub)
+            && i.op0_kind() == OpKind::Register
+            && i.op0_register() == iced_x86::Register::RSP
+            && let Ok(imm) = i.try_immediate(1)
+        {
+            let delta = if i.mnemonic() == Sub {
+                -(imm as i64)
+            } else {
+                imm as i64
+            };
+            let rsp = hex_state::RSP;
+            if r_span[rsp].0 <= r_span[rsp].1 {
+                r_span[rsp] = (r_span[rsp].0.wrapping_sub(delta), r_span[rsp].1.wrapping_sub(delta));
+            }
+            if w_span[rsp].0 <= w_span[rsp].1 {
+                w_span[rsp] = (w_span[rsp].0.wrapping_sub(delta), w_span[rsp].1.wrapping_sub(delta));
+            }
+            if (delta & 15) != 0 {
+                aligned16 &= !(1u16 << rsp);
+            }
+        } else {
+            for r in 0..16u8 {
+                if clobbers_gpr(i, r) {
+                    r_span[r as usize] = (i64::MAX, i64::MIN);
+                    w_span[r as usize] = (i64::MAX, i64::MIN);
+                    aligned16 &= !(1u16 << r);
+                }
+            }
+        }
     }
     // Eliminate spurious `may_fault` on plain `[rsp + disp]` accesses strictly bracketed
     // by earlier dominating `[rsp + lo..hi)` accesses (< 4096 B span) in the same block.
@@ -905,6 +1164,8 @@ pub(crate) fn analyse_v2(
     let mut push_cpsr_dep = SmallArr::<u16, 64>::filled(NONE_IDX, n);
     let mut exit_recipes = SmallArr::<hex_state::FlagRecipe, 64>::filled(hex_state::FlagRecipe::NONE, n);
     let mut exit_recipe_prod = SmallArr::<u16, 64>::filled(NONE_IDX, n);
+    let mut fall_recipes = SmallArr::<hex_state::FlagRecipe, 64>::filled(hex_state::FlagRecipe::NONE, n);
+    let mut fall_recipe_prod = SmallArr::<u16, 64>::filled(NONE_IDX, n);
     let mut clean_entry = SmallArr::<bool, 64>::filled(false, n);
     let mut cf_known = SmallArr::<Option<bool>, 64>::filled(None, n);
     let mut join_nzcv_state = SmallArr::<Option<NzcvState>, 64>::filled(None, if linear { 0 } else { n });
@@ -935,60 +1196,89 @@ pub(crate) fn analyse_v2(
                 st = FwdState::default();
                 let mut merged: Option<NzcvState> = None;
                 let mut ok = true;
+                let mut merged_rec: Option<hex_state::FlagRecipe> = None;
+                let mut rec_ok = enable_recipes;
+                let mut merged_cf: Option<bool> = None;
+                let mut cf_ok = true;
                 let mut preds = 0usize;
                 for p in 0..n {
-                    if t.fall_idx[p] == Some(k) {
+                    for (edge_matches, pst) in [
+                        (t.fall_idx[p] == Some(k), &fall_state[p]),
+                        (t.target_idx[p] == Some(k), &taken_state[p]),
+                    ] {
+                        if !edge_matches {
+                            continue;
+                        }
                         if p >= k {
                             ok = false;
+                            rec_ok = false;
+                            cf_ok = false;
                             break;
                         }
                         preds += 1;
-                        if let Some(nz) = fall_state[p].nzcv {
-                            match &mut merged {
-                                None => merged = Some(nz),
-                                Some(m) => {
-                                    if !m.merge(nz) {
-                                        ok = false;
-                                        break;
+                        if ok {
+                            if let Some(nz) = pst.nzcv {
+                                match &mut merged {
+                                    None => merged = Some(nz),
+                                    Some(m) => {
+                                        if !m.merge(nz) {
+                                            ok = false;
+                                        }
                                     }
                                 }
+                            } else {
+                                ok = false;
                             }
-                        } else {
-                            ok = false;
-                            break;
+                        }
+                        if rec_ok {
+                            if let Some(r) = pst.recipe
+                                && r.op != hex_state::FlagOp::None
+                                && !uses_cpsr_recipe(r.op)
+                                && r.lhs_reg != hex_state::SCRATCH_T0
+                                && r.rhs_reg != hex_state::SCRATCH_T1
+                            {
+                                match merged_rec {
+                                    None => merged_rec = Some(r),
+                                    Some(prev) if prev == r => {}
+                                    _ => rec_ok = false,
+                                }
+                            } else {
+                                rec_ok = false;
+                            }
+                        }
+                        if cf_ok {
+                            if let Some(cf) = pst.cf_known {
+                                match merged_cf {
+                                    None => merged_cf = Some(cf),
+                                    Some(prev) if prev == cf => {}
+                                    _ => cf_ok = false,
+                                }
+                            } else {
+                                cf_ok = false;
+                            }
                         }
                     }
-                    if t.target_idx[p] == Some(k) {
-                        if p >= k {
-                            ok = false;
-                            break;
-                        }
-                        preds += 1;
-                        if let Some(nz) = taken_state[p].nzcv {
-                            match &mut merged {
-                                None => merged = Some(nz),
-                                Some(m) => {
-                                    if !m.merge(nz) {
-                                        ok = false;
-                                        break;
-                                    }
-                                }
-                            }
-                        } else {
-                            ok = false;
-                            break;
-                        }
+                    if !ok && !rec_ok && !cf_ok {
+                        break;
                     }
                 }
                 if ok && preds >= 2 && let Some(m) = merged {
                     st.nzcv = Some(m);
                     join_nzcv_state[k] = Some(m);
                 }
+                if rec_ok && preds >= 2 && let Some(r) = merged_rec {
+                    st.recipe = Some(r);
+                    st.recipe_prod = NONE_IDX;
+                    st.recipe_cpsr_dep = NONE_IDX;
+                }
+                if cf_ok && preds >= 2 {
+                    st.cf_known = merged_cf;
+                }
             }
         }
-        // Start optimistically with incoming NZCV-free entries; after Pass 2 we clear any `k`
-        // crossed by an active fault/push/exit recipe interval from `< k`.
-        clean_entry[k] = st.nzcv.is_none();
+        // Start optimistically with incoming NZCV-free & recipe-free entries; after Pass 2 we
+        // also clear any `k` crossed by an active fault/push/exit recipe interval from `< k`.
+        clean_entry[k] = st.nzcv.is_none() && st.recipe.is_none();
         cf_known[k] = st.cf_known;
         if t.unsupported == Some(i.ip()) {
             st = FwdState::default();
@@ -1011,7 +1301,8 @@ pub(crate) fn analyse_v2(
                         && (r.lhs_reg == hex_state::RSP as u8
                             || r.rhs_reg == hex_state::RSP as u8
                             || r.lhs_reg == hex_state::SCRATCH_T0
-                            || is_cpsr_cf_recipe(r.op))
+                            || r.rhs_reg == hex_state::SCRATCH_T1
+                            || uses_cpsr_recipe(r.op))
                     {
                         st.recipe = None;
                         st.recipe_prod = NONE_IDX;
@@ -1026,7 +1317,10 @@ pub(crate) fn analyse_v2(
         }
         let mut entry_push_ok = true;
         if t.leaf_entry_push[k].is_some() {
-            if enable_recipes && let Some(r) = st.recipe {
+            if enable_recipes
+                && let Some(r) = st.recipe
+                && r.rhs_reg != hex_state::SCRATCH_T1
+            {
                 push_recipes[k] = r;
                 push_recipe_prod[k] = st.recipe_prod;
                 push_cpsr_dep[k] = st.recipe_cpsr_dep;
@@ -1035,11 +1329,12 @@ pub(crate) fn analyse_v2(
             } else {
                 entry_push_ok = false;
             }
-            // The push modifies RSP and clobbers T0 (x6) before `insns[k]` executes.
+            // The push modifies RSP and clobbers T0 (x6) / T1 (x7) before `insns[k]` executes.
             if let Some(r) = st.recipe
                 && (r.lhs_reg == hex_state::RSP as u8
                     || r.rhs_reg == hex_state::RSP as u8
-                    || r.lhs_reg == hex_state::SCRATCH_T0)
+                    || r.lhs_reg == hex_state::SCRATCH_T0
+                    || r.rhs_reg == hex_state::SCRATCH_T1)
             {
                 st.recipe = None;
                 st.recipe_prod = NONE_IDX;
@@ -1047,7 +1342,9 @@ pub(crate) fn analyse_v2(
             }
         }
         if enable_recipes && faults_arr[k] && !matches!(i.mnemonic(), Div | Idiv) {
-            if let Some(r) = st.recipe {
+            if let Some(r) = st.recipe
+                && (r.rhs_reg != hex_state::SCRATCH_T1 || preserves_t1_before_fault(i))
+            {
                 fault_recipes[k] = r;
                 fault_recipe_prod[k] = st.recipe_prod;
                 fault_cpsr_dep[k] = st.recipe_cpsr_dep;
@@ -1116,10 +1413,43 @@ pub(crate) fn analyse_v2(
                 && let Some(r) = st.recipe
                 && is_sinkable_recipe(r.op)
             {
-                if t.target_of(k).is_none() {
+                let inv_fast = t.target_of(k) == Some(k + 1) && t.fall_idx[k].is_none();
+                if inv_fast {
+                    // Inverted fast-taken epilogue inside inlined leaf: the FALL-THROUGH edge
+                    // (`i.next_ip()`) is the cold exit! Refine recipe if JNE/JE implies ZeroConst.
+                    let ext_live = t.exit_live_of(i.next_ip());
+                    if ext_live != 0 {
+                        let cold_r = if st.last_zf_implies_zero_flags && i.mnemonic() == Jne {
+                            hex_state::FlagRecipe {
+                                op: hex_state::FlagOp::ZeroConst,
+                                width: 8,
+                                lhs_reg: 0xff,
+                                rhs_reg: 0xff,
+                                imm: 0,
+                            }
+                        } else {
+                            r
+                        };
+                        exit_recipes[k] = cold_r;
+                        exit_recipe_prod[k] = st.recipe_prod;
+                        has_exit_recipe = true;
+                        has_any_recipe = true;
+                    }
+                } else if t.target_of(k).is_none() {
                     let ext_live = t.exit_live_of(i.near_branch_target());
                     if ext_live != 0 {
-                        exit_recipes[k] = r;
+                        let cold_r = if st.last_zf_implies_zero_flags && i.mnemonic() == Je {
+                            hex_state::FlagRecipe {
+                                op: hex_state::FlagOp::ZeroConst,
+                                width: 8,
+                                lhs_reg: 0xff,
+                                rhs_reg: 0xff,
+                                imm: 0,
+                            }
+                        } else {
+                            r
+                        };
+                        exit_recipes[k] = cold_r;
                         exit_recipe_prod[k] = st.recipe_prod;
                         has_exit_recipe = true;
                         has_any_recipe = true;
@@ -1129,6 +1459,19 @@ pub(crate) fn analyse_v2(
                     // fallthrough stays flag-free when only the taken arm needs flags!
                     exit_recipes[k] = r;
                     exit_recipe_prod[k] = st.recipe_prod;
+                    has_exit_recipe = true;
+                    has_any_recipe = true;
+                } else if t.target_of(k).is_some_and(|j| j <= k)
+                    && t.fall_idx[k] == Some(k + 1)
+                    && r.lhs_reg != hex_state::SCRATCH_T0
+                    && r.rhs_reg != hex_state::SCRATCH_T1
+                    && (r.op != hex_state::FlagOp::FpCmp
+                        || st.nzcv.is_some_and(|nz| nz.fp_cmp))
+                {
+                    // Backward loop-continue Jcc: sink lazy-flag store onto fall-through so the
+                    // hot taken back-edge stays flag-free when the loop head kills flags!
+                    fall_recipes[k] = r;
+                    fall_recipe_prod[k] = st.recipe_prod;
                     has_exit_recipe = true;
                     has_any_recipe = true;
                 }
@@ -1149,10 +1492,12 @@ pub(crate) fn analyse_v2(
                 }
                 true
             } else {
-                // Reading from RFLAGS via condition_from_rflags clobbers NZCV and T0!
+                // Reading from RFLAGS via condition_from_rflags clobbers NZCV, T0, and T1!
                 st.nzcv = None;
                 if let Some(r) = st.recipe
-                    && (r.lhs_reg == hex_state::SCRATCH_T0 || is_cpsr_cf_recipe(r.op))
+                    && (r.lhs_reg == hex_state::SCRATCH_T0
+                        || r.rhs_reg == hex_state::SCRATCH_T1
+                        || uses_cpsr_recipe(r.op))
                 {
                     st.recipe = None;
                     st.recipe_prod = NONE_IDX;
@@ -1226,6 +1571,7 @@ pub(crate) fn analyse_v2(
             }
             if let Some(r) = fl.recipe
                 && ((r.lhs_reg == hex_state::SCRATCH_T0 && !i.is_jcc_short_or_near())
+                    || (r.rhs_reg == hex_state::SCRATCH_T1 && !i.is_jcc_short_or_near())
                     || (r.lhs_reg < 16 && clobbers_gpr(i, r.lhs_reg))
                     || (r.rhs_reg < 16 && clobbers_gpr(i, r.rhs_reg)))
             {
@@ -1335,7 +1681,8 @@ pub(crate) fn analyse_v2(
             }
             if let Some(r) = st.recipe
                 && ((r.lhs_reg == hex_state::SCRATCH_T0 && !preserves_t0_in_v2(i))
-                    || (is_cpsr_cf_recipe(r.op) && !keep_nzcv)
+                    || (r.rhs_reg == hex_state::SCRATCH_T1 && !preserves_t1_after(i))
+                    || (uses_cpsr_recipe(r.op) && !keep_nzcv)
                     || (r.lhs_reg < 16 && clobbers_gpr(i, r.lhs_reg))
                     || (r.rhs_reg < 16 && clobbers_gpr(i, r.rhs_reg)))
             {
@@ -1410,12 +1757,22 @@ pub(crate) fn analyse_v2(
                         ext_live(i.near_branch_target())
                     }
                 } else if conditional(i) {
-                    let taken = if exit_recipes[k].op != hex_state::FlagOp::None {
-                        0
+                    let inv_fast = t.target_of(k) == Some(k + 1) && t.fall_idx[k].is_none();
+                    if inv_fast {
+                        let fall = if exit_recipes[k].op != hex_state::FlagOp::None {
+                            0
+                        } else {
+                            ext_live(i.next_ip())
+                        };
+                        next_in | fall
                     } else {
-                        ext_live(i.near_branch_target())
-                    };
-                    taken | fall_live(i.next_ip())
+                        let taken = if exit_recipes[k].op != hex_state::FlagOp::None {
+                            0
+                        } else {
+                            ext_live(i.near_branch_target())
+                        };
+                        taken | fall_live(i.next_ip())
+                    }
                 } else if i.mnemonic() == Call && i.op0_kind() == OpKind::NearBranch64 {
                     if exit_recipes[k].op != hex_state::FlagOp::None {
                         0
@@ -1492,12 +1849,27 @@ pub(crate) fn analyse_v2(
                             edge(t.target_of(k), i.near_branch_target())
                         }
                     } else if conditional(i) {
-                        let taken = if exit_recipes[k].op != hex_state::FlagOp::None {
-                            0
+                        let inv_fast = t.target_of(k) == Some(k + 1) && t.fall_idx[k].is_none();
+                        if inv_fast {
+                            let fall = if exit_recipes[k].op != hex_state::FlagOp::None {
+                                0
+                            } else {
+                                ext_live(i.next_ip())
+                            };
+                            edge(t.target_of(k), i.near_branch_target()) | fall
                         } else {
-                            edge(t.target_of(k), i.near_branch_target())
-                        };
-                        taken | edge(t.next(k), i.next_ip())
+                            let taken = if exit_recipes[k].op != hex_state::FlagOp::None {
+                                0
+                            } else {
+                                edge(t.target_of(k), i.near_branch_target())
+                            };
+                            let fall = if fall_recipes[k].op != hex_state::FlagOp::None {
+                                0
+                            } else {
+                                edge(t.next(k), i.next_ip())
+                            };
+                            taken | fall
+                        }
                     } else if i.mnemonic() == Call && i.op0_kind() == OpKind::NearBranch64 {
                         if exit_recipes[k].op != hex_state::FlagOp::None {
                             0
@@ -1621,6 +1993,7 @@ pub(crate) fn analyse_v2(
                 continue;
             }
             if !linear
+                && !(t.target_of(k) == Some(k + 1) && t.fall_idx[k].is_none())
                 && let Some(j) = t.target_of(k)
                 && mem_in[j] == 0
             {
@@ -1631,6 +2004,20 @@ pub(crate) fn analyse_v2(
             if prod != NONE_IDX && (mem_out[prod as usize] & writes_arr[prod as usize] as u32) != 0
             {
                 exit_recipes[k] = hex_state::FlagRecipe::NONE;
+            }
+        }
+        for k in 0..n {
+            if fall_recipes[k].op == hex_state::FlagOp::None {
+                continue;
+            }
+            if !linear && t.fall_idx[k].is_some_and(|f| mem_in[f] == 0) {
+                fall_recipes[k] = hex_state::FlagRecipe::NONE;
+                continue;
+            }
+            let prod = fall_recipe_prod[k];
+            if prod != NONE_IDX && (mem_out[prod as usize] & writes_arr[prod as usize] as u32) != 0
+            {
+                fall_recipes[k] = hex_state::FlagRecipe::NONE;
             }
         }
     }
@@ -1662,6 +2049,14 @@ pub(crate) fn analyse_v2(
                     }
                 }
             }
+            if fall_recipes[j].op != hex_state::FlagOp::None {
+                let p = fall_recipe_prod[j];
+                if p != NONE_IDX && (p as usize) < j {
+                    for c in &mut clean_entry[(p as usize + 1)..=j] {
+                        *c = false;
+                    }
+                }
+            }
         }
     }
 
@@ -1678,6 +2073,26 @@ pub(crate) fn analyse_v2(
         }
     }
 
+    let mut save_t0 = SmallArr::<bool, 64>::filled(false, n);
+    if has_any_recipe {
+        for j in 0..n {
+            let fr = fault_recipes[j];
+            if fr.op != hex_state::FlagOp::None
+                && fr.lhs_reg == hex_state::SCRATCH_T0
+                && fault_recipe_prod[j] != NONE_IDX
+            {
+                save_t0[fault_recipe_prod[j] as usize] = true;
+            }
+            let pr = push_recipes[j];
+            if pr.op != hex_state::FlagOp::None
+                && pr.lhs_reg == hex_state::SCRATCH_T0
+                && push_recipe_prod[j] != NONE_IDX
+            {
+                save_t0[push_recipe_prod[j] as usize] = true;
+            }
+        }
+    }
+
     V2Live {
         writes: writes_arr,
         mem_out,
@@ -1687,7 +2102,9 @@ pub(crate) fn analyse_v2(
         cf_known,
         fault_recipes,
         push_recipes,
+        save_t0,
         exit_recipes,
+        fall_recipes,
         clean_entry,
         join_nzcv,
     }

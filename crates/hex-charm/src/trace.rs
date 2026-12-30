@@ -1218,8 +1218,9 @@ impl Trace {
                         let tgt = i.near_branch_target();
                         let fwd = tgt.wrapping_sub(i.ip());
                         let max_fwd = 64;
-                        if fwd > 0
-                            && fwd <= max_fwd
+                        let short_back =
+                            tgt > start_ip && tgt < i.ip() && i.ip().wrapping_sub(tgt) <= 48;
+                        if ((fwd > 0 && fwd <= max_fwd) || short_back)
                             && !trace.labels.contains_key(&tgt)
                             && !is_compiled(tgt)
                             && q_tail - q_head < queue.len()

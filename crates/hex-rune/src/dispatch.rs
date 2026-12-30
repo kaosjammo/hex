@@ -4,8 +4,7 @@ use crate::{
     runtime::{area, fatal, teb},
 };
 use alloc::vec::Vec;
-use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use Ordering::Relaxed;
+use core::sync::atomic::{AtomicBool, AtomicU64, Ordering::{self, Relaxed}};
 use hex_state::*;
 use hex_ward::CompiledEntry;
 
@@ -20,19 +19,97 @@ pub static THREADS: AtomicU64 = AtomicU64::new(0);
 static LIVE_THREADS: AtomicU64 = AtomicU64::new(0);
 static MAX_LIVE_THREADS: AtomicU64 = AtomicU64::new(0);
 static MULTI_THREADED: AtomicBool = AtomicBool::new(false);
+static DAZ_ACTIVE: AtomicBool = AtomicBool::new(false);
+static FP_EXACT_ALL: AtomicBool = AtomicBool::new(false);
+const FP_EXACT_CAP: usize = 256;
+static FP_EXACT_SITES: [AtomicU64; FP_EXACT_CAP] = [const { AtomicU64::new(0) }; FP_EXACT_CAP];
 static EXIT_KINDS: [AtomicU64; 8] = [const { AtomicU64::new(0) }; 8];
 static ENTRY_SOURCES: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
 
 #[inline]
-pub fn is_multithreaded() -> bool {
-    MULTI_THREADED.load(Ordering::Acquire)
+pub fn effective_single_thread(cfg: config::Config) -> bool {
+    cfg.v2
+        && cfg.single_thread
+        && !cfg.strict_tso
+        && !cfg.charm.v2_diag_no_barriers
+        && !MULTI_THREADED.load(Ordering::Acquire)
+}
+
+#[inline]
+pub fn mark_multi_threaded_from_cache() {
+    MULTI_THREADED.store(true, Ordering::SeqCst);
+}
+
+#[inline]
+pub fn effective_daz_active() -> bool {
+    DAZ_ACTIVE.load(Ordering::Acquire)
+}
+
+#[inline]
+pub fn note_mxcsr_daz(mxcsr: u32) {
+    if (mxcsr & 0x40) != 0 && !DAZ_ACTIVE.swap(true, Ordering::SeqCst) {
+        hex_ward::invalidate_all();
+    }
+}
+
+#[inline]
+fn is_fp_exact_site(rip: u64) -> bool {
+    if FP_EXACT_ALL.load(Ordering::Acquire) {
+        return true;
+    }
+    if rip == 0 {
+        return false;
+    }
+    let start = ((rip ^ (rip >> 12)) as usize) & (FP_EXACT_CAP - 1);
+    for probe in 0..16 {
+        let v = FP_EXACT_SITES[(start + probe) & (FP_EXACT_CAP - 1)].load(Ordering::Acquire);
+        if v == rip {
+            return true;
+        }
+        if v == 0 {
+            return false;
+        }
+    }
+    false
+}
+
+fn mark_fp_exact_site(rip: u64) {
+    if rip == 0 || FP_EXACT_ALL.load(Ordering::Relaxed) {
+        return;
+    }
+    let start = ((rip ^ (rip >> 12)) as usize) & (FP_EXACT_CAP - 1);
+    for probe in 0..16 {
+        let slot = &FP_EXACT_SITES[(start + probe) & (FP_EXACT_CAP - 1)];
+        let cur = slot.load(Ordering::Acquire);
+        if cur == rip {
+            return;
+        }
+        if cur == 0
+            && slot
+                .compare_exchange(0, rip, Ordering::SeqCst, Ordering::Acquire)
+                .is_ok()
+        {
+            return;
+        }
+        if slot.load(Ordering::Acquire) == rip {
+            return;
+        }
+    }
+    FP_EXACT_ALL.store(true, Ordering::SeqCst);
+    hex_ward::invalidate_all();
+}
+
+pub fn enter_multithreaded() {
+    if !MULTI_THREADED.swap(true, Ordering::SeqCst) {
+        hex_ward::invalidate_all();
+    }
 }
 
 pub fn on_thread_init() {
-    let prev_total = THREADS.fetch_add(1, Relaxed);
+    let prev_threads = THREADS.fetch_add(1, Ordering::SeqCst);
     let live = LIVE_THREADS.fetch_add(1, Relaxed) + 1;
-    if (prev_total >= 1 || live > 1) && !MULTI_THREADED.swap(true, Ordering::AcqRel) {
-        hex_ward::invalidate_all();
+    if prev_threads >= 1 || live > 1 {
+        enter_multithreaded();
     }
     let mut prev = MAX_LIVE_THREADS.load(Relaxed);
     while live > prev {
@@ -61,7 +138,7 @@ pub fn report() {
         crate::hot::report()
     }
     crate::runtime::log(format_args!(
-        "hot={} engine={} chain={} ibc={} regpin={} deadflags={} trace={} cache_mb={} profile={} diag_no_barriers={} host_arm64_features={}",
+        "hot={} engine={} chain={} ibc={} regpin={} deadflags={} trace={} cache_mb={} profile={} diag_no_barriers={} host_arm64_features={} mt={}",
         cfg.hot as u8,
         if cfg.v2 {
             2
@@ -78,7 +155,8 @@ pub fn report() {
         cfg.mb,
         cfg.profile as u8,
         cfg.charm.v2_diag_no_barriers as u8,
-        cfg.host_arm64_features
+        cfg.host_arm64_features,
+        MULTI_THREADED.load(Relaxed) as u8
     ));
     crate::runtime::log(format_args!(
         "ward_live_bytes={} guest_bytes={} host_bytes={} chains_patched={} grimoire_hits={} ward_reclaimed_slabs={} curse_reclaimed_blocks={}",
@@ -367,10 +445,14 @@ fn translate(rip: u64, cfg: config::Config) -> Translation {
         out[..count].copy_from_slice(&bytes[pos..pos + count]);
         count
     };
+    let mut charm_cfg = cfg.charm;
+    charm_cfg.single_thread = effective_single_thread(cfg);
+    charm_cfg.daz_active = effective_daz_active();
+    charm_cfg.fp_exact = charm_cfg.daz_active || is_fp_exact_site(rip);
     let b = if cfg.v2 {
         hex_charm::v2::compile_trace_dedup(
             rip,
-            cfg.charm,
+            charm_cfg,
             cfg.ibc,
             read_guest,
             crate::tso_guard::is_unaligned,
@@ -379,7 +461,7 @@ fn translate(rip: u64, cfg: config::Config) -> Translation {
             hex_ward::contains,
         )
     } else {
-        hex_charm::compile_trace(rip, cfg.charm, read_guest)
+        hex_charm::compile_trace(rip, charm_cfg, read_guest)
     };
     if b.guest_len == 0 && b.unimplemented_rip.is_none() {
         fail_at("unreadable guest code", rip, 15);
@@ -408,19 +490,11 @@ fn compile_v2_fast(
     epoch: u64,
     cfg: config::Config,
 ) -> Option<CompiledEntry> {
+    let st = effective_single_thread(cfg);
     let scratch = unsafe { &mut (*profile::local()).scratch };
-    // Single-threaded lazy TSO: when only 1 OS thread exists in the process, ARM64 program
-    // order already satisfies x86-TSO for ordinary loads/stores (LOCK/fences stay atomic).
-    // ThreadInit #2 sets MULTI_THREADED and invalidates all blocks before thread 2 executes.
-    let mut eff_charm = cfg.charm;
-    let single_thread_elided = !cfg.strict_tso && !cfg.charm.v2_diag_no_barriers && !is_multithreaded();
-    if single_thread_elided {
-        eff_charm.v2_diag_no_barriers = true;
-    }
-    let use_grimoire = !single_thread_elided;
-    let (guest_len, raw_cold_offset, from_grimoire) =
-        if use_grimoire && let Some((glen, coff)) = crate::grimoire_v2::lookup_into(rip, scratch) {
-            (glen, coff, true)
+    let (guest_len, raw_cold_offset, from_grimoire, xmm_remap) =
+        if !st && let Some((glen, coff)) = crate::grimoire_v2::lookup_into(rip, scratch) {
+            (glen, coff, true, [0xff, 0xff])
         } else {
             let mut bytes = [0u8; DECODE_WINDOW];
             let mut start = 0u64;
@@ -474,10 +548,14 @@ fn compile_v2_fast(
                 out[..count].copy_from_slice(&bytes[pos..pos + count]);
                 count
             };
+            let mut charm_cfg = cfg.charm;
+            charm_cfg.single_thread = st;
+            charm_cfg.daz_active = effective_daz_active();
+            charm_cfg.fp_exact = charm_cfg.daz_active || is_fp_exact_site(rip);
             let meta = hex_charm::v2::compile_trace_into_scratch(
                 scratch,
                 rip,
-                eff_charm,
+                charm_cfg,
                 cfg.ibc,
                 read_guest,
                 crate::tso_guard::is_unaligned,
@@ -493,7 +571,7 @@ fn compile_v2_fast(
             } else {
                 meta.cold_offset
             };
-            if use_grimoire {
+            if !st && !charm_cfg.fp_exact && !charm_cfg.daz_active && meta.xmm_remap == [0xff, 0xff] {
                 crate::grimoire_v2::record_trace(
                     rip,
                     meta.guest_len,
@@ -503,7 +581,7 @@ fn compile_v2_fast(
                     scratch,
                 );
             }
-            (meta.guest_len, raw_cold, false)
+            (meta.guest_len, raw_cold, false, meta.xmm_remap)
         };
     let cold_offset = if raw_cold_offset == 0 || raw_cold_offset > scratch.code.len() * 4 {
         scratch.code.len() * 4
@@ -542,13 +620,14 @@ fn compile_v2_fast(
     };
     let insn_count = scratch.insn_map.len();
     assert!(
-        hex_curse::register_trace_tuples(
+        hex_curse::register_trace_tuples_xmm(
             host_start,
             host_len,
             epoch,
             &scratch.insn_map,
             hex_state::V2_GPRS,
             &scratch.flag_recipes,
+            xmm_remap,
         ),
         "invalid instruction map"
     );
@@ -705,11 +784,117 @@ fn compile(rip: u64, ticket: u64, epoch: u64, cfg: config::Config) -> Option<Com
     Some(entry)
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum EcExportKind {
+    Other,
+    ThreadCreate,
+    Memcpy,
+    Memset,
+}
+
+fn classify_ec_export(pc: u64) -> EcExportKind {
+    let read_u32_at = |addr: u64| -> Option<u32> {
+        let mut b = [0u8; 4];
+        (read(addr, &mut b) == 4).then(|| u32::from_le_bytes(b))
+    };
+    let read_u64_at = |addr: u64| -> Option<u64> {
+        let mut b = [0u8; 8];
+        (read(addr, &mut b) == 8).then(|| u64::from_le_bytes(b))
+    };
+    let read_u16_at = |addr: u64| -> Option<u16> {
+        let mut b = [0u8; 2];
+        (read(addr, &mut b) == 2).then(|| u16::from_le_bytes(b))
+    };
+    let peb_addr = crate::runtime::peb() as u64;
+    let Some(ldr) = read_u64_at(peb_addr.wrapping_add(0x18)) else {
+        return EcExportKind::Other;
+    };
+    if ldr == 0 {
+        return EcExportKind::Other;
+    }
+    let head = ldr.wrapping_add(0x20); // InMemoryOrderModuleList
+    let Some(mut cur) = read_u64_at(head) else {
+        return EcExportKind::Other;
+    };
+    let mut mod_base = 0u64;
+    for _ in 0..256 {
+        if cur == 0 || cur == head {
+            break;
+        }
+        let base = read_u64_at(cur.wrapping_add(0x20)).unwrap_or(0);
+        let size = read_u32_at(cur.wrapping_add(0x30)).unwrap_or(0) as u64;
+        if base != 0 && pc >= base && pc < base.wrapping_add(size) {
+            mod_base = base;
+            break;
+        }
+        let Some(next) = read_u64_at(cur) else {
+            break;
+        };
+        cur = next;
+    }
+    if mod_base == 0 {
+        return EcExportKind::Other;
+    }
+    let Some(lfanew) = read_u32_at(mod_base.wrapping_add(0x3c)) else {
+        return EcExportKind::Other;
+    };
+    let exp_rva = read_u32_at(mod_base.wrapping_add(lfanew as u64 + 0x88)).unwrap_or(0);
+    if exp_rva == 0 {
+        return EcExportKind::Other;
+    }
+    let exp = mod_base.wrapping_add(exp_rva as u64);
+    let num_names = read_u32_at(exp.wrapping_add(0x18)).unwrap_or(0).min(8192);
+    let funcs_rva = read_u32_at(exp.wrapping_add(0x1c)).unwrap_or(0);
+    let names_rva = read_u32_at(exp.wrapping_add(0x20)).unwrap_or(0);
+    let ords_rva = read_u32_at(exp.wrapping_add(0x24)).unwrap_or(0);
+    if funcs_rva == 0 || names_rva == 0 || ords_rva == 0 {
+        return EcExportKind::Other;
+    }
+    let target_rva = (pc - mod_base) as u32;
+    let mut name_buf = [0u8; 48];
+    let has_ci = |hay: &[u8], needle: &[u8]| -> bool {
+        hay.windows(needle.len())
+            .any(|w| w.iter().zip(needle).all(|(&a, &b)| a.to_ascii_lowercase() == b))
+    };
+    for idx in 0..num_names {
+        let Some(ord) = read_u16_at(mod_base.wrapping_add(ords_rva as u64 + (idx as u64) * 2)) else {
+            break;
+        };
+        let Some(fn_rva) = read_u32_at(mod_base.wrapping_add(funcs_rva as u64 + (ord as u64) * 4)) else {
+            continue;
+        };
+        if fn_rva == target_rva {
+            let Some(name_rva) = read_u32_at(mod_base.wrapping_add(names_rva as u64 + (idx as u64) * 4)) else {
+                return EcExportKind::Other;
+            };
+            let n = read(mod_base.wrapping_add(name_rva as u64), &mut name_buf);
+            let end = name_buf[..n].iter().position(|&b| b == 0).unwrap_or(n);
+            let s = &name_buf[..end];
+            if s == b"memcpy" || s == b"memmove" {
+                return EcExportKind::Memcpy;
+            }
+            if s == b"memset" {
+                return EcExportKind::Memset;
+            }
+            if has_ci(s, b"thread")
+                || has_ci(s, b"workitem")
+                || has_ci(s, b"tpalloc")
+                || has_ci(s, b"fiber")
+            {
+                return EcExportKind::ThreadCreate;
+            }
+            return EcExportKind::Other;
+        }
+    }
+    EcExportKind::Other
+}
+
 fn compile_ec_stub_entry(
     f: u64,
     ticket: u64,
     epoch: u64,
     cfg: config::Config,
+    kind: EcExportKind,
 ) -> Option<CompiledEntry> {
     let mut hint = [0; 4];
     if f < 4 || f & 3 != 0 || read(f - 4, &mut hint) != 4 {
@@ -724,7 +909,12 @@ fn compile_ec_stub_entry(
     if entry_thunk == f || !ec(entry_thunk) || read(entry_thunk, &mut hint) != 4 {
         return None;
     }
-    let code = hex_charm::v2::compile_ec_stub(f, entry_thunk);
+    let order_mem = !effective_single_thread(cfg) && !cfg.charm.v2_diag_no_barriers;
+    let code = match kind {
+        EcExportKind::Memcpy => hex_charm::v2::compile_inline_memcpy_stub(order_mem),
+        EcExportKind::Memset => hex_charm::v2::compile_inline_memset_stub(order_mem),
+        _ => hex_charm::v2::compile_ec_stub(f, entry_thunk),
+    };
     let host_start = match hex_ward::try_emit(&code) {
         Ok(addr) => addr,
         Err(hex_ward::EmitError::Retry) => return None,
@@ -834,6 +1024,7 @@ unsafe extern "C" fn hex_rune_dispatch(raw: *mut GuestState, source: u64) -> ! {
             }
         }
         t.turns = t.turns.wrapping_add(1);
+        note_mxcsr_daz(state.mxcsr);
         if t.guard.is_none() && !cfg.legacy() {
             t.guard = Some(hex_ward::enter_jit());
         }
@@ -866,18 +1057,27 @@ unsafe extern "C" fn hex_rune_dispatch(raw: *mut GuestState, source: u64) -> ! {
                 Ok(entry) => entry,
                 Err(ticket) => {
                     if (cfg.v2 || cfg.ibc) && ec(rip) {
-                        if cfg.v2
-                            && cfg.ibc
-                            && !cfg.profile
-                            && let Some(stub) = compile_ec_stub_entry(rip, ticket, stamp, cfg)
-                        {
-                            stub
+                        if cfg.v2 {
+                            let ec_kind = classify_ec_export(rip);
+                            if effective_single_thread(cfg) && ec_kind == EcExportKind::ThreadCreate {
+                                t.leave();
+                                enter_multithreaded();
+                                continue;
+                            }
+                            if cfg.ibc
+                                && !cfg.profile
+                                && let Some(stub) =
+                                    compile_ec_stub_entry(rip, ticket, stamp, cfg, ec_kind)
+                            {
+                                stub
+                            } else {
+                                t.leave();
+                                transfer(state);
+                            }
                         } else {
                             t.leave();
-                            if !cfg.v2 {
-                                unsafe {
-                                    ProcessPendingCrossProcessEmulatorWork();
-                                }
+                            unsafe {
+                                ProcessPendingCrossProcessEmulatorWork();
                             }
                             transfer(state);
                         }
@@ -987,6 +1187,20 @@ unsafe extern "C" fn hex_rune_dispatch(raw: *mut GuestState, source: u64) -> ! {
                 } else {
                     fail_at("unimplemented", state.rip, state.exit_aux as usize)
                 }
+            }
+            k if k == ExitKind::FpDeopt as u32 => {
+                // Speculative hardware FP raised FPSR.IOC; XMM state was restored to `state.rip`.
+                // Mark both the trace entry (`exit_aux`) and `state.rip` exact and invalidate them.
+                let entry_rip = state.exit_aux;
+                mark_fp_exact_site(entry_rip);
+                mark_fp_exact_site(state.rip);
+                if entry_rip != 0 {
+                    hex_ward::invalidate_range(entry_rip, 1);
+                }
+                if state.rip != entry_rip {
+                    hex_ward::invalidate_range(state.rip, 1);
+                }
+                t.leave();
             }
             k if k == ExitKind::Syscall as u32 => fail_at("syscall", state.exit_aux, 2),
             _ => fail_at("guest trap", state.rip, 15),
