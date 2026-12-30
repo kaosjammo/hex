@@ -134,6 +134,7 @@ pub fn init() {
     let mut engine = String::new();
     let mut path = Vec::new();
     let mut cache_dir = Vec::new();
+    let mut jit_map_path = Vec::new();
     let mut explicit_cache = false;
     let mut explicit_budget = false;
     unsafe {
@@ -158,6 +159,10 @@ pub fn init() {
                 "HEX_CACHE_DIR" => {
                     cache_dir.clear();
                     cache_dir.extend_from_slice(val);
+                }
+                "HEX_JIT_MAP" => {
+                    jit_map_path.clear();
+                    jit_map_path.extend_from_slice(val);
                 }
                 "HEX_CODE_CACHE_MB" => {
                     if let Ok(mb) = String::from_utf16_lossy(val).parse::<usize>() {
@@ -235,6 +240,9 @@ pub fn init() {
     }
     if cfg.v2 && cfg.cache && !cfg.hot {
         crate::grimoire_v2::init(cfg, &cache_dir, explicit_cache);
+    }
+    if !jit_map_path.is_empty() {
+        crate::jit_map::init(&jit_map_path);
     }
 }
 

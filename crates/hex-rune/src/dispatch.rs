@@ -675,6 +675,15 @@ fn compile_v2_fast(
     if !published {
         return None;
     }
+    crate::jit_map::record(
+        host_start,
+        host_len,
+        cold_start,
+        cold_len,
+        rip,
+        insn_count,
+        scratch.guest_ranges.len().max(1),
+    );
     if from_grimoire {
         AOT.fetch_add(1, Relaxed);
     } else {
@@ -771,6 +780,7 @@ fn compile(rip: u64, ticket: u64, epoch: u64, cfg: config::Config) -> Option<Com
         host_start,
         host_len,
     };
+    let blocks = t.ranges.len().max(1);
     let links = if cfg.chain { t.links.as_slice() } else { &[] };
     // Fresh chainable sites supplied by CHARM or the validated pack.
     let published = if cfg.v2 {
@@ -792,6 +802,15 @@ fn compile(rip: u64, ticket: u64, epoch: u64, cfg: config::Config) -> Option<Com
     if !published {
         return None;
     }
+    crate::jit_map::record(
+        host_start,
+        host_len,
+        cold_start,
+        cold_len,
+        rip,
+        insn_count,
+        blocks,
+    );
     if t.aot {
         AOT.fetch_add(1, Relaxed);
     } else {

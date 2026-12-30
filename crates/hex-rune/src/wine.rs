@@ -29,6 +29,7 @@ extern "system" fn ThreadInit() -> i32 {
 extern "system" fn ProcessTerm(process: usize, post: i32, status: i32) {
     if post == 0 && process == 0 {
         crate::grimoire_v2::flush_to_disk();
+        crate::jit_map::flush_and_close();
         crate::dispatch::report();
     }
     trace!("ProcessTerm process={process:#x} post={post} status={status:#x}");
