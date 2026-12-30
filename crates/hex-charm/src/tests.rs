@@ -2156,15 +2156,16 @@ fn v2_wave5_review_regression_guards() {
     ]);
     zs_esc[101] = (5isize - 102isize) as i8 as u8;
     let b3_esc = v2::compile_block(0x2000, &zs_esc, mt_cfg, false);
-    // Wide probes (8B + 4B) plus scalar store must emit DMB_ST (`0xd503_3abf`) at least 3 times!
+    // Both wide probes (8B + 4B) must emit `DMB_ST` (`0xd503_3abf`) before `str x27, [x15, #0x60]`
+    // (the scalar path uses `stlr x27, [x12]`), whereas an unescaped frame emits zero `DMB_ST`!
     let dmb_st_cnt = b3_esc
         .code
         .iter()
         .filter(|&&w| w == hex_spell::arm64::DMB_ST)
         .count();
     assert!(
-        dmb_st_cnt >= 3,
-        "escaped RSP in MT ByteZeroScanLoop must emit DMB_ST on scalar + 8B + 4B stack stores (got {}): {:x?}",
+        dmb_st_cnt >= 2,
+        "escaped RSP in MT ByteZeroScanLoop must emit DMB_ST on 8B + 4B wide stack stores (got {}): {:x?}",
         dmb_st_cnt,
         b3_esc.code
     );
