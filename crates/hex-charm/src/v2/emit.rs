@@ -1447,8 +1447,19 @@ pub(super) fn try_fuse_branch(
     None
 }
 
-/// Try to pair two consecutive `PUSH r1; PUSH r2` or `POP r1; POP r2` into `STP`/`LDP`.
-pub(super) fn try_fuse_stack_pair(a: &mut Asm, i0: &I, i1: &I, ctx: EmitCtx) -> bool {
+/// Try to pair two consecutive stack ops (`PUSH/PUSH`, `POP/POP`, 64-bit `[RSP+off]` `LDP`)
+/// or general adjacent stores into `STP` (`32/64-bit MOV [base+d], reg/imm`, `MOVSS/MOVSD`,
+/// and `128-bit MOVAPS/MOVAPD/MOVDQA/MOVUPS/MOVUPD/MOVDQU` — emitting one alignment guard on
+/// the first aligned SIMD store pair!).
+/// Note: intentionally does NOT expand `LDP` beyond existing 64-bit `[RSP+off]` / 128-bit paths
+/// per ALCHEMY Wave 3's Cortex-A55/A78 `LDP` latency guardrail.
+pub(super) fn try_fuse_stack_pair(
+    a: &mut Asm,
+    i0: &I,
+    i1: &I,
+    ctx: EmitCtx,
+    cold_traps: &mut alloc::vec::Vec<(usize, u64)>,
+) -> bool {
     if ctx.order_stack {
         return false;
     }
@@ -1479,52 +1490,166 @@ pub(super) fn try_fuse_stack_pair(a: &mut Asm, i0: &I, i1: &I, ctx: EmitCtx) -> 
         a.ldp_post(gpr(i0.op0_register()), gpr(i1.op0_register()), gpr(Reg::RSP), 16);
         return true;
     }
-    // Pair consecutive 64-bit thread-private `[RSP + off]` loads or stores into `LDP` / `STP`!
-    if !ctx.order_memory && i0.mnemonic() == Mov && i1.mnemonic() == Mov
-        && width(i0, 0) == 64 && width(i1, 0) == 64
-        && i0.segment_prefix() == Reg::None && i1.segment_prefix() == Reg::None
-        && i0.memory_base() == Reg::RSP && i1.memory_base() == Reg::RSP
-        && i0.memory_index() == Reg::None && i1.memory_index() == Reg::None
+    // Pair consecutive 64-bit `[RSP+off]` loads (`LDP`) and general 32/64-bit same-base stores (`STP`)!
+    // Covers private-stack `[RSP+off]` in MT+ST mode and all 64-bit bases in ST mode (`!order_memory`).
+    if !ctx.order_memory
+        && i0.mnemonic() == Mov
+        && i1.mnemonic() == Mov
+        && i0.segment_prefix() == Reg::None
+        && i1.segment_prefix() == Reg::None
+        && i0.memory_base().is_gpr64()
+        && i0.memory_base() == i1.memory_base()
+        && i0.memory_index() == Reg::None
+        && i1.memory_index() == Reg::None
     {
+        let w0 = width(i0, 0);
+        let w1 = width(i1, 0);
         let d0 = i0.memory_displacement64() as i64;
         let d1 = i1.memory_displacement64() as i64;
-        if d0 % 8 == 0 && d1 % 8 == 0 {
-            if i0.op0_kind() == OpKind::Register
-                && i1.op0_kind() == OpKind::Register
-                && i0.op1_kind() == OpKind::Memory
-                && i1.op1_kind() == OpKind::Memory
-                && i0.op0_register() != Reg::RSP
-                && i1.op0_register() != Reg::RSP
-                && i0.op0_register() != i1.op0_register()
-            {
-                if d1 == d0 + 8 && (-512..=504).contains(&d0) {
-                    a.ldp_off(gpr(i0.op0_register()), gpr(i1.op0_register()), 15, d0 as i32);
-                    return true;
-                }
-                if d0 == d1 + 8 && (-512..=504).contains(&d1) {
-                    a.ldp_off(gpr(i1.op0_register()), gpr(i0.op0_register()), 15, d1 as i32);
-                    return true;
-                }
+        // Existing 64-bit `[RSP+off]` `LDP` (do NOT expand `LDP` to 32-bit or non-RSP per A55/A78 guardrail).
+        if w0 == 64
+            && w1 == 64
+            && i0.memory_base() == Reg::RSP
+            && d0 % 8 == 0
+            && d1 % 8 == 0
+            && i0.op0_kind() == OpKind::Register
+            && i1.op0_kind() == OpKind::Register
+            && i0.op1_kind() == OpKind::Memory
+            && i1.op1_kind() == OpKind::Memory
+            && i0.op0_register() != Reg::RSP
+            && i1.op0_register() != Reg::RSP
+            && i0.op0_register() != i1.op0_register()
+        {
+            if d1 == d0 + 8 && (-512..=504).contains(&d0) {
+                a.ldp_off(gpr(i0.op0_register()), gpr(i1.op0_register()), 15, d0 as i32);
+                return true;
             }
-            if i0.op0_kind() == OpKind::Memory
-                && i1.op0_kind() == OpKind::Memory
-                && i0.op1_kind() == OpKind::Register
-                && i1.op1_kind() == OpKind::Register
-            {
-                if d1 == d0 + 8 && (-512..=504).contains(&d0) {
-                    a.stp_off(gpr(i0.op1_register()), gpr(i1.op1_register()), 15, d0 as i32);
-                    return true;
-                }
-                if d0 == d1 + 8 && (-512..=504).contains(&d1) {
-                    a.stp_off(gpr(i1.op1_register()), gpr(i0.op1_register()), 15, d1 as i32);
-                    return true;
+            if d0 == d1 + 8 && (-512..=504).contains(&d1) {
+                a.ldp_off(gpr(i1.op0_register()), gpr(i0.op0_register()), 15, d1 as i32);
+                return true;
+            }
+        }
+        // General 32-bit and 64-bit `STP` store pairing (reg/reg, reg/0, 0/reg, 0/0, or identical imm)!
+        if matches!(w0, 32 | 64)
+            && w0 == w1
+            && i0.op0_kind() == OpKind::Memory
+            && i1.op0_kind() == OpKind::Memory
+        {
+            let elem = (w0 / 8) as i64;
+            let (lo_d, hi_first) = if d1 == d0 + elem {
+                (d0, false)
+            } else if d0 == d1 + elem {
+                (d1, true)
+            } else {
+                (0, false)
+            };
+            let in_range = (d1 == d0 + elem || d0 == d1 + elem)
+                && lo_d % elem == 0
+                && if w0 == 64 {
+                    (-512..=504).contains(&lo_d)
+                } else {
+                    (-256..=252).contains(&lo_d)
+                };
+            if in_range {
+                let mask = if w0 == 64 { u64::MAX } else { 0xffff_ffff };
+                let src0 = if i0.op1_kind() == OpKind::Register && i0.op1_register().is_gpr() {
+                    Some((Some(gpr(i0.op1_register())), None))
+                } else if let Ok(v) = i0.try_immediate(1) {
+                    let v = v & mask;
+                    Some((if v == 0 { Some(ZR) } else { None }, Some(v)))
+                } else {
+                    None
+                };
+                let src1 = if i1.op1_kind() == OpKind::Register && i1.op1_register().is_gpr() {
+                    Some((Some(gpr(i1.op1_register())), None))
+                } else if let Ok(v) = i1.try_immediate(1) {
+                    let v = v & mask;
+                    Some((if v == 0 { Some(ZR) } else { None }, Some(v)))
+                } else {
+                    None
+                };
+                if let (Some((r0_opt, imm0)), Some((r1_opt, imm1))) = (src0, src1) {
+                    let regs = match (r0_opt, r1_opt) {
+                        (Some(r0), Some(r1)) => Some((r0, r1)),
+                        (Some(r0), None) if imm1.is_some() => {
+                            a.imm(T2, imm1.unwrap());
+                            Some((r0, T2))
+                        }
+                        (None, Some(r1)) if imm0.is_some() => {
+                            a.imm(T2, imm0.unwrap());
+                            Some((T2, r1))
+                        }
+                        (None, None) if imm0 == imm1 && imm0.is_some() => {
+                            // Materialize shared immediate into `T2` (`x9`) — never touches `T0`/`T1`/`EA`!
+                            a.imm(T2, imm0.unwrap());
+                            Some((T2, T2))
+                        }
+                        _ => None,
+                    };
+                    if let Some((r0, r1)) = regs {
+                        let (t1, t2) = if hi_first { (r1, r0) } else { (r0, r1) };
+                        let b = gpr(i0.memory_base());
+                        if w0 == 64 {
+                            a.stp_off(t1, t2, b, lo_d as i32);
+                        } else {
+                            let imm7 = ((lo_d / 4) as u32) & 0x7f;
+                            a.emit(0x2900_0000 | (imm7 << 15) | (t2 << 10) | (b << 5) | t1);
+                        }
+                        return true;
+                    }
                 }
             }
         }
     }
+    // Pair consecutive 32-bit/64-bit scalar FP stores (`MOVSS`/`MOVSD`) into `STP S/D`!
+    if !ctx.order_memory
+        && matches!(i0.mnemonic(), Movss | Movsd)
+        && i0.mnemonic() == i1.mnemonic()
+        && i0.op0_kind() == OpKind::Memory
+        && i1.op0_kind() == OpKind::Memory
+        && i0.op1_kind() == OpKind::Register
+        && i1.op1_kind() == OpKind::Register
+        && i0.segment_prefix() == Reg::None
+        && i1.segment_prefix() == Reg::None
+        && i0.memory_base().is_gpr64()
+        && i0.memory_base() == i1.memory_base()
+        && i0.memory_index() == Reg::None
+        && i1.memory_index() == Reg::None
+        && let (Some(v0), Some(v1)) = (
+            xmm_host(i0.op1_register(), ctx.xmm_remap),
+            xmm_host(i1.op1_register(), ctx.xmm_remap),
+        )
+    {
+        let is_f64 = i0.mnemonic() == Movsd;
+        let elem = if is_f64 { 8i64 } else { 4i64 };
+        let d0 = i0.memory_displacement64() as i64;
+        let d1 = i1.memory_displacement64() as i64;
+        let (lo_d, t1, t2, ok) = if d1 == d0 + elem {
+            (d0, v0, v1, true)
+        } else if d0 == d1 + elem {
+            (d1, v1, v0, true)
+        } else {
+            (0, 0, 0, false)
+        };
+        let in_range = ok
+            && lo_d % elem == 0
+            && if is_f64 {
+                (-512..=504).contains(&lo_d)
+            } else {
+                (-256..=252).contains(&lo_d)
+            };
+        if in_range {
+            let b = gpr(i0.memory_base());
+            let imm7 = ((lo_d / elem) as u32) & 0x7f;
+            let op = if is_f64 { 0x6d00_0000u32 } else { 0x2d00_0000u32 };
+            a.emit(op | (imm7 << 15) | (t2 << 10) | (b << 5) | t1);
+            return true;
+        }
+    }
     // Pair consecutive 128-bit SIMD loads or stores into `LDP Q` / `STP Q`!
-    // Supports any 64-bit base GPR when `!ctx.order_memory` (and `[base + idx*scale + d0/d1]`
-    // for unaligned `movups`/`movupd`/`movdqu` pairs sharing the exact same `base + idx*scale`).
+    // Supports any 64-bit base GPR when `!ctx.order_memory` (including first-pair aligned
+    // `MOVAPS`/`MOVAPD`/`MOVDQA` stores with a single shared `emit_align16_check`, and
+    // `[base + idx*scale + d0/d1]` for unaligned `movups`/`movupd`/`movdqu` pairs).
     if !ctx.order_memory
         && matches!(i0.mnemonic(), Movaps | Movapd | Movups | Movupd | Movdqa | Movdqu)
         && matches!(i1.mnemonic(), Movaps | Movapd | Movups | Movupd | Movdqa | Movdqu)
@@ -1541,10 +1666,10 @@ pub(super) fn try_fuse_stack_pair(a: &mut Asm, i0: &I, i1: &I, ctx: EmitCtx) -> 
             || matches!(i1.mnemonic(), Movaps | Movapd | Movdqa);
         let has_idx = i0.memory_index() != Reg::None;
         let base_num = i0.memory_base().full_register().number();
-        let align_ok = !need_align || (!has_idx && (ctx.aligned16_mask & (1u16 << base_num)) != 0);
+        let already_aligned = !need_align || (!has_idx && (ctx.aligned16_mask & (1u16 << base_num)) != 0);
         let d0 = i0.memory_displacement64() as i64;
         let d1 = i1.memory_displacement64() as i64;
-        if align_ok && d0 % 16 == 0 && d1 % 16 == 0 {
+        if d0 % 16 == 0 && d1 % 16 == 0 {
             let emit_pair_base = |a: &mut Asm| -> u32 {
                 let b = gpr(i0.memory_base());
                 if !has_idx {
@@ -1557,7 +1682,8 @@ pub(super) fn try_fuse_stack_pair(a: &mut Asm, i0: &I, i1: &I, ctx: EmitCtx) -> 
                 }
                 EA
             };
-            if i0.op0_kind() == OpKind::Register
+            if already_aligned
+                && i0.op0_kind() == OpKind::Register
                 && i1.op0_kind() == OpKind::Register
                 && i0.op1_kind() == OpKind::Memory
                 && i1.op1_kind() == OpKind::Memory
@@ -1580,7 +1706,11 @@ pub(super) fn try_fuse_stack_pair(a: &mut Asm, i0: &I, i1: &I, ctx: EmitCtx) -> 
                     return true;
                 }
             }
-            if i0.op0_kind() == OpKind::Memory
+            // Allow first-pair aligned `MOVAPS`/`MOVAPD`/`MOVDQA` stores by emitting ONE
+            // non-NZCV-clobbering `emit_align16_check` on `b` (exact since d0%16==0 && d1%16==0)!
+            let store_align_ok = already_aligned || (!has_idx && !ctx.save_t0);
+            if store_align_ok
+                && i0.op0_kind() == OpKind::Memory
                 && i1.op0_kind() == OpKind::Memory
                 && i0.op1_kind() == OpKind::Register
                 && i1.op1_kind() == OpKind::Register
@@ -1589,16 +1719,20 @@ pub(super) fn try_fuse_stack_pair(a: &mut Asm, i0: &I, i1: &I, ctx: EmitCtx) -> 
                     xmm_host(i1.op1_register(), ctx.xmm_remap),
                 )
             {
-                if d1 == d0 + 16 && (-1024..=1008).contains(&d0) {
+                let (lo_d, t1, t2, ok) = if d1 == d0 + 16 && (-1024..=1008).contains(&d0) {
+                    (d0, v0, v1, true)
+                } else if d0 == d1 + 16 && (-1024..=1008).contains(&d1) {
+                    (d1, v1, v0, true)
+                } else {
+                    (0, 0, 0, false)
+                };
+                if ok {
                     let b = emit_pair_base(a);
-                    let imm7 = ((d0 / 16) as u32) & 0x7f;
-                    a.emit(0xad00_0000 | (imm7 << 15) | (v1 << 10) | (b << 5) | v0);
-                    return true;
-                }
-                if d0 == d1 + 16 && (-1024..=1008).contains(&d1) {
-                    let b = emit_pair_base(a);
-                    let imm7 = ((d1 / 16) as u32) & 0x7f;
-                    a.emit(0xad00_0000 | (imm7 << 15) | (v0 << 10) | (b << 5) | v1);
+                    if !already_aligned {
+                        emit_align16_check(a, i0, Addr::Base(b), cold_traps);
+                    }
+                    let imm7 = ((lo_d / 16) as u32) & 0x7f;
+                    a.emit(0xad00_0000 | (imm7 << 15) | (t2 << 10) | (b << 5) | t1);
                     return true;
                 }
             }

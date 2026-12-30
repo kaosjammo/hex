@@ -1002,3 +1002,142 @@ fn v2_wave2_review_regression_guards_and_mov_not_sar() {
         b.code
     );
 }
+
+#[test]
+fn v2_wave3_stp_pairing_store_buffer_fwd_and_private_frame_loop() {
+    let st_cfg = CharmConfig {
+        dead_flags: true,
+        trace_fusion: true,
+        single_thread: true,
+        escape_tso: true,
+        daz_active: false,
+        fp_exact: false,
+        strict_fp_nan: false,
+        ..CharmConfig::default()
+    };
+    let mt_cfg = CharmConfig {
+        single_thread: false,
+        has_lrcpc: true,
+        ..st_cfg
+    };
+
+    // 1. General 32-bit private-stack `STP` (works in BOTH MT and ST!).
+    //    `mov [rsp+0x54], eax; mov [rsp+0x58], ebx; ret` -> `stp w8, w27, [x15, #0x54]` (0x290a_ede8)
+    let stp32_rsp = [0x89, 0x44, 0x24, 0x54, 0x89, 0x5c, 0x24, 0x58, 0xc3];
+    for cfg in [st_cfg, mt_cfg] {
+        let b = v2::compile_block(0x1000, &stp32_rsp, cfg, false);
+        assert!(
+            b.code.contains(&0x290a_ede8),
+            "expected 32-bit private-stack `stp w8, w27, [x15, #0x54]` in {:x?}",
+            b.code
+        );
+    }
+
+    // 2. Non-RSP 32-bit & 64-bit `STP` in ST mode, MUST NOT pair without TSO ordering in MT mode!
+    //    `mov [rax], rax; mov [rax+8], rax; ret` -> `stp x8, x8, [x8]` (0xa900_2108) in ST only!
+    let stp64_rax = [0x48, 0x89, 0x00, 0x48, 0x89, 0x40, 0x08, 0xc3];
+    let b_st = v2::compile_block(0x1000, &stp64_rax, st_cfg, false);
+    let b_mt = v2::compile_block(0x1000, &stp64_rax, mt_cfg, false);
+    assert!(b_st.code.contains(&0xa900_2108), "expected `stp x8, x8, [x8]` in ST: {:x?}", b_st.code);
+    assert!(!b_mt.code.contains(&0xa900_2108), "non-RSP STP must NOT bypass MT TSO: {:x?}", b_mt.code);
+
+    // 3. Guardrail negative test: non-RSP 32-bit/64-bit `LDP` must NOT pair (ALCHEMY A55/A78 guardrail!).
+    //    `mov rbx, [r11+0x10]; mov rdi, [r11+0x18]; ret`
+    let ldp64_r11 = [0x49, 0x8b, 0x5b, 0x10, 0x49, 0x8b, 0x7b, 0x18, 0xc3];
+    let b_ldp = v2::compile_block(0x1000, &ldp64_r11, st_cfg, false);
+    assert!(
+        !b_ldp.code.contains(&0xa941_68bb),
+        "non-RSP LDP must stay disabled per A55/A78 guardrail: {:x?}",
+        b_ldp.code
+    );
+
+    // 4. First-pair aligned `MOVAPS` prologue `STP Q` with ONE alignment guard (MT & ST!).
+    //    `movaps [rsp+0x30], xmm1; movaps [rsp+0x20], xmm0; movaps [rsp+0x10], xmm3; movaps [rsp], xmm2; ret`
+    let stp_movaps = [
+        0x0f, 0x29, 0x4c, 0x24, 0x30, // movaps [rsp+0x30], xmm1
+        0x0f, 0x29, 0x44, 0x24, 0x20, // movaps [rsp+0x20], xmm0
+        0x0f, 0x29, 0x5c, 0x24, 0x10, // movaps [rsp+0x10], xmm3
+        0x0f, 0x29, 0x14, 0x24, // movaps [rsp], xmm2
+        0xc3,
+    ];
+    for cfg in [st_cfg, mt_cfg] {
+        let b = v2::compile_block(0x1000, &stp_movaps, cfg, false);
+        assert!(b.code.contains(&0xad01_05e0), "expected `stp q0, q1, [x15, #0x20]` in {:x?}", b.code);
+        assert!(b.code.contains(&0xad00_0de2), "expected `stp q2, q3, [x15]` in {:x?}", b.code);
+        let align_cnt = b.code.iter().filter(|&&w| w == 0x1200_0de6).count();
+        assert_eq!(align_cnt, 1, "expected only 1 align16 check across 4 movaps: {:x?}", b.code);
+    }
+
+    // 5. Immediate zero + mixed reg/imm `STP` (`mov dword [rsp+0x10], 0; mov dword [rsp+0x14], 0; ret`).
+    let stp_zero = [
+        0xc7, 0x44, 0x24, 0x10, 0x00, 0x00, 0x00, 0x00, // mov dword [rsp+0x10], 0
+        0xc7, 0x44, 0x24, 0x14, 0x00, 0x00, 0x00, 0x00, // mov dword [rsp+0x14], 0
+        0xc3,
+    ];
+    let b = v2::compile_block(0x1000, &stp_zero, mt_cfg, false);
+    assert!(b.code.contains(&0x2902_7dff), "expected `stp wzr, wzr, [x15, #0x10]` in {:x?}", b.code);
+
+    // 6. 1-instruction TSO-legal store-buffer reload forwarding (works in BOTH MT and ST!).
+    //    `mov [rdi], rax; mov rax, [rdi]; ret` -> 0 instructions for reload (no `ldapr`/`ldr`!)
+    let store_reload_gpr = [0x48, 0x89, 0x07, 0x48, 0x8b, 0x07, 0xc3];
+    let b_mt = v2::compile_block(0x1000, &store_reload_gpr, mt_cfg, false);
+    assert!(
+        !b_mt.code.iter().any(|&w| (w & 0xffff_fc00) == 0xf8bf_c000), // ldapr x*, [x*]
+        "same-address store-then-reload must elide LDAPR in MT mode: {:x?}",
+        b_mt.code
+    );
+
+    //    `movaps [rsp+0x20], xmm2; movaps xmm2, [rsp+0x20]; ret` -> 0 instructions for reload!
+    let store_reload_xmm = [0x0f, 0x29, 0x54, 0x24, 0x20, 0x0f, 0x28, 0x54, 0x24, 0x20, 0xc3];
+    let b = v2::compile_block(0x1000, &store_reload_xmm, mt_cfg, false);
+    assert!(
+        !b.code.contains(&0x3dc0_09e2), // ldr q2, [x15, #0x20]
+        "same-address XMM store-then-reload must elide `ldr q2`: {:x?}",
+        b.code
+    );
+
+    // 7. Private-frame self-loop spill hoisting + loop-dead reload sinking (`PrivateFrameLoop`).
+    //    Loop with 2 invariant XMM spills (`xmm0`, `xmm1`) + 1 spill-insert-reload (`xmm2`)
+    //    (saved_per_iter = 4 >= 4): steady-state Phase 1 skips all 4 128-bit stack ops and emits
+    //    `ldr q2, [x15, #0x40]` once on loop exit!
+    let pfl_loop = [
+        0x45, 0x89, 0xca, // mov r10d, r9d (3)
+        0x41, 0x83, 0xe2, 0x07, // and r10d, 7 (4)
+        0x45, 0x01, 0xd2, // add r10d, r10d (3) -> 0..=14
+        0x0f, 0x29, 0x44, 0x24, 0x20, // movaps [rsp+0x20], xmm0 (5, invariant)
+        0x0f, 0x29, 0x4c, 0x24, 0x30, // movaps [rsp+0x30], xmm1 (5, invariant)
+        0x46, 0x0f, 0xb6, 0x7c, 0x14, 0x20, // movzx r15d, byte ptr [rsp+r10+0x20] (6)
+        0x0f, 0x29, 0x54, 0x24, 0x40, // movaps [rsp+0x40], xmm2 (5, spill-insert-reload)
+        0x66, 0x46, 0x89, 0x7c, 0x14, 0x40, // mov [rsp+r10+0x40], r15w (6)
+        0x0f, 0x28, 0x54, 0x24, 0x40, // movaps xmm2, [rsp+0x40] (5, sunk to exit!)
+        0x41, 0xff, 0xc1, // inc r9d (3)
+        0x41, 0x83, 0xf9, 0x08, // cmp r9d, 8 (4)
+        0x75, 0xcd, // jne 0x1000 (-51 bytes) (2)
+    ];
+    let b = v2::compile_block(0x1000, &pfl_loop, st_cfg, false);
+    // `str q0, [x15, #0x20]` / `stp q0, q1, [x15, #0x20]` must appear ONLY once (Phase 0), NOT in Phase 1!
+    let stp_q0_q1 = 0xad01_05e0;
+    let str_q0 = 0x3d80_09e0;
+    assert_eq!(
+        b.code.iter().filter(|&&w| w == stp_q0_q1 || w == str_q0).count(),
+        1,
+        "invariant XMM spill must be emitted only in Phase 0, skipped in Phase 1: {:x?}",
+        b.code
+    );
+    // `ldr q2, [x15, #0x40]` appears twice: once in Phase 0 (iter-0 body) and once in Phase 1 exit reload!
+    let ldr_q2 = 0x3dc0_11e2;
+    assert_eq!(
+        b.code.iter().filter(|&&w| w == ldr_q2).count(),
+        2,
+        "expected ldr q2 once in Phase 0 and once on Phase 1 exit: {:x?}",
+        b.code
+    );
+    // Steady-state loop back-edge (`b.ne` with negative offset) must exist!
+    assert!(
+        b.code
+            .iter()
+            .any(|&w| (w & 0xff00_001f) == 0x5400_0001 && ((w >> 5) & 0x40000) != 0),
+        "expected negative steady-state back-edge b.ne in {:x?}",
+        b.code
+    );
+}

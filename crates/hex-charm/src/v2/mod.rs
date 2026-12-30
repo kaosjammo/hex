@@ -2875,6 +2875,388 @@ struct AesCtrLoop {
     need_exit_flags: bool,
 }
 
+#[derive(Clone, Copy)]
+struct PrevStore {
+    base: u8,
+    disp: i32,
+    width: u8,
+    is_xmm: bool,
+    src: u8,
+    zext: bool,
+    aligned16: bool,
+}
+
+/// General-purpose private-frame self-loop spill elimination plan:
+/// - Phase 0 executes iteration 0 in exact guest order (proving RSP alignment & initializing
+///   all private-frame `[rsp+D]` slots with zero speculation or fault-order change).
+/// - Phase 1 executes steady-state iterations `1..N-1` skipping:
+///   (a) loop-invariant 128-bit `[rsp+D], xmmV` spills (`xmmV` never written, `[rsp+D..+16)`
+///       never written elsewhere in the loop),
+///   (b) loop-carried spill-insert-reload leading `[rsp+D], xmmV` spills, and
+///   (c) loop-dead spill-insert-reload trailing `xmmV, [rsp+D]` reloads (deferred once to
+///       `exit_reloads` when every steady-state memory access is provably inside a slot
+///       written during iteration 0, eliminating partial-overlap STLF replay stalls!).
+struct PrivateFrameLoop {
+    skip_steady: liveness::SmallArr<bool, 64>,
+    exit_reloads: StackVec<(u8, i32), 16>,
+    proves_rsp_aligned16: bool,
+}
+
+fn analyze_private_frame_loop(
+    t: &Trace,
+    cfg: CharmConfig,
+    rsp_escaped: &[bool],
+    publish_alt: &[bool],
+    spec_fp_end: &[Option<SpecFpEnd>],
+) -> Option<PrivateFrameLoop> {
+    use iced_x86::Register as R;
+    let n = t.insns.len();
+    if !cfg.escape_tso || !cfg.trace_fusion || n < 6 || n > 96 || t.unsupported.is_some() {
+        return None;
+    }
+    let tail = n - 1;
+    if !t.insns[tail].is_jcc_short_or_near()
+        || t.target_idx[tail] != Some(0)
+        || t.fall_idx[tail].is_some()
+        || publish_alt[tail]
+        || rsp_escaped[tail]
+        || t.leaf_entry_push[tail].is_some()
+        || t.inlined_ret[tail].is_some()
+    {
+        return None;
+    }
+    // Verify single-entry, single-exit straight-line loop body `0..tail` with constant private RSP.
+    for k in 0..tail {
+        let i = &t.insns[k];
+        let m = i.mnemonic();
+        if t.target_idx[k].is_some()
+            || t.fall_idx[k] != Some(k + 1)
+            || publish_alt[k]
+            || rsp_escaped[k]
+            || t.leaf_entry_push[k].is_some()
+            || t.inlined_ret[k].is_some()
+            || i.has_lock_prefix()
+            || i.is_stack_instruction()
+            || i.is_string_instruction()
+            || matches!(
+                m,
+                Call | Ret
+                    | Jmp
+                    | Leave
+                    | Enter
+                    | Syscall
+                    | Sysret
+                    | Int
+                    | Int3
+                    | Div
+                    | Idiv
+                    | Pblendvb
+                    | Blendvps
+                    | Blendvpd
+                    | Maskmovdqu
+                    | Vmaskmovdqu
+                    | Fxsave
+                    | Fxsave64
+                    | Fxrstor
+                    | Fxrstor64
+                    | Xsave
+                    | Xsave64
+                    | Xsaveopt
+                    | Xsaveopt64
+                    | Xsavec
+                    | Xsavec64
+                    | Xrstor
+                    | Xrstor64
+            )
+            || (i.op0_kind() == OpKind::Register
+                && i.op0_register().full_register() == R::RSP
+                && !matches!(m, Cmp | Test | Bt))
+        {
+            return None;
+        }
+    }
+
+    // Forward conservative unsigned upper-bound pass (`reg_max[r]`) for 32/64-bit GPRs.
+    let mut reg_max: [Option<u64>; 16] = [None; 16];
+    let mut write_intervals = StackVec::<(usize, i64, i64, bool), 32>::new();
+    let mut read_intervals = StackVec::<(usize, i64, i64, bool), 32>::new();
+    let mut has_unbounded_or_non_rsp_read = false;
+    let mut proves_rsp_aligned16 = false;
+    // Per-XMM usage summary: (total_uses, writes, first_st_idx, first_st_disp, first_ld_idx, first_ld_disp)
+    let mut xmm_uses = [0u16; 16];
+    let mut xmm_writes = [0u16; 16];
+    let mut xmm_st: [Option<(usize, i32)>; 16] = [None; 16];
+    let mut xmm_ld: [Option<(usize, i32)>; 16] = [None; 16];
+
+    for k in 0..tail {
+        let i = &t.insns[k];
+        let m = i.mnemonic();
+        let has_mem = (0..i.op_count()).any(|op| i.op_kind(op) == OpKind::Memory) && m != Lea;
+        if has_mem {
+            let writes_mem = i.op0_kind() == OpKind::Memory
+                && !matches!(m, Cmp | Test | Bt | Comiss | Comisd | Ucomiss | Ucomisd);
+            let reads_mem = i.op1_kind() == OpKind::Memory
+                || (i.op0_kind() == OpKind::Memory
+                    && !matches!(
+                        m,
+                        Mov | Movaps | Movapd | Movups | Movupd | Movdqa | Movdqu | Movss | Movsd
+                            | Movd | Movq
+                    ));
+            let is_rsp_mem = i.segment_prefix() == R::None && i.memory_base() == R::RSP;
+            let sz = i.memory_size().size() as i64;
+            let disp64 = i.memory_displacement64() as i64;
+            let interval = if is_rsp_mem && sz > 0 {
+                if i.memory_index() == R::None {
+                    Some((disp64, disp64.checked_add(sz)?))
+                } else if i.memory_index().is_gpr64() {
+                    let idx_num = i.memory_index().full_register().number();
+                    let scale = i.memory_index_scale() as u64;
+                    reg_max[idx_num].and_then(|imax| {
+                        let span = imax.checked_mul(scale)?.checked_add(sz as u64)?;
+                        if span <= 4096 {
+                            Some((disp64, disp64.checked_add(span as i64)?))
+                        } else {
+                            None
+                        }
+                    })
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
+            let aligned_req = matches!(m, Movaps | Movapd | Movdqa);
+            if writes_mem {
+                let Some((lo, hi)) = interval else {
+                    return None;
+                };
+                if write_intervals.len() == 32 {
+                    return None;
+                }
+                write_intervals.push((k, lo, hi, aligned_req));
+            }
+            if reads_mem {
+                if let Some((lo, hi)) = interval {
+                    if read_intervals.len() < 32 {
+                        read_intervals.push((k, lo, hi, aligned_req));
+                    } else {
+                        has_unbounded_or_non_rsp_read = true;
+                    }
+                } else {
+                    has_unbounded_or_non_rsp_read = true;
+                }
+            }
+            if is_rsp_mem
+                && i.memory_index() == R::None
+                && matches!(m, Movaps | Movapd | Movdqa)
+                && (disp64 & 15) == 0
+            {
+                proves_rsp_aligned16 = true;
+            }
+        }
+
+        // Track XMM uses & 128-bit constant `[rsp+D]` spills/reloads.
+        let is_xmm16_mov = matches!(m, Movaps | Movapd | Movups | Movupd | Movdqa | Movdqu);
+        for op in 0..i.op_count() {
+            if i.op_kind(op) == OpKind::Register && i.op_register(op).is_xmm() {
+                let xn = i.op_register(op).number();
+                xmm_uses[xn] = xmm_uses[xn].saturating_add(1);
+                if op == 0 && !matches!(m, Comiss | Comisd | Ucomiss | Ucomisd) {
+                    xmm_writes[xn] = xmm_writes[xn].saturating_add(1);
+                }
+            }
+        }
+        if is_xmm16_mov
+            && i.segment_prefix() == R::None
+            && i.memory_base() == R::RSP
+            && i.memory_index() == R::None
+        {
+            let disp64 = i.memory_displacement64() as i64;
+            if (0..65520).contains(&disp64) && (disp64 & 15) == 0 {
+                if i.op0_kind() == OpKind::Memory
+                    && i.op1_kind() == OpKind::Register
+                    && i.op1_register().is_xmm()
+                {
+                    let xn = i.op1_register().number();
+                    if xmm_st[xn].is_none() {
+                        xmm_st[xn] = Some((k, disp64 as i32));
+                    }
+                } else if i.op0_kind() == OpKind::Register
+                    && i.op0_register().is_xmm()
+                    && i.op1_kind() == OpKind::Memory
+                {
+                    let xn = i.op0_register().number();
+                    if xmm_ld[xn].is_none() {
+                        xmm_ld[xn] = Some((k, disp64 as i32));
+                    }
+                }
+            }
+        }
+
+        // Update unsigned GPR upper bounds (`reg_max`).
+        if i.op0_kind() == OpKind::Register && i.op0_register().is_gpr() {
+            let dst = i.op0_register().full_register().number();
+            let w = hex_spell::width(i, 0);
+            if !matches!(m, Cmp | Test | Bt) {
+                reg_max[dst] = if !matches!(w, 32 | 64) {
+                    None
+                } else {
+                    match m {
+                        Mov => {
+                            if i.op1_kind() == OpKind::Register && i.op1_register().is_gpr() {
+                                reg_max[i.op1_register().full_register().number()]
+                            } else if let Ok(v) = i.try_immediate(1) {
+                                Some(if w == 32 { v as u32 as u64 } else { v })
+                            } else {
+                                None
+                            }
+                        }
+                        Movzx => {
+                            let mw = hex_spell::width(i, 1);
+                            match mw {
+                                8 => Some(0xff),
+                                16 => Some(0xffff),
+                                _ => None,
+                            }
+                        }
+                        And => {
+                            if let Ok(v) = i.try_immediate(1) {
+                                let v = if w == 32 { v as u32 as u64 } else { v };
+                                Some(v)
+                            } else {
+                                None
+                            }
+                        }
+                        Xor | Sub
+                            if i.op1_kind() == OpKind::Register
+                                && i.op1_register() == i.op0_register() =>
+                        {
+                            Some(0)
+                        }
+                        Add if i.op1_kind() == OpKind::Register
+                            && i.op1_register() == i.op0_register() =>
+                        {
+                            reg_max[dst].and_then(|v| v.checked_mul(2))
+                        }
+                        Shl | Sal => i
+                            .try_immediate(1)
+                            .ok()
+                            .and_then(|c| reg_max[dst].and_then(|v| v.checked_shl((c as u32) & (w - 1)))),
+                        Shr => i
+                            .try_immediate(1)
+                            .ok()
+                            .and_then(|c| reg_max[dst].map(|v| v >> ((c as u32) & (w - 1)))),
+                        _ => None,
+                    }
+                };
+            }
+        }
+        if matches!(m, Mul | Imul) && i.op_count() == 1 {
+            reg_max[hex_state::RAX] = None;
+            reg_max[hex_state::RDX] = None;
+        } else if matches!(m, Cwd | Cdq | Cqo) {
+            reg_max[hex_state::RDX] = None;
+        } else if matches!(m, Cbw | Cwde | Cdqe) {
+            reg_max[hex_state::RAX] = None;
+        }
+    }
+
+    let mut skip_steady = liveness::SmallArr::<bool, 64>::filled(false, n);
+    let mut written_iter0_slots = StackVec::<i64, 16>::new();
+    let mut reload_candidates = StackVec::<(u8, i32, usize), 16>::new();
+    let mut saved_per_iter = 0usize;
+
+    for xn in 0..16usize {
+        let Some((k_st, disp)) = xmm_st[xn] else {
+            continue;
+        };
+        let d = disp as i64;
+        if xmm_writes[xn] == 0 {
+            // Case A: Loop-invariant XMM stack spill (`xmmV` never written, `[rsp+D..+16)` untouched).
+            let other_write_overlaps = write_intervals
+                .as_slice()
+                .iter()
+                .any(|&(kw, lo, hi, _)| kw != k_st && lo < d + 16 && d < hi);
+            if !other_write_overlaps {
+                skip_steady[k_st] = true;
+                saved_per_iter += 1;
+                if written_iter0_slots.len() < 16 {
+                    written_iter0_slots.push(d);
+                }
+            }
+        } else if xmm_uses[xn] == 2
+            && xmm_writes[xn] == 1
+            && let Some((k_ld, ld_disp)) = xmm_ld[xn]
+            && ld_disp == disp
+            && k_st < k_ld
+        {
+            // Case B: Loop-carried spill-insert-reload (`movaps [rsp+D], xmmV; ... [rsp+idx+D]=r ...; movaps xmmV, [rsp+D]`).
+            let writes_ok = write_intervals.as_slice().iter().all(|&(kw, lo, hi, _)| {
+                if kw == k_st || hi <= d || lo >= d + 16 {
+                    true
+                } else {
+                    kw > k_st && kw < k_ld && lo >= d && hi <= d + 16
+                }
+            });
+            let reads_ok = read_intervals.as_slice().iter().all(|&(kr, lo, hi, _)| {
+                if kr == k_ld || hi <= d || lo >= d + 16 {
+                    true
+                } else {
+                    kr > k_st && kr < k_ld
+                }
+            });
+            if writes_ok && reads_ok {
+                skip_steady[k_st] = true;
+                saved_per_iter += 1;
+                if written_iter0_slots.len() < 16 {
+                    written_iter0_slots.push(d);
+                }
+                if reload_candidates.len() < 16 {
+                    reload_candidates.push((xn as u8, disp, k_ld));
+                }
+            }
+        }
+    }
+
+    // Check whether EVERY remaining memory access in steady state is strictly contained within
+    // a 16-byte `[rsp+D..+16)` slot already written in iter 0 (and zero spec_fp/DAZ cold exits)
+    // -> zero faults or side-exits possible in steady state!
+    let mut exit_reloads = StackVec::<(u8, i32), 16>::new();
+    let no_side_deopt = !cfg.daz_active && !spec_fp_end.iter().any(|e| e.is_some());
+    if no_side_deopt && !has_unbounded_or_non_rsp_read && !reload_candidates.is_empty() {
+        let covered = |lo: i64, hi: i64| -> bool {
+            written_iter0_slots
+                .as_slice()
+                .iter()
+                .any(|&d| lo >= d && hi <= d + 16)
+        };
+        let all_writes_safe = write_intervals.as_slice().iter().all(|&(kw, lo, hi, aligned_req)| {
+            skip_steady[kw]
+                || (covered(lo, hi) && (!aligned_req || (proves_rsp_aligned16 && (lo & 15) == 0)))
+        });
+        let all_reads_safe = read_intervals.as_slice().iter().all(|&(kr, lo, hi, aligned_req)| {
+            skip_steady[kr]
+                || (covered(lo, hi) && (!aligned_req || (proves_rsp_aligned16 && (lo & 15) == 0)))
+        });
+        if all_writes_safe && all_reads_safe {
+            for &(xn, disp, k_ld) in reload_candidates.as_slice() {
+                skip_steady[k_ld] = true;
+                saved_per_iter += 1;
+                exit_reloads.push((xn, disp));
+            }
+        }
+    }
+
+    if saved_per_iter < 4 {
+        return None;
+    }
+    Some(PrivateFrameLoop {
+        skip_steady,
+        exit_reloads,
+        proves_rsp_aligned16,
+    })
+}
+
 fn find_aes_ctr_2x_loop(t: &Trace, live: Option<&liveness::V2Live>, publish_alt: &[bool]) -> Option<AesCtrLoop> {
     let n = t.insns.len();
     for j in 0..n {
@@ -4697,6 +5079,8 @@ pub fn compile_trace_into_scratch(
         // 1-instruction `T0` (`x6`) forwarding after `CMP [base+disp], 0; JE/JNE` -> `MOV/MOVZX dst, [base+disp]`
         // (eliminates the redundant second `LDAPR` in loops like OpenTTD `VehicleTick` `140b06c0f..140b06c1d`!).
         let mut t0_mem: Option<(u8, i32, u8)> = None;
+        // 1-instruction TSO-legal store-buffer forwarding (`MOV [base+disp], src; MOV dst, [base+disp]`).
+        let mut prev_store: Option<PrevStore> = None;
         out_zext.clear();
         out_nzcv.clear();
         if !linear {
@@ -4713,7 +5097,13 @@ pub fn compile_trace_into_scratch(
         } else {
             None
         };
-        let loop_peel = live.as_ref().is_some_and(|l| l.loop_peel_len == 1) && aes_2x_loop.is_none();
+        let pfl = if aes_2x_loop.is_none() {
+            analyze_private_frame_loop(t, cfg, &rsp_escaped, &publish_alt, &spec_fp_end)
+        } else {
+            None
+        };
+        let loop_peel =
+            live.as_ref().is_some_and(|l| l.loop_peel_len == 1) && aes_2x_loop.is_none() && pfl.is_none();
         let loop_peel_recipe = live
             .as_ref()
             .map_or(hex_state::FlagRecipe::NONE, |l| l.loop_peel_recipe);
@@ -4721,9 +5111,21 @@ pub fn compile_trace_into_scratch(
         let mut peel_entry_phase = loop_peel;
         let mut peel_skip: Option<usize> = None;
         let mut aes_2x_done: Option<usize> = None;
+        let mut pfl_phase: u8 = 0;
+        let mut pfl_steady_head: usize = 0;
+        let mut pfl_saved_guest_len: usize = 0;
+        let mut pfl_saved_guest_ranges: usize = 0;
+        let mut pfl_back_branches = StackVec::<usize, 4>::new();
+        let mut pfl_back_sinks = StackVec::<(usize, hex_state::FlagRecipe), 4>::new();
         let mut k = 0;
         while k < t.insns.len() {
         let i = &t.insns[k];
+        if pfl_phase == 1 && pfl.as_ref().is_some_and(|p| p.skip_steady[k]) {
+            t0_mem = None;
+            prev_store = None;
+            k += 1;
+            continue;
+        }
         if k > 0 {
             if publish_alt[k] {
                 cur_nzcv = None;
@@ -4733,6 +5135,7 @@ pub fn compile_trace_into_scratch(
                 ea_extra = EA_EXTRA_EMPTY;
                 mem_cache.clear();
                 t0_mem = None;
+                prev_store = None;
                 ras_checked = false;
                 aligned16_mask = 0;
                 xmm_hi64_zero = 0;
@@ -4750,6 +5153,7 @@ pub fn compile_trace_into_scratch(
                     ea_extra = EA_EXTRA_EMPTY;
                     mem_cache.clear();
                     t0_mem = None;
+                    prev_store = None;
                     aligned16_mask = 0;
                     xmm_hi64_zero = 0;
                     xmm_hi96_zero = 0;
@@ -4766,6 +5170,7 @@ pub fn compile_trace_into_scratch(
                     ea_extra = EA_EXTRA_EMPTY;
                     mem_cache.clear();
                     t0_mem = None;
+                    prev_store = None;
                     cur_nzcv = out_nzcv[p];
                     lazy_clear = false;
                     ras_checked = false;
@@ -4790,6 +5195,7 @@ pub fn compile_trace_into_scratch(
                 ea_extra = EA_EXTRA_EMPTY;
                 mem_cache.clear();
                 t0_mem = None;
+                prev_store = None;
                 aligned16_mask = 0;
                 xmm_hi64_zero = hi64_zero_in[k];
                 xmm_hi96_zero = hi96_zero_in[k];
@@ -4800,6 +5206,10 @@ pub fn compile_trace_into_scratch(
             }
         }
         let prev_t0_mem = t0_mem.take();
+        let cur_prev_store = prev_store.take();
+        let next_pfl_skipped = pfl_phase == 1
+            && k + 1 < t.insns.len()
+            && pfl.as_ref().is_some_and(|p| p.skip_steady[k + 1]);
         if let Some(ref lp) = aes_2x_loop
             && k == lp.head
         {
@@ -5135,7 +5545,13 @@ pub fn compile_trace_into_scratch(
             } else {
                 let at = a.branch(cc);
                 if let Some(j) = t.target_of(k) {
-                    if er.op != FlagOp::None {
+                    if pfl.is_some() && j == 0 {
+                        if er.op != FlagOp::None {
+                            pfl_back_sinks.push((at, er));
+                        } else {
+                            pfl_back_branches.push(at);
+                        }
+                    } else if er.op != FlagOp::None {
                         internal_sinks.push((at, j, er));
                     } else {
                         branches.push((at, j));
@@ -5617,7 +6033,13 @@ pub fn compile_trace_into_scratch(
                 };
                 exits.push((at, jcc.next_ip(), er));
             } else if let Some(j) = t.target_of(k + 1) {
-                if er.op != FlagOp::None {
+                if pfl.is_some() && j == 0 {
+                    if er.op != FlagOp::None {
+                        pfl_back_sinks.push((at, er));
+                    } else {
+                        pfl_back_branches.push(at);
+                    }
+                } else if er.op != FlagOp::None {
                     internal_sinks.push((at, j, er));
                 } else {
                     branches.push((at, j));
@@ -5692,8 +6114,9 @@ pub fn compile_trace_into_scratch(
                 }
             }
         } else if !no_fuse_peel
+            && !next_pfl_skipped
             && k + 1 < t.insns.len()
-            && ((matches!(i.mnemonic(), Push | Pop | Mov)
+            && ((matches!(i.mnemonic(), Push | Pop | Mov | Movss | Movsd)
                 && t.insns[k + 1].mnemonic() == i.mnemonic())
                 || (matches!(
                     i.mnemonic(),
@@ -5717,7 +6140,7 @@ pub fn compile_trace_into_scratch(
                     order_memory: order_this || (!no_tso && !next_priv),
                     ..emit_ctx
                 };
-                emit::try_fuse_stack_pair(&mut a, i, next_i, pair_ctx)
+                emit::try_fuse_stack_pair(&mut a, i, next_i, pair_ctx, cold_traps)
             }
         {
             if a.pos() != start {
@@ -5729,6 +6152,21 @@ pub fn compile_trace_into_scratch(
             emitted_map = true;
             let next = &t.insns[k + 1];
             let next_priv = !rsp_escaped[k + 1] && is_rsp_private_mem(next);
+            if (matches!(i.mnemonic(), Movaps | Movapd | Movdqa)
+                || matches!(next.mnemonic(), Movaps | Movapd | Movdqa))
+                && i.segment_prefix() == iced_x86::Register::None
+                && i.memory_base().is_gpr64()
+                && i.memory_index() == iced_x86::Register::None
+                && (i.memory_displacement64() & 15) == 0
+            {
+                aligned16_mask |= 1u16 << i.memory_base().full_register().number();
+            } else {
+                for ins in [i, next] {
+                    if ins.op0_kind() == OpKind::Register && ins.op0_register().is_gpr() {
+                        aligned16_mask &= !(1u16 << ins.op0_register().full_register().number());
+                    }
+                }
+            }
             update_zext(&mut zext, i);
             update_xmm_hi_zero(i, &mut xmm_hi64_zero, &mut xmm_hi96_zero);
             update_xmm_alias(i, &mut xmm_alias);
@@ -6598,6 +7036,100 @@ pub fn compile_trace_into_scratch(
             update_zext(&mut zext, i);
             mem_cache.update(i, is_priv_stack, is_ro_load, true, &zext);
             kill_ea_reg(&mut ea_cache, &mut ea_extra, emit::gpr(i.op0_register()));
+        } else if !addr_dep_anchor[k]
+            && let Some(ps) = cur_prev_store
+            && !i.has_lock_prefix()
+            && i.segment_prefix() == iced_x86::Register::None
+            && i.op0_kind() == OpKind::Register
+            && i.op1_kind() == OpKind::Memory
+            && i.memory_base().is_gpr64()
+            && i.memory_index() == iced_x86::Register::None
+            && i.memory_base().full_register().number() as u8 == ps.base
+            && i.memory_displacement64() as i64 == ps.disp as i64
+            && {
+                let mut fwd_ok = false;
+                if !ps.is_xmm
+                    && matches!(i.mnemonic(), Mov | Movzx)
+                    && i.op0_register().is_gpr()
+                    && !matches!(
+                        i.op0_register(),
+                        iced_x86::Register::AH
+                            | iced_x86::Register::BH
+                            | iced_x86::Register::CH
+                            | iced_x86::Register::DH
+                    )
+                {
+                    let dst_w = hex_spell::width(i, 0);
+                    let mem_w = if i.mnemonic() == Movzx {
+                        hex_spell::width(i, 1)
+                    } else {
+                        dst_w
+                    };
+                    if mem_w as u8 == ps.width && (i.mnemonic() == Mov || dst_w >= 32) {
+                        let d = V2_GPRS[i.op0_register().full_register().number()] as u32;
+                        let s = V2_GPRS[ps.src as usize] as u32;
+                        match i.mnemonic() {
+                            Mov if dst_w == 64 => {
+                                if d != s {
+                                    a.mov(d, s);
+                                }
+                                fwd_ok = true;
+                            }
+                            Mov if dst_w == 32 => {
+                                if d != s || !ps.zext {
+                                    a.op(0x2a000000, d, ZR, s);
+                                }
+                                fwd_ok = true;
+                            }
+                            Movzx if dst_w >= 32 => {
+                                if ps.zext {
+                                    if d != s {
+                                        a.op(0x2a000000, d, ZR, s);
+                                    }
+                                } else {
+                                    a.bits(d, s, 0, mem_w);
+                                }
+                                fwd_ok = true;
+                            }
+                            Mov if matches!(dst_w, 8 | 16) => {
+                                if d != s {
+                                    a.insert(d, s, 0, dst_w);
+                                }
+                                fwd_ok = true;
+                            }
+                            _ => {}
+                        }
+                    }
+                } else if ps.is_xmm
+                    && ps.width == 128
+                    && matches!(
+                        i.mnemonic(),
+                        Movaps | Movapd | Movups | Movupd | Movdqa | Movdqu
+                    )
+                    && i.op0_register().is_xmm()
+                    && (!matches!(i.mnemonic(), Movaps | Movapd | Movdqa) || ps.aligned16)
+                {
+                    let dn = i.op0_register().number();
+                    if dn as u8 == ps.src {
+                        fwd_ok = true; // Exact self-reload of just-stored XMM: 0 instructions!
+                    } else if let (Some(vd), Some(vs)) = (
+                        emit::xmm_host_num(dn, xmm_remap),
+                        emit::xmm_host_num(ps.src as usize, xmm_remap),
+                    ) {
+                        a.emit(0x4ea0_1c00 | (vs << 16) | (vs << 5) | vd);
+                        fwd_ok = true;
+                    }
+                }
+                fwd_ok
+            }
+        {
+            update_zext(&mut zext, i);
+            update_xmm_hi_zero(i, &mut xmm_hi64_zero, &mut xmm_hi96_zero);
+            update_xmm_alias(i, &mut xmm_alias);
+            mem_cache.update(i, is_priv_stack, is_ro_load, true, &zext);
+            if i.op0_register().is_gpr() {
+                kill_ea_reg(&mut ea_cache, &mut ea_extra, emit::gpr(i.op0_register()));
+            }
         } else {
             let out = emit::emit_insn(
                 &mut a,
@@ -6670,6 +7202,61 @@ pub fn compile_trace_into_scratch(
                             true,
                             true,
                         );
+                    }
+                }
+                // Record clean 1-instruction store-buffer forwarding state (`MOV/MOVAPS [base+disp], reg`).
+                if !i.has_lock_prefix()
+                    && i.op0_kind() == OpKind::Memory
+                    && i.op1_kind() == OpKind::Register
+                    && i.segment_prefix() == iced_x86::Register::None
+                    && i.memory_base().is_gpr64()
+                    && i.memory_index() == iced_x86::Register::None
+                {
+                    let disp64 = i.memory_displacement64() as i64;
+                    if (i32::MIN as i64..=i32::MAX as i64).contains(&disp64) {
+                        let base = i.memory_base().full_register().number() as u8;
+                        if i.mnemonic() == Mov
+                            && i.op1_register().is_gpr()
+                            && !matches!(
+                                i.op1_register(),
+                                iced_x86::Register::AH
+                                    | iced_x86::Register::BH
+                                    | iced_x86::Register::CH
+                                    | iced_x86::Register::DH
+                            )
+                        {
+                            let w = hex_spell::width(i, 0);
+                            if matches!(w, 8 | 16 | 32 | 64) {
+                                let src = i.op1_register().full_register().number() as u8;
+                                let src_zext = w == 64
+                                    || (zext[src as usize] > 0 && zext[src as usize] <= w as u8);
+                                prev_store = Some(PrevStore {
+                                    base,
+                                    disp: disp64 as i32,
+                                    width: w as u8,
+                                    is_xmm: false,
+                                    src,
+                                    zext: src_zext,
+                                    aligned16: false,
+                                });
+                            }
+                        } else if matches!(
+                            i.mnemonic(),
+                            Movaps | Movapd | Movups | Movupd | Movdqa | Movdqu
+                        ) && i.op1_register().is_xmm()
+                        {
+                            let aligned16 = matches!(i.mnemonic(), Movaps | Movapd | Movdqa)
+                                || ((aligned16_mask & (1u16 << base)) != 0 && (disp64 & 15) == 0);
+                            prev_store = Some(PrevStore {
+                                base,
+                                disp: disp64 as i32,
+                                width: 128,
+                                is_xmm: true,
+                                src: i.op1_register().number() as u8,
+                                zext: false,
+                                aligned16,
+                            });
+                        }
                     }
                 }
                 update_ea_cache(
@@ -6842,6 +7429,19 @@ pub fn compile_trace_into_scratch(
                     {
                         a.patch(done_br);
                     }
+                    if pfl_phase == 1
+                        && let Some(ref p) = pfl
+                    {
+                        // Restore deferred steady-state XMM reloads once on loop exit!
+                        for &(xn, disp) in p.exit_reloads.as_slice() {
+                            if let Some(v) = emit::xmm_host_num(xn as usize, xmm_remap) {
+                                a.vldr_uimm(v, 15, disp as usize, 128);
+                            } else {
+                                a.vldr_uimm(14, 15, disp as usize, 128);
+                                a.vstr_uimm(14, 17, hex_state::offsets::xmm(xn as usize), 128);
+                            }
+                        }
+                    }
                     if has_xmm_remap {
                         emit_xmm_remap_exit(&mut a, xmm_remap);
                     }
@@ -6858,6 +7458,33 @@ pub fn compile_trace_into_scratch(
                 lazy_clear = false;
             }
         }
+        if let Some(ref p) = pfl
+            && pfl_phase == 0
+            && k + 1 == t.insns.len()
+        {
+            pfl_phase = 1;
+            pfl_steady_head = a.pos();
+            pfl_saved_guest_len = guest_len;
+            pfl_saved_guest_ranges = guest_ranges.len();
+            cur_nzcv = None;
+            lazy_clear = false;
+            zext = [0u8; 16];
+            ea_cache = emit::EaCache::None;
+            ea_extra = EA_EXTRA_EMPTY;
+            mem_cache.clear();
+            t0_mem = None;
+            prev_store = None;
+            aligned16_mask = if p.proves_rsp_aligned16 {
+                1u16 << hex_state::RSP
+            } else {
+                0
+            };
+            xmm_hi64_zero = hi64_zero_in[0];
+            xmm_hi96_zero = hi96_zero_in[0];
+            xmm_alias = [0xffu8; 16];
+            k = 0;
+            continue;
+        }
         if peel_entry_phase && k == 0 {
             peel_skip = Some(a.b_uncond());
             peel_entry_phase = false;
@@ -6868,6 +7495,7 @@ pub fn compile_trace_into_scratch(
             ea_extra = EA_EXTRA_EMPTY;
             mem_cache.clear();
             t0_mem = None;
+            prev_store = None;
             aligned16_mask = if loop_peel_rsp_safe && matches!(i.mnemonic(), Movaps | Movapd | Movdqa)
             {
                 1u16 << hex_state::RSP
@@ -6883,6 +7511,10 @@ pub fn compile_trace_into_scratch(
             a.patch(br);
         }
         k += 1;
+        }
+        if pfl_phase == 1 {
+            guest_len = pfl_saved_guest_len;
+            guest_ranges.truncate(pfl_saved_guest_ranges);
         }
         if retry_no_remap {
             xmm_remap = [0xff, 0xff];
@@ -6914,6 +7546,15 @@ pub fn compile_trace_into_scratch(
             guest_len = 0;
             exit_kind = ExitKind::Continue;
             continue;
+        }
+        for &(at, er) in pfl_back_sinks.as_slice() {
+            a.patch(at);
+            emit::emit_recipe_to_lazy(&mut a, er);
+            let b_at = a.b_uncond();
+            a.target(b_at, pfl_steady_head);
+        }
+        for &at in pfl_back_branches.as_slice() {
+            a.target(at, pfl_steady_head);
         }
         break;
     }
