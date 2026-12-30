@@ -1141,3 +1141,237 @@ fn v2_wave3_stp_pairing_store_buffer_fwd_and_private_frame_loop() {
         b.code
     );
 }
+
+#[test]
+fn v2_wave3_review_regression_guards() {
+    let st_cfg = CharmConfig {
+        dead_flags: true,
+        trace_fusion: true,
+        single_thread: true,
+        escape_tso: true,
+        daz_active: false,
+        fp_exact: false,
+        strict_fp_nan: false,
+        ..CharmConfig::default()
+    };
+
+    // PFL emits a Phase-0/Phase-1 split with TWO `b.ne` instructions (Phase 0 -> Phase 1,
+    // and Phase 1 back-edge); a normal un-split self-loop emits only ONE `b.ne`.
+    let count_bne = |code: &[u32]| -> usize {
+        code.iter()
+            .filter(|&&w| (w & 0xff00_001f) == 0x5400_0001)
+            .count()
+    };
+
+    // Bug 1: `try_fuse_stack_pair` + `update_ea_cache` must NOT fabricate stale `EaCache::BaseDisp`
+    // in `x12` on negative displacements (`-1024..-257`).
+    // `mov [rsp-512], rax; mov [rsp-504], rbx; mov rcx, [rsp-496]; ret`
+    let neg_stp_repro = [
+        0x48, 0x89, 0x84, 0x24, 0x00, 0xfe, 0xff, 0xff, // mov [rsp-512], rax
+        0x48, 0x89, 0x9c, 0x24, 0x08, 0xfe, 0xff, 0xff, // mov [rsp-504], rbx
+        0x48, 0x8b, 0x8c, 0x24, 0x10, 0xfe, 0xff, 0xff, // mov rcx, [rsp-496]
+        0xc3,
+    ];
+    let b1 = v2::compile_block(0x1000, &neg_stp_repro, st_cfg, false);
+    assert!(
+        b1.code.contains(&0xa920_6de8),
+        "expected `stp x8, x27, [x15, #-512]` in {:x?}",
+        b1.code
+    );
+    // `sub x12, x15, #...` MUST be emitted before loading `rcx` (`x0`) from `[x12, ...]`!
+    let sub_x12_idx = b1
+        .code
+        .iter()
+        .position(|&w| (w & 0xff80_03ff) == 0xd100_01ec); // sub x12, x15, #imm
+    let ldr_x0_from_x12_idx = b1
+        .code
+        .iter()
+        .position(|&w| ((w & 0xffc0_03ff) == 0xf940_0180) || ((w & 0xffe0_0fff) == 0xf840_0180));
+    assert!(
+        sub_x12_idx.is_some(),
+        "negative-disp STP must NOT fabricate x12 EaCache; expected `sub x12, x15, #...` in {:x?}",
+        b1.code
+    );
+    if let (Some(si), Some(li)) = (sub_x12_idx, ldr_x0_from_x12_idx) {
+        assert!(si < li, "x12 must be materialized before load from [x12]: {:x?}", b1.code);
+    }
+
+    // Bug 2: Mixed `movups [rax], xmm0; movaps [rax+16], xmm1` (when `rax` is not yet known aligned)
+    // must NOT pair into `STP Q` with an alignment check at `movups`'s RIP!
+    let mixed_ups_aps = [
+        0x0f, 0x11, 0x00, // movups [rax], xmm0
+        0x0f, 0x29, 0x48, 0x10, // movaps [rax+16], xmm1
+        0xc3,
+    ];
+    let b2_bad = v2::compile_block(0x1000, &mixed_ups_aps, st_cfg, false);
+    assert!(
+        !b2_bad.code.contains(&0xad00_0500),
+        "MOVUPS + MOVAPS on unproved base must NOT pair into `stp q0, q1, [x8]`: {:x?}",
+        b2_bad.code
+    );
+    // Safe reverse (`movaps [rax], xmm0; movups [rax+16], xmm1`) STILL pairs because `i0` traps first!
+    let mixed_aps_ups = [
+        0x0f, 0x29, 0x00, // movaps [rax], xmm0
+        0x0f, 0x11, 0x48, 0x10, // movups [rax+16], xmm1
+        0xc3,
+    ];
+    let b2_ok = v2::compile_block(0x1000, &mixed_aps_ups, st_cfg, false);
+    assert!(
+        b2_ok.code.contains(&0xad00_0500),
+        "MOVAPS + MOVUPS should still pair into `stp q0, q1, [x8]`: {:x?}",
+        b2_ok.code
+    );
+
+    // Helper: builds a straight-line self-loop (`0x1000`) with a custom middle snippet and 4 invariant
+    // XMM spills (or 2 invariant + 1 Case-B spill-insert-reload) and appends `inc r9d; cmp r9d, 8; jne 0x1000`.
+    let make_loop = |body: &[u8]| -> Vec<u8> {
+        let mut out = Vec::from(body);
+        out.extend_from_slice(&[
+            0x41, 0xff, 0xc1, // inc r9d
+            0x41, 0x83, 0xf9, 0x08, // cmp r9d, 8
+            0x75, 0x00, // jne rel8 (patched below)
+        ]);
+        let len = out.len();
+        out[len - 1] = (-(len as i8)) as u8;
+        out
+    };
+
+    // Bug 3a: YMM write (`vpaddd ymm0, ymm0, ymm1`) must mark `xmm0` written so Case A does not skip it!
+    let pfl_ymm_write = make_loop(&[
+        0x0f, 0x29, 0x44, 0x24, 0x20, // movaps [rsp+0x20], xmm0
+        0x0f, 0x29, 0x4c, 0x24, 0x30, // movaps [rsp+0x30], xmm1
+        0x0f, 0x29, 0x54, 0x24, 0x40, // movaps [rsp+0x40], xmm2
+        0x0f, 0x29, 0x5c, 0x24, 0x50, // movaps [rsp+0x50], xmm3
+        0xc5, 0xfd, 0xfe, 0xc1, // vpaddd ymm0, ymm0, ymm1 (modifies xmm0!)
+    ]);
+    let b3a = v2::compile_block(0x1000, &pfl_ymm_write, st_cfg, false);
+    assert!(
+        count_bne(&b3a.code) <= 1,
+        "YMM write to ymm0 must disqualify xmm0 from invariant skip (saved=3 < 4): {:x?}",
+        b3a.code
+    );
+
+    // Bug 3b: 3-operand VEX `op2` memory read (`vaddps xmm5, xmm6, [r8]`) must block Case C `exit_reloads`!
+    let pfl_vex_op2_mem = make_loop(&[
+        0x45, 0x89, 0xca, // mov r10d, r9d
+        0x41, 0x83, 0xe2, 0x07, // and r10d, 7
+        0x45, 0x01, 0xd2, // add r10d, r10d
+        0x0f, 0x29, 0x44, 0x24, 0x20, // movaps [rsp+0x20], xmm0 (invariant #1)
+        0x0f, 0x29, 0x4c, 0x24, 0x30, // movaps [rsp+0x30], xmm1 (invariant #2)
+        0x0f, 0x29, 0x54, 0x24, 0x40, // movaps [rsp+0x40], xmm2 (Case B #3)
+        0x66, 0x46, 0x89, 0x7c, 0x14, 0x40, // mov [rsp+r10+0x40], r15w
+        0xc4, 0xc1, 0x48, 0x58, 0x28, // vaddps xmm5, xmm6, [r8] (unbounded op2 mem read!)
+        0x0f, 0x28, 0x54, 0x24, 0x40, // movaps xmm2, [rsp+0x40] (must NOT sink!)
+    ]);
+    let b3b = v2::compile_block(0x1000, &pfl_vex_op2_mem, st_cfg, false);
+    assert!(
+        count_bne(&b3b.code) <= 1,
+        "VEX op2 non-RSP memory read must disable Case C reload sinking (saved=3 < 4): {:x?}",
+        b3b.code
+    );
+
+    // Bug 3c: `vzeroall` must disqualify PFL outright.
+    let pfl_vzeroall = make_loop(&[
+        0x0f, 0x29, 0x44, 0x24, 0x20, // movaps [rsp+0x20], xmm0
+        0x0f, 0x29, 0x4c, 0x24, 0x30, // movaps [rsp+0x30], xmm1
+        0x0f, 0x29, 0x54, 0x24, 0x40, // movaps [rsp+0x40], xmm2
+        0x0f, 0x29, 0x5c, 0x24, 0x50, // movaps [rsp+0x50], xmm3
+        0xc5, 0xfc, 0x77, // vzeroall
+    ]);
+    let b3c = v2::compile_block(0x1000, &pfl_vzeroall, st_cfg, false);
+    assert!(
+        count_bne(&b3c.code) <= 1,
+        "vzeroall must disqualify PrivateFrameLoop: {:x?}",
+        b3c.code
+    );
+
+    // Bug 4a: `xchg` writes op1 GPR and must disqualify PFL (`reg_max` cannot stay stale).
+    let pfl_xchg = make_loop(&[
+        0x45, 0x31, 0xd2, // xor r10d, r10d (reg_max[r10]=0)
+        0x41, 0x92, // xchg eax, r10d (clobbers r10!)
+        0x0f, 0x29, 0x44, 0x24, 0x20, // movaps [rsp+0x20], xmm0
+        0x0f, 0x29, 0x4c, 0x24, 0x30, // movaps [rsp+0x30], xmm1
+        0x0f, 0x29, 0x54, 0x24, 0x40, // movaps [rsp+0x40], xmm2
+        0x0f, 0x29, 0x5c, 0x24, 0x50, // movaps [rsp+0x50], xmm3
+        0x42, 0x89, 0x44, 0x14, 0x40, // mov [rsp+r10+0x40], eax
+    ]);
+    let b4a = v2::compile_block(0x1000, &pfl_xchg, st_cfg, false);
+    assert!(
+        count_bne(&b4a.code) <= 1,
+        "xchg must disqualify PrivateFrameLoop: {:x?}",
+        b4a.code
+    );
+
+    // Bug 4b: `shl` bit-overflow must NOT wrap `reg_max` down to 0!
+    // `and r10, -1; shl r10, 63; shl r10, 1` -> unbounded `r10`, so indexed write rejects PFL!
+    let pfl_shl_ovf = make_loop(&[
+        0x49, 0x83, 0xe2, 0xff, // and r10, -1 (reg_max = u64::MAX)
+        0x49, 0xc1, 0xe2, 0x3f, // shl r10, 63 (overflows!)
+        0x49, 0xd1, 0xe2, // shl r10, 1 (would wrap to 0 under buggy checked_shl!)
+        0x0f, 0x29, 0x44, 0x24, 0x20, // movaps [rsp+0x20], xmm0
+        0x0f, 0x29, 0x4c, 0x24, 0x30, // movaps [rsp+0x30], xmm1
+        0x0f, 0x29, 0x54, 0x24, 0x40, // movaps [rsp+0x40], xmm2
+        0x0f, 0x29, 0x5c, 0x24, 0x50, // movaps [rsp+0x50], xmm3
+        0x42, 0x89, 0x44, 0x14, 0x40, // mov [rsp+r10+0x40], eax
+    ]);
+    let b4b = v2::compile_block(0x1000, &pfl_shl_ovf, st_cfg, false);
+    assert!(
+        count_bne(&b4b.code) <= 1,
+        "shl bit-overflow must invalidate reg_max and reject PFL: {:x?}",
+        b4b.code
+    );
+
+    // Bug 5a: `ldmxcsr` inside loop must disqualify PFL (can trigger cold_traps / cold_daz_exits).
+    let pfl_ldmxcsr = make_loop(&[
+        0x0f, 0x29, 0x44, 0x24, 0x20, // movaps [rsp+0x20], xmm0
+        0x0f, 0x29, 0x4c, 0x24, 0x30, // movaps [rsp+0x30], xmm1
+        0x0f, 0x29, 0x54, 0x24, 0x40, // movaps [rsp+0x40], xmm2
+        0x0f, 0x29, 0x5c, 0x24, 0x50, // movaps [rsp+0x50], xmm3
+        0x0f, 0xae, 0x54, 0x24, 0x20, // ldmxcsr [rsp+0x20]
+    ]);
+    let b5a = v2::compile_block(0x1000, &pfl_ldmxcsr, st_cfg, false);
+    assert!(
+        count_bne(&b5a.code) <= 1,
+        "ldmxcsr must disqualify PrivateFrameLoop: {:x?}",
+        b5a.code
+    );
+
+    // Bug 5b: `movntps [rsp+0x40], xmm4` on a loop without proven 16-byte RSP alignment
+    // (`movups` spills) must block Case C `exit_reloads` because `movntps` can `#GP`!
+    let pfl_movntps = make_loop(&[
+        0x0f, 0x11, 0x44, 0x24, 0x20, // movups [rsp+0x20], xmm0 (invariant #1, no align proof)
+        0x0f, 0x11, 0x4c, 0x24, 0x30, // movups [rsp+0x30], xmm1 (invariant #2, no align proof)
+        0x0f, 0x11, 0x54, 0x24, 0x40, // movups [rsp+0x40], xmm2 (Case B #3, no align proof)
+        0x0f, 0x2b, 0x64, 0x24, 0x40, // movntps [rsp+0x40], xmm4 (requires 16B alignment -> #GP!)
+        0x0f, 0x10, 0x54, 0x24, 0x40, // movups xmm2, [rsp+0x40] (must NOT sink!)
+    ]);
+    let b5b = v2::compile_block(0x1000, &pfl_movntps, st_cfg, false);
+    assert!(
+        count_bne(&b5b.code) <= 1,
+        "movntps without proven RSP alignment must block Case C reload sinking (saved=3 < 4): {:x?}",
+        b5b.code
+    );
+
+    // Bug 5c: `jrcxz` tail (ConditionCode::None) must disqualify PFL!
+    let mut pfl_jrcxz = [
+        0x0f, 0x29, 0x44, 0x24, 0x20, // movaps [rsp+0x20], xmm0
+        0x0f, 0x29, 0x4c, 0x24, 0x30, // movaps [rsp+0x30], xmm1
+        0x0f, 0x29, 0x54, 0x24, 0x40, // movaps [rsp+0x40], xmm2
+        0x0f, 0x29, 0x5c, 0x24, 0x50, // movaps [rsp+0x50], xmm3
+        0xe3, 0x00, // jrcxz 0x1000 (patched below)
+    ];
+    let jlen = pfl_jrcxz.len();
+    pfl_jrcxz[jlen - 1] = (-(jlen as i8)) as u8;
+    let b5c = v2::compile_block(0x1000, &pfl_jrcxz, st_cfg, false);
+    // `cbz x0` must appear only ONCE (no Phase-0/Phase-1 PFL duplication).
+    let cbz_x0_cnt = b5c
+        .code
+        .iter()
+        .filter(|&&w| (w & 0xff00_001f) == 0xb400_0000)
+        .count();
+    assert!(
+        cbz_x0_cnt <= 1,
+        "jrcxz tail must disqualify PrivateFrameLoop: {:x?}",
+        b5c.code
+    );
+}

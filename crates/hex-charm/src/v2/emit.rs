@@ -1707,8 +1707,13 @@ pub(super) fn try_fuse_stack_pair(
                 }
             }
             // Allow first-pair aligned `MOVAPS`/`MOVAPD`/`MOVDQA` stores by emitting ONE
-            // non-NZCV-clobbering `emit_align16_check` on `b` (exact since d0%16==0 && d1%16==0)!
-            let store_align_ok = already_aligned || (!has_idx && !ctx.save_t0);
+            // non-NZCV-clobbering `emit_align16_check` on `b` (exact since d0%16==0 && d1%16==0),
+            // ONLY when `i0` itself requires 16-byte alignment (so mixed `MOVUPS` + `MOVAPS`
+            // never delivers `#GP` prematurely at `i0.ip()` before `i0` stores)!
+            let store_align_ok = already_aligned
+                || (!has_idx
+                    && !ctx.save_t0
+                    && matches!(i0.mnemonic(), Movaps | Movapd | Movdqa));
             if store_align_ok
                 && i0.op0_kind() == OpKind::Memory
                 && i1.op0_kind() == OpKind::Memory
