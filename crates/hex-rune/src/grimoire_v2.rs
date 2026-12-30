@@ -1199,11 +1199,12 @@ mod runtime_cache {
             VIEW_CLOSING.store(false, Release);
             LAST_HIT_TICK.store(cntvct(), Relaxed);
             // Pre-enable MULTI_THREADED only for large multithreaded applications
-            // (>= 1,000 cached MT traces, e.g. OpenTTD) so warm launches hit Grimoire v2
-            // from trace #1 instead of compiling and flushing thousands of ST traces
-            // before the first CreateThread, while keeping small ST/mixed test binaries
-            // barrier-free on their single-threaded phases.
-            if cnt >= 1000 {
+            // (>= 4,096 cached MT traces spanning >= 1 MiB of guest code, e.g. OpenTTD)
+            // so warm launches hit Grimoire v2 from trace #1 instead of compiling and
+            // flushing thousands of ST traces before the first CreateThread, while
+            // keeping smaller/mixed binaries (e.g. multi-kernel suites) barrier-free
+            // on their single-threaded phases.
+            if cnt >= 4096 && code_hi.saturating_sub(code_lo) >= 1024 * 1024 {
                 crate::dispatch::mark_multi_threaded_from_cache();
             }
         }

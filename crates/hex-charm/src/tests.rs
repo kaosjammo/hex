@@ -563,3 +563,84 @@ fn v2_alchemy_shift_not_mvn_and_crt_stubs() {
         scratch.code
     );
 }
+
+#[test]
+fn v2_alchemy_silicon_cleared_rules_and_jit_push() {
+    let cfg = CharmConfig {
+        dead_flags: true,
+        trace_fusion: true,
+        single_thread: true,
+        ..CharmConfig::default()
+    };
+
+    // 1. ALCHEMY `invert`: `NOT rd; SAR rd, #k -> MVN rd, rd, ASR #k` (64-bit & 32-bit).
+    //    `not rax; sar rax, 5; xor ecx, ecx; ret`
+    let not_sar64 = [0x48, 0xf7, 0xd0, 0x48, 0xc1, 0xf8, 0x05, 0x31, 0xc9, 0xc3];
+    let b = v2::compile_block(0x1000, &not_sar64, cfg, false);
+    let expected_mvn64 = 0xaa20_0000 | (2 << 22) | (8 << 16) | (5 << 10) | (31 << 5) | 8;
+    assert!(b.code.contains(&expected_mvn64), "expected mvn x8, x8, asr #5 in {:x?}", b.code);
+
+    //    `not eax; sar eax, 3; xor ecx, ecx; ret`
+    let not_sar32 = [0xf7, 0xd0, 0xc1, 0xf8, 0x03, 0x31, 0xc9, 0xc3];
+    let b = v2::compile_block(0x1000, &not_sar32, cfg, false);
+    let expected_mvn32 = 0x2a20_0000 | (2 << 22) | (8 << 16) | (3 << 10) | (31 << 5) | 8;
+    assert!(b.code.contains(&expected_mvn32), "expected mvn w8, w8, asr #3 in {:x?}", b.code);
+
+    //    CRITICAL NEGATIVE TEST: logical shifts (`SHR`/`SHL`) MUST NEVER commute with `NOT`!
+    //    `not rax; shr rax, 5; xor ecx, ecx; ret`
+    let not_shr64 = [0x48, 0xf7, 0xd0, 0x48, 0xc1, 0xe8, 0x05, 0x31, 0xc9, 0xc3];
+    let b = v2::compile_block(0x1000, &not_shr64, cfg, false);
+    let bad_mvn_lsr = 0xaa20_0000 | (1 << 22) | (8 << 16) | (5 << 10) | (31 << 5) | 8;
+    assert!(!b.code.contains(&bad_mvn_lsr), "NOT+SHR must NOT fuse into MVN LSR: {:x?}", b.code);
+
+    //    `not rax; shl rax, 5; xor ecx, ecx; ret`
+    let not_shl64 = [0x48, 0xf7, 0xd0, 0x48, 0xc1, 0xe0, 0x05, 0x31, 0xc9, 0xc3];
+    let b = v2::compile_block(0x1000, &not_shl64, cfg, false);
+    let bad_mvn_lsl = 0xaa20_0000 | (8 << 16) | (5 << 10) | (31 << 5) | 8;
+    assert!(!b.code.contains(&bad_mvn_lsl), "NOT+SHL must NOT fuse into MVN LSL: {:x?}", b.code);
+
+    // 2. ALCHEMY `shift_logic`: `shr rax, 4; xor rax, rcx; xor edx, edx; ret` -> `eor x8, x0, x8, lsr #4`
+    let shift_xor = [0x48, 0xc1, 0xe8, 0x04, 0x48, 0x31, 0xc8, 0x31, 0xd2, 0xc3];
+    let b = v2::compile_block(0x1000, &shift_xor, cfg, false);
+    let expected_eor = 0xca00_0000 | (1 << 22) | (8 << 16) | (4 << 10) | 8; // eor x8, x0, x8, lsr #4
+    assert!(b.code.contains(&expected_eor), "expected eor x8, x0, x8, lsr #4 in {:x?}", b.code);
+
+    //    CRITICAL HARDWARE TRAP NEGATIVE TEST: `shift_add` must NOT fold into shifted ADD!
+    //    `shl rax, 4; add rax, rcx; xor edx, edx; ret`
+    let shift_add = [0x48, 0xc1, 0xe0, 0x04, 0x48, 0x01, 0xc8, 0x31, 0xd2, 0xc3];
+    let b = v2::compile_block(0x1000, &shift_add, cfg, false);
+    let bad_add_lsl = 0x8b00_0000 | (8 << 16) | (4 << 10) | 8; // add x8, x0, x8, lsl #4
+    assert!(!b.code.contains(&bad_add_lsl), "shift_add must NOT fold on A78/X1: {:x?}", b.code);
+
+    // 3. ALCHEMY `zero_set`: `xor eax, eax; cmp rcx, rdx; setg al; xor edx, edx; ret` -> `cmp x0, x1; cset w8, gt`
+    let zero_set = [0x31, 0xc0, 0x48, 0x39, 0xd1, 0x0f, 0x9f, 0xc0, 0x31, 0xd2, 0xc3];
+    let b = v2::compile_block(0x1000, &zero_set, cfg, false);
+    let expected_cset_gt = 0x1a9f_07e0 | ((12 ^ 1) << 12) | 8; // cset w8, gt (GT=12 -> inv=13)
+    assert!(b.code.contains(&expected_cset_gt), "expected cset w8, gt in {:x?}", b.code);
+
+    // 4. ALCHEMY `copy_first` & `compare_first`:
+    //    copy_first: `mov r8d, edx; cmp ecx, r9d; cmovne r8d, eax; xor edx, edx; ret`
+    //    -> `cmp w0, w3; csel w2, w8, w1, ne`
+    let copy_first = [0x41, 0x89, 0xd0, 0x44, 0x39, 0xc9, 0x44, 0x0f, 0x45, 0xc0, 0x31, 0xd2, 0xc3];
+    let b = v2::compile_block(0x1000, &copy_first, cfg, false);
+    let expected_csel_cf = 0x1a80_0000 | (1 << 16) | (1 << 12) | (8 << 5) | 2; // csel w2, w8, w1, ne
+    assert!(b.code.contains(&expected_csel_cf), "expected csel w2, w8, w1, ne in {:x?}", b.code);
+
+    //    compare_first (D aliases A!): `cmp ecx, r9d; mov ecx, edx; cmovne ecx, eax; xor edx, edx; ret`
+    //    -> `cmp w0, w3; csel w0, w8, w1, ne`
+    let cmp_first = [0x44, 0x39, 0xc9, 0x89, 0xd1, 0x0f, 0x45, 0xc8, 0x31, 0xd2, 0xc3];
+    let b = v2::compile_block(0x1000, &cmp_first, cfg, false);
+    let expected_csel_cmpf = 0x1a80_0000 | (1 << 16) | (1 << 12) | (8 << 5); // csel w0, w8, w1, ne
+    assert!(b.code.contains(&expected_csel_cmpf), "expected csel w0, w8, w1, ne in {:x?}", b.code);
+
+    // 5. ALCHEMY `narrow`: `add eax, ecx; mov eax, eax; xor edx, edx; ret` omits redundant `mov w8, w8`.
+    let narrow = [0x01, 0xc8, 0x89, 0xc0, 0x31, 0xd2, 0xc3];
+    let b = v2::compile_block(0x1000, &narrow, cfg, false);
+    let mov_w8_w8 = 0x2a08_03e8;
+    assert!(!b.code.contains(&mov_w8_w8), "redundant mov w8, w8 must be omitted: {:x?}", b.code);
+
+    // 6. 1-insn `shufps xmm3, xmm2, 0xe4` -> `ins v3.d[1], v2.d[1]` (0x6e18_4443).
+    let shuf_e4 = [0x0f, 0xc6, 0xda, 0xe4, 0xc3];
+    let b = v2::compile_block(0x1000, &shuf_e4, cfg, false);
+    assert!(b.code.contains(&0x6e18_4443), "expected ins v3.d[1], v2.d[1] in {:x?}", b.code);
+}
