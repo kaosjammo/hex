@@ -1814,3 +1814,244 @@ fn v2_wave4_review_regression_guards() {
         b6.code
     );
 }
+
+#[test]
+fn v2_wave5_zero_scan_leaf_inlining_and_backedge_recipes() {
+    let st_cfg = CharmConfig {
+        single_thread: true,
+        dead_flags: true,
+        reg_pinning: true,
+        trace_fusion: true,
+        has_lrcpc: true,
+        has_lse: true,
+        has_crc32: true,
+        has_crypto: true,
+        escape_tso: true,
+        ..Default::default()
+    };
+    let mt_cfg = CharmConfig {
+        single_thread: false,
+        ..st_cfg
+    };
+
+    // 1. 2-pass backedge FlagRecipe merge (`cmp rsi, r13; je done; loop: cmp byte [rsi], 0; je done; inc rsi; cmp rsi, r13; jne loop`).
+    let backedge_match = [
+        0x4c, 0x39, 0xee, // 0: cmp rsi, r13
+        0x74, 0x0d, // 3: je +13 (18)
+        0x80, 0x3e, 0x00, // 5: cmp byte [rsi], 0
+        0x74, 0x08, // 8: je +8 (18)
+        0x48, 0xff, 0xc6, // 10: inc rsi
+        0x4c, 0x39, 0xee, // 13: cmp rsi, r13
+        0x75, 0xf3, // 16: jne 5 (-13 = 0xf3)
+        0x48, 0x29, 0xfe, // 18: sub rsi, rdi (kills all flags)
+        0xc3, // 21: ret
+    ];
+    let b_be = v2::compile_block(0x1000, &backedge_match, mt_cfg, false);
+    // `mov x9, #15` (0xd280_01e9) lazy-flag store must NOT appear on either pre-loop or backedge
+    // `cmp rsi, r13` (first 7 words = pre-loop + entire loop body before `sub rsi, rdi; ret`)!
+    assert!(
+        !b_be.code[..7].contains(&0xd280_01e9),
+        "2-pass backedge FlagRecipe merge must eliminate lazy-flag spills on matching loop CMP: {:x?}",
+        &b_be.code[..b_be.cold_offset / 4]
+    );
+    assert!(
+        b_be.flag_recipes
+            .iter()
+            .any(|&(_, r)| r.op == hex_state::FlagOp::Cmp && r.lhs_reg == hex_state::RSI as u8 && r.rhs_reg == hex_state::R13 as u8),
+        "loop header fault must carry merged Cmp(RSI, R13) FlagRecipe: {:?}",
+        b_be.flag_recipes
+    );
+
+    // Negative: mismatching pre-loop (`cmp rsi, r12`) vs backedge (`cmp rsi, r13`) must NOT merge!
+    let mut backedge_mismatch = backedge_match;
+    backedge_mismatch[2] = 0xe6; // cmp rsi, r12
+    let b_be_neg = v2::compile_block(0x1000, &backedge_mismatch, mt_cfg, false);
+    assert!(
+        b_be_neg.code[..10].contains(&0xd280_01e9),
+        "mismatching pre-loop vs backedge CMP must keep lazy-flag stores: {:x?}",
+        &b_be_neg.code[..b_be_neg.cold_offset / 4]
+    );
+
+    // 2. Distant loop-latch capture (>64B body) + `ByteZeroScanLoop` (16B LDP + 4B LDR + DMB_LD in MT,
+    //    no DMB in ST) + `inv_internal` branch inversion (`cbnz`, no `cbz +8; b`).
+    let mut zs_code = alloc::vec::Vec::new();
+    // 0: cmp byte [rdi], 0 (3 bytes)
+    zs_code.extend_from_slice(&[0x80, 0x3f, 0x00]);
+    // 3: je +72 (near rel32: 6 bytes, target = 9 + 72 = 81)
+    zs_code.extend_from_slice(&[0x0f, 0x84, 72, 0, 0, 0]);
+    // 9..81: 72-byte non-zero body (`nop`s + `xor eax, eax; ret`)
+    zs_code.resize(78, 0x90);
+    zs_code.extend_from_slice(&[0x31, 0xc0, 0xc3]); // 78..81
+    // 81: latch (`inc rbx; inc rdi; mov [rsp+0x60], rbx; cmp rbx, r12; jb 0`)
+    zs_code.extend_from_slice(&[
+        0x48, 0xff, 0xc3, // 81: inc rbx
+        0x48, 0xff, 0xc7, // 84: inc rdi
+        0x48, 0x89, 0x5c, 0x24, 0x60, // 87: mov [rsp+0x60], rbx
+        0x4c, 0x39, 0xe3, // 92: cmp rbx, r12
+        0x72, 0x9e, // 95: jb 0 (0 - 97 = -97 = 0x9f; patched below)
+        0x31, 0xc0, // 97: xor eax, eax
+        0xc3, // 99: ret
+    ]);
+    let jb_disp = (0isize - 97isize) as i8 as u8;
+    zs_code[96] = jb_disp;
+
+    let b_zs_mt = v2::compile_block(0x2000, &zs_code, mt_cfg, false);
+    let b_zs_st = v2::compile_block(0x2000, &zs_code, st_cfg, false);
+    // Must contain `ldp x6, x7, [x26]` (0xa940_1f46) and `ldr w6, [x26]` (0xb940_0346)!
+    let ldp_x6_x7_x26 = 0xa940_1f46u32;
+    let ldr_w6_x26 = 0xb940_0346u32;
+    assert!(
+        b_zs_mt.code.contains(&ldp_x6_x7_x26) && b_zs_mt.code.contains(&ldr_w6_x26),
+        "MT zero-scan loop must emit 16B ldp + 4B ldr wide probes: {:x?}",
+        b_zs_mt.code
+    );
+    assert!(
+        b_zs_mt.code.contains(&hex_spell::arm64::DMB_LD),
+        "MT zero-scan wide probes must emit DMB_LD for TSO acquire ordering: {:x?}",
+        b_zs_mt.code
+    );
+    assert!(
+        b_zs_st.code.contains(&ldp_x6_x7_x26) && !b_zs_st.code.contains(&hex_spell::arm64::DMB_LD),
+        "ST zero-scan wide probes must emit 16B ldp without DMB_LD: {:x?}",
+        b_zs_st.code
+    );
+    // Case B (`[rsp+0x60]` not proved mapped before loop): offset 0 MUST start with scalar `ldaprb w6, [x26]` (0x38bf_c346),
+    // followed by inverted `cbnz w6, ...` (no `cbz w6, +8` = 0x3400_0046)!
+    assert_eq!(
+        b_zs_mt.code[0], 0x38bf_c346,
+        "unproven stack store must run 1 scalar iter before wide_reentry (SEH safety): {:x?}",
+        &b_zs_mt.code[..4]
+    );
+    assert_ne!(
+        b_zs_mt.code[1], 0x3400_0046,
+        "inv_internal must invert `cbz +8; b cold` into single `cbnz cold`: {:x?}",
+        &b_zs_mt.code[..4]
+    );
+
+    // 3. Bounded no-SP memory-writing leaf inlining + `InlinedRet::Checked` sunk `exit_recipes`
+    //    + negative guard for SP-modifying memory-writing leaf (e.g. security cookie helper).
+    let mut mem = [0x90u8; 256];
+    // 0x1000: add eax, edx; call 0x1040 (no-SP mem-writing leaf); xor eax, eax; ret
+    mem[0..11].copy_from_slice(&[
+        0x01, 0xd0, // 0x1000: add eax, edx
+        0xe8, 0x39, 0x00, 0x00, 0x00, // 0x1002: call 0x1040 (0x1007 + 0x39)
+        0x31, 0xc0, // 0x1007: xor eax, eax
+        0xc3, // 0x1009: ret
+        0x90,
+    ]);
+    // 0x1040: mov qword [rcx], 0; ret (no-SP memory-writing leaf!)
+    mem[0x40..0x48].copy_from_slice(&[0x48, 0xc7, 0x01, 0x00, 0x00, 0x00, 0x00, 0xc3]);
+    let b_leaf = v2::compile_trace_ex(
+        0x1000,
+        st_cfg,
+        true,
+        |ip, out| {
+            let off = ip.wrapping_sub(0x1000) as usize;
+            if off >= mem.len() {
+                return 0;
+            }
+            let n = out.len().min(mem.len() - off);
+            out[..n].copy_from_slice(&mem[off..off + n]);
+            n
+        },
+        |_| true,
+        |_| false,
+        |_| false,
+    );
+    assert!(
+        b_leaf.insn_map.iter().any(|&(_, ip, _)| ip == 0x1040),
+        "no-SP memory-writing leaf must be inlined: {:?}",
+        b_leaf.insn_map
+    );
+    // `add eax, edx` lazy store (`mov x9, #10` = 0xd280_0149) must NOT appear in hot path
+    // because `InlinedRet::Checked` sinks it into `cold_checked_ret`!
+    assert!(
+        !b_leaf.code[..b_leaf.cold_offset / 4].contains(&0xd280_0149),
+        "InlinedRet::Checked must sink live recipe to cold_checked_ret: {:x?}",
+        &b_leaf.code[..b_leaf.cold_offset / 4]
+    );
+    // Cold path must preserve `x6` across `emit_recipe_to_lazy` (`mov x12, x6` = 0xaa06_03ec, `mov x6, x12` = 0xaa0c_03e6)!
+    let cold = &b_leaf.code[b_leaf.cold_offset / 4..];
+    assert!(
+        cold.contains(&0xaa06_03ec) && cold.contains(&0xaa0c_03e6),
+        "cold_checked_ret must preserve popped return address x6 across emit_recipe_to_lazy: {:x?}",
+        cold
+    );
+
+    // Negative: SP-modifying memory-writing leaf (`sub rsp, 8; mov [rcx], rax; add rsp, 8; ret`) must NOT inline!
+    mem[0x40..0x4f].copy_from_slice(&[
+        0x48, 0x83, 0xec, 0x08, // sub rsp, 8
+        0x48, 0x89, 0x01, // mov [rcx], rax
+        0x48, 0x83, 0xc4, 0x08, // add rsp, 8
+        0xc3, // ret
+        0x90, 0x90, 0x90,
+    ]);
+    let b_sp_leaf = v2::compile_trace_ex(
+        0x1000,
+        st_cfg,
+        true,
+        |ip, out| {
+            let off = ip.wrapping_sub(0x1000) as usize;
+            if off >= mem.len() {
+                return 0;
+            }
+            let n = out.len().min(mem.len() - off);
+            out[..n].copy_from_slice(&mem[off..off + n]);
+            n
+        },
+        |_| true,
+        |_| false,
+        |_| false,
+    );
+    assert!(
+        !b_sp_leaf.insn_map.iter().any(|&(_, ip, _)| ip == 0x1040),
+        "SP-modifying memory-writing leaf must NOT be inlined: {:?}",
+        b_sp_leaf.insn_map
+    );
+
+    // 4. 32-byte `REP STOSB` (`stp q14, q14, [x26], #32` = 0xac81_3b4e),
+    //    `SETcc` with `zext_hi56_zero`, and 8/16-bit contiguous zero-store pairing (ST only).
+    let rep_stosb = [0xf3, 0xaa, 0xc3]; // rep stosb; ret
+    let b_stos = v2::compile_block(0x3000, &rep_stosb, st_cfg, false);
+    assert!(
+        b_stos.code.contains(&0xac81_3b4e),
+        "rep stosb must emit 32-byte post-index `stp q14, q14, [x26], #32`: {:x?}",
+        b_stos.code
+    );
+
+    let setcc_zext = [
+        0xb8, 0x00, 0x00, 0x00, 0x00, // mov eax, 0 (sets zext_hi56_zero for RAX)
+        0x85, 0xd2, // test edx, edx
+        0x0f, 0x95, 0xc0, // setne al
+        0xc3, // ret
+    ];
+    let b_setcc = v2::compile_block(0x3100, &setcc_zext, st_cfg, false);
+    // Single `cset x8, ne` (0x9a9f_07e8), no `bfxil x8, x6, #0, #8` (0xb340_1cc8)!
+    assert!(
+        b_setcc.code.contains(&0x9a9f_07e8) && !b_setcc.code.contains(&0xb340_1cc8),
+        "SETcc with zext_hi56_zero must emit single cset directly into dst: {:x?}",
+        b_setcc.code
+    );
+
+    let zero_pair_8_16 = [
+        0xc6, 0x01, 0x00, // mov byte [rcx], 0
+        0xc6, 0x41, 0x01, 0x00, // mov byte [rcx+1], 0
+        0x66, 0xc7, 0x41, 0x04, 0x00, 0x00, // mov word [rcx+4], 0
+        0x66, 0xc7, 0x41, 0x06, 0x00, 0x00, // mov word [rcx+6], 0
+        0xc3, // ret
+    ];
+    let b_zp_st = v2::compile_block(0x3200, &zero_pair_8_16, st_cfg, false);
+    let b_zp_mt = v2::compile_block(0x3200, &zero_pair_8_16, mt_cfg, false);
+    // ST: `strh wzr, [x0]` (0x7900_001f) + `str wzr, [x0, #4]` (0xb900_041f)!
+    assert!(
+        b_zp_st.code.contains(&0x7900_001f) && b_zp_st.code.contains(&0xb900_041f),
+        "ST 8/16-bit contiguous zero stores must coalesce to strh/str wzr: {:x?}",
+        b_zp_st.code
+    );
+    // MT: must NOT coalesce (preserves strict TSO release stores)!
+    assert!(
+        !b_zp_mt.code.contains(&0x7900_001f) && !b_zp_mt.code.contains(&0xb900_041f),
+        "MT 8/16-bit zero stores must keep TSO release stores: {:x?}",
+        b_zp_mt.code
+    );
+}

@@ -731,6 +731,27 @@ fn update_zext(zext: &mut [u8; 16], i: &iced_x86::Instruction) {
                 zext[d] = 0;
                 return;
             }
+            Mov if w0 >= 32 && let Ok(imm) = i.try_immediate(1) => {
+                let v = if w0 == 32 { imm & 0xffff_ffff } else { imm };
+                zext[d] = if v <= 0xff {
+                    8
+                } else if v <= 0xffff {
+                    16
+                } else if w0 == 32 || v <= 0xffff_ffff {
+                    32
+                } else {
+                    0
+                };
+                return;
+            }
+            Xor | Sub
+                if w0 >= 32
+                    && i.op1_kind() == OpKind::Register
+                    && i.op1_register() == i.op0_register() =>
+            {
+                zext[d] = 8;
+                return;
+            }
             Mov if w0 == 32 => {
                 if i.op1_kind() == OpKind::Register && i.op1_register().is_gpr() {
                     let s = i.op1_register().full_register().number();
@@ -738,6 +759,22 @@ fn update_zext(zext: &mut [u8; 16], i: &iced_x86::Instruction) {
                 } else {
                     zext[d] = 32;
                 }
+                return;
+            }
+            Setb | Setae | Seta | Setbe | Sete | Setne | Seto | Setno | Sets | Setns | Setp
+            | Setnp | Setl | Setge | Setle | Setg
+                if !matches!(
+                    i.op0_register(),
+                    iced_x86::Register::AH
+                        | iced_x86::Register::BH
+                        | iced_x86::Register::CH
+                        | iced_x86::Register::DH
+                ) =>
+            {
+                if zext[d] > 0 && zext[d] <= 8 {
+                    return;
+                }
+                zext[d] = 0;
                 return;
             }
             _ => {
@@ -3733,6 +3770,305 @@ fn analyze_private_frame_gpr_loop(
     })
 }
 
+/// Detected general-purpose contiguous byte zero-scan loop:
+/// `head: cmp byte [ptr], 0; je latch; ...; latch: inc ptr; [inc idx; [mov [rsp+D], cnt]]; cmp cnt, limit; jb/jne head`.
+struct ByteZeroScanLoop {
+    head: usize,
+    tail: usize,
+    /// Guest register number (0..15) holding the byte pointer `ptr`.
+    ptr: u8,
+    /// Optional separate guest register number (0..15) holding the loop counter `idx`.
+    idx: Option<u8>,
+    /// Guest register number (0..15) holding the upper limit `limit`.
+    limit: u8,
+    /// Optional private `[rsp + disp]` 64-bit store of `cnt` (`idx.unwrap_or(ptr)`).
+    stack_disp: Option<u16>,
+    /// True if `tail` is `Jb` (unsigned `<`), false if `Jne` (`!=`).
+    is_jb: bool,
+    /// True if safe to run wide probe immediately on iteration 0 (no stack store or
+    /// Page-Span already proved the stack store non-faulting before the loop).
+    entry_direct: bool,
+}
+
+/// Recognize `+1` increment of a 64-bit non-RSP GPR (`inc r64`, `add r64, 1`, `lea r64, [r64+1]`).
+fn match_inc64_gpr(i: &iced_x86::Instruction) -> Option<u8> {
+    let m = i.mnemonic();
+    if i.has_lock_prefix() || i.op0_kind() != OpKind::Register || !i.op0_register().is_gpr64() {
+        return None;
+    }
+    let r = i.op0_register();
+    if r == iced_x86::Register::RSP {
+        return None;
+    }
+    let ok = match m {
+        Inc => true,
+        Add => i.try_immediate(1).ok() == Some(1),
+        Lea => {
+            i.op1_kind() == OpKind::Memory
+                && i.segment_prefix() == iced_x86::Register::None
+                && i.memory_base() == r
+                && i.memory_index() == iced_x86::Register::None
+                && i.memory_displacement64() == 1
+        }
+        _ => false,
+    };
+    ok.then(|| r.number() as u8)
+}
+
+fn analyze_byte_zero_scan_loop(
+    t: &Trace,
+    live: Option<&liveness::V2Live>,
+    unique_pred: &[Option<(u16, bool)>],
+    publish_alt: &[bool],
+    spec_fp_in_win: &[bool],
+    spec_fp_start: &[Option<u16>],
+) -> Option<ByteZeroScanLoop> {
+    let n = t.insns.len();
+    for h in 0..n.saturating_sub(3) {
+        if t.leaf_entry_push[h].is_some()
+            || t.inlined_ret[h].is_some()
+            || t.leaf_entry_push[h + 1].is_some()
+            || t.inlined_ret[h + 1].is_some()
+            || publish_alt[h + 1]
+            || spec_fp_in_win[h]
+            || spec_fp_start[h].is_some()
+            || t.fall_idx[h] != Some(h + 1)
+        {
+            continue;
+        }
+        let ih = &t.insns[h];
+        if ih.mnemonic() != Cmp
+            || ih.has_lock_prefix()
+            || ih.op0_kind() != OpKind::Memory
+            || hex_spell::width(ih, 0) != 8
+            || ih.segment_prefix() != iced_x86::Register::None
+            || !ih.memory_base().is_gpr64()
+            || ih.memory_base() == iced_x86::Register::RSP
+            || ih.memory_index() != iced_x86::Register::None
+            || ih.memory_displacement64() != 0
+            || ih.try_immediate(1).ok().map(|v| v & 0xff) != Some(0)
+        {
+            continue;
+        }
+        let ptr = ih.memory_base().number() as u8;
+        let ij = &t.insns[h + 1];
+        if ij.mnemonic() != Je || !ij.is_jcc_short_or_near() {
+            continue;
+        }
+        let Some(latch) = t.target_idx[h + 1] else {
+            continue;
+        };
+        if latch <= h + 1 || latch + 2 >= n {
+            continue;
+        }
+        // `latch` must ONLY be entered from `h + 1` (no other fallthrough/branch or alt-entry).
+        let latch_sole_pred = !publish_alt[latch]
+            && !(0..n).any(|p| {
+                t.fall_idx[p] == Some(latch) || (p != h + 1 && t.target_idx[p] == Some(latch))
+            });
+        if !latch_sole_pred {
+            continue;
+        }
+        // Scan straight-line latch block (length 3..=6) ending in `cmp cnt, lim; jb/jne h`.
+        let mut tail = None;
+        for k in latch..n.min(latch + 6) {
+            if t.leaf_entry_push[k].is_some()
+                || t.inlined_ret[k].is_some()
+                || publish_alt[k]
+                || t.insns[k].has_lock_prefix()
+            {
+                break;
+            }
+            if k > latch && unique_pred[k] != Some(((k - 1) as u16, false)) {
+                break;
+            }
+            let ik = &t.insns[k];
+            if ik.flow_control() != iced_x86::FlowControl::Next {
+                if matches!(ik.mnemonic(), Jb | Jne)
+                    && ik.is_jcc_short_or_near()
+                    && t.target_idx[k] == Some(h)
+                    && k >= latch + 2
+                {
+                    tail = Some(k);
+                }
+                break;
+            }
+            if t.fall_idx[k] != Some(k + 1) {
+                break;
+            }
+        }
+        let Some(tail) = tail else {
+            continue;
+        };
+        let icmp = &t.insns[tail - 1];
+        if icmp.mnemonic() != Cmp
+            || icmp.op0_kind() != OpKind::Register
+            || icmp.op1_kind() != OpKind::Register
+            || !icmp.op0_register().is_gpr64()
+            || !icmp.op1_register().is_gpr64()
+        {
+            continue;
+        }
+        let cnt = icmp.op0_register().number() as u8;
+        let limit = icmp.op1_register().number() as u8;
+        if cnt == iced_x86::Register::RSP.number() as u8
+            || limit == iced_x86::Register::RSP.number() as u8
+            || limit == cnt
+            || limit == ptr
+        {
+            continue;
+        }
+        let mut saw_ptr_inc = false;
+        let mut saw_idx_inc = false;
+        let mut stack_disp: Option<u16> = None;
+        let mut stack_store_idx: Option<usize> = None;
+        let mut ok = true;
+        for k in latch..(tail - 1) {
+            let ik = &t.insns[k];
+            if let Some(r) = match_inc64_gpr(ik) {
+                if r == ptr && !saw_ptr_inc {
+                    saw_ptr_inc = true;
+                } else if r == cnt && cnt != ptr && !saw_idx_inc {
+                    saw_idx_inc = true;
+                } else {
+                    ok = false;
+                    break;
+                }
+            } else if ik.mnemonic() == Mov
+                && stack_disp.is_none()
+                && ik.op0_kind() == OpKind::Memory
+                && hex_spell::width(ik, 0) == 64
+                && ik.segment_prefix() == iced_x86::Register::None
+                && ik.memory_base() == iced_x86::Register::RSP
+                && ik.memory_index() == iced_x86::Register::None
+                && ik.op1_kind() == OpKind::Register
+                && ik.op1_register().is_gpr64()
+                && ik.op1_register().number() as u8 == cnt
+                && ((cnt == ptr && saw_ptr_inc) || (cnt != ptr && saw_idx_inc))
+            {
+                let d = ik.memory_displacement64();
+                if d <= 4088 && (d & 7) == 0 {
+                    stack_disp = Some(d as u16);
+                    stack_store_idx = Some(k);
+                } else {
+                    ok = false;
+                    break;
+                }
+            } else {
+                ok = false;
+                break;
+            }
+        }
+        if !ok || !saw_ptr_inc || (cnt != ptr && !saw_idx_inc) {
+            continue;
+        }
+        // Safe to enter wide path directly on iteration 0 iff there is no stack store OR
+        // Page-Span already proved `[rsp+disp]` non-faulting at `stack_store_idx`.
+        let entry_direct = match stack_store_idx {
+            None => true,
+            Some(sk) => !publish_alt[h] && live.is_some_and(|l| !l.may_fault[sk]),
+        };
+        return Some(ByteZeroScanLoop {
+            head: h,
+            tail,
+            ptr,
+            idx: (cnt != ptr).then_some(cnt),
+            limit,
+            stack_disp,
+            is_jb: t.insns[tail].mnemonic() == Jb,
+            entry_direct,
+        });
+    }
+    None
+}
+
+/// Emit one guarded wide zero-probe (`W = 16` via `ldp x6,x7` or `W = 4` via `ldr w6`),
+/// returning the list of branch sites that jump to `fail` when the wide step cannot execute
+/// (remaining < W, 4 KiB page boundary, `[rsp+D]` overlap, or non-zero byte found).
+/// When `reentry` is true, `c < lim` is already proven (for `is_jb`) and `x12` already holds
+/// `x15 + disp + 7` (when `stack_disp.is_some()`).
+#[allow(clippy::too_many_arguments)]
+fn emit_zero_scan_probe(
+    a: &mut Asm,
+    zs: &ByteZeroScanLoop,
+    w: u32,
+    reentry: bool,
+    head_ip: u64,
+    head_len: u8,
+    fault_recipe: hex_state::FlagRecipe,
+    order_mem: bool,
+    order_stack: bool,
+    insn_map: &mut Vec<(u32, u64, u8)>,
+    flag_recipes: &mut Vec<(u32, hex_state::FlagRecipe)>,
+) -> StackVec<usize, 8> {
+    let mut fails = StackVec::<usize, 8>::new();
+    let p = hex_state::V2_GPRS[zs.ptr as usize] as u32;
+    let c = hex_state::V2_GPRS[zs.idx.unwrap_or(zs.ptr) as usize] as u32;
+    let lim = hex_state::V2_GPRS[zs.limit as usize] as u32;
+
+    if zs.is_jb && !reentry {
+        // Unsigned remaining count: if lim <= c, only <= 1 iteration; else x9 = lim - c.
+        a.op(0xeb00_0000, 9, lim, c); // subs x9, lim, c
+        fails.push(a.branch(hex_spell::arm64::HI ^ 1)); // LS (unsigned <=)
+    } else {
+        a.op(0xcb00_0000, 9, lim, c); // sub x9, lim, c
+    }
+    a.sub_imm(31, 9, w, false, 64, true); // cmp x9, #w
+    fails.push(a.branch(hex_spell::arm64::LO));
+
+    // Same 4 KiB page guard (`(p & 4095) <= 4096 - w`) for 100% SEH fault precision!
+    a.bits(10, p, 0, 12);
+    a.sub_imm(31, 10, 4096 - w, false, 64, true);
+    fails.push(a.branch(hex_spell::arm64::HI));
+
+    // Runtime alias guard against `[rsp + disp]` (8-byte slot) if latch writes `[rsp + disp]`:
+    // Disjoint iff `(slot + 7 - p) >= w + 7` in unsigned mod-2^64 arithmetic.
+    if let Some(disp) = zs.stack_disp {
+        if reentry {
+            a.op(0xcb00_0000, 9, 12, p); // sub x9, x12, p (x12 = x15 + disp + 7)
+        } else {
+            a.add_imm(9, 15, disp as u32 + 7, false, 64, false);
+            a.op(0xcb00_0000, 9, 9, p);
+        }
+        a.sub_imm(31, 9, w + 7, false, 64, true);
+        fails.push(a.branch(hex_spell::arm64::LO));
+    }
+
+    let load_pos = a.pos();
+    insn_map.push(((load_pos * 4) as u32, head_ip, head_len));
+    if fault_recipe.op != FlagOp::None {
+        flag_recipes.push(((load_pos * 4) as u32, fault_recipe));
+    }
+    if w == 16 {
+        a.ldp_off(6, 7, p, 0);
+        if order_mem {
+            a.emit(DMB_LD);
+        }
+        a.op(0xaa00_0000, 6, 6, 7); // orr x6, x6, x7
+        fails.push(a.cbnz(6, 64));
+    } else {
+        a.ldr_uimm(6, p, 0, 32);
+        if order_mem {
+            a.emit(DMB_LD);
+        }
+        fails.push(a.cbnz(6, 32));
+    }
+
+    // All `w` bytes are proven zero — commit exact advance!
+    a.add_imm(p, p, w, false, 64, false);
+    if zs.idx.is_some() {
+        a.add_imm(c, c, w, false, 64, false);
+    }
+    if let Some(disp) = zs.stack_disp {
+        if order_stack {
+            a.emit(DMB_ST);
+        }
+        a.str_uimm(c, 15, disp as usize, 64);
+    }
+    a.cmp(c, lim);
+    fails
+}
+
 fn find_aes_ctr_2x_loop(t: &Trace, live: Option<&liveness::V2Live>, publish_alt: &[bool]) -> Option<AesCtrLoop> {
     let n = t.insns.len();
     for j in 0..n {
@@ -5515,7 +5851,7 @@ pub fn compile_trace_into_scratch(
     let mut cold_ibc_call = StackVec::<(usize, usize, u32), 8>::new();
     let mut cold_ras_full = StackVec::<(usize, usize), 8>::new();
     let mut cold_ras_mis = StackVec::<usize, 8>::new();
-    let mut cold_checked_ret = StackVec::<usize, 4>::new();
+    let mut cold_checked_ret = StackVec::<(usize, hex_state::FlagRecipe), 4>::new();
     let mut cold_fp_deopts = StackVec::<ColdFpDeopt, 8>::new();
     let mut cold_daz_exits = StackVec::<(usize, u64), 4>::new();
     let mut pfl_exit_reloads = StackVec::<(u8, i32), 16>::new();
@@ -5594,10 +5930,34 @@ pub fn compile_trace_into_scratch(
         } else {
             None
         };
+        let zero_scan = if aes_2x_loop.is_none()
+            && pfl.is_none()
+            && pf_gpr.is_none()
+            && !linear
+            && has_back_edge
+            && t.unsupported.is_none()
+        {
+            analyze_byte_zero_scan_loop(
+                t,
+                live.as_ref(),
+                &unique_pred,
+                &publish_alt,
+                &spec_fp_in_win,
+                &spec_fp_start,
+            )
+        } else {
+            None
+        };
         let loop_peel = live.as_ref().is_some_and(|l| l.loop_peel_len == 1)
             && aes_2x_loop.is_none()
             && pfl.is_none()
-            && pf_gpr.is_none();
+            && pf_gpr.is_none()
+            && zero_scan.is_none();
+        let mut zs_scalar_pos: usize = 0;
+        let mut zs_order_mem: bool = false;
+        let mut zs_entry_to_reentry: Option<usize> = None;
+        let mut zs_entry_done: Option<usize> = None;
+        let mut zs_tail_back: Option<usize> = None;
         let loop_peel_recipe = live
             .as_ref()
             .map_or(hex_state::FlagRecipe::NONE, |l| l.loop_peel_recipe);
@@ -5800,6 +6160,55 @@ pub fn compile_trace_into_scratch(
         let is_ro_load = ro_load[k];
         let is_priv_stack = !rsp_escaped[k] && is_rsp_private_mem(i);
         let order_this = !no_tso && !is_ro_load && !is_priv_stack && !addr_dep_elided[k];
+        if let Some(ref zs) = zero_scan {
+            if t.fall_idx[zs.tail] == Some(k) {
+                // `wide_done` jumps directly to `offsets[k]` (with exact `cmp cnt, lim` NZCV);
+                // reset address/value caches so no latch-private cache leaks across the join.
+                ea_cache = emit::EaCache::None;
+                ea_extra = EA_EXTRA_EMPTY;
+                mem_cache.clear();
+                t0_mem = None;
+                prev_store = None;
+                aligned16_mask = 0;
+            }
+            if k == zs.head {
+                zs_order_mem = order_this;
+                if zs.entry_direct {
+                    let h_recipe = live
+                        .as_ref()
+                        .map_or(hex_state::FlagRecipe::NONE, |l| l.fault_recipes[k]);
+                    let fails = emit_zero_scan_probe(
+                        &mut a,
+                        zs,
+                        16,
+                        false,
+                        i.ip(),
+                        i.len() as u8,
+                        h_recipe,
+                        order_this,
+                        order_stack,
+                        insn_map,
+                        flag_recipes,
+                    );
+                    let cont_cc = if zs.is_jb {
+                        hex_spell::arm64::LO
+                    } else {
+                        hex_spell::arm64::NE
+                    };
+                    zs_entry_to_reentry = Some(a.branch(cont_cc));
+                    zs_entry_done = Some(a.b_uncond());
+                    for &fbr in fails.as_slice() {
+                        a.patch(fbr);
+                    }
+                    cur_nzcv = None;
+                    ea_cache = emit::EaCache::None;
+                    ea_extra = EA_EXTRA_EMPTY;
+                    mem_cache.clear();
+                    aligned16_mask = 0;
+                }
+                zs_scalar_pos = a.pos();
+            }
+        }
         if let Some((call_ip, call_len, ret_ip)) = t.leaf_entry_push[k] {
             mem_cache.clear();
             let push_start = a.pos();
@@ -6016,13 +6425,16 @@ pub fn compile_trace_into_scratch(
                     fall = Some(ret_ip);
                 }
                 crate::trace::InlinedRet::Checked { ret_ip } => {
+                    let er = live
+                        .as_ref()
+                        .map_or(hex_state::FlagRecipe::NONE, |l| l.exit_recipes[k]);
                     a.ldr_post(6, 15, 8, 64);
                     if order_stack {
                         a.emit(DMB_LD);
                     }
                     emit::emit_const_anchor(&mut a, 7, ret_ip, cfg.img_anchor);
                     a.cmp(6, 7);
-                    cold_checked_ret.push(a.branch(hex_spell::arm64::NE));
+                    cold_checked_ret.push((a.branch(hex_spell::arm64::NE), er));
                     kill_ea_reg(&mut ea_cache, &mut ea_extra, 15);
                     cur_nzcv = None;
                     fall = Some(ret_ip);
@@ -6107,10 +6519,35 @@ pub fn compile_trace_into_scratch(
                 let at = a.branch(cc ^ 1);
                 exits.push((at, i.next_ip(), er));
                 fall = None;
+            } else if t.target_of(k) == Some(k + 1)
+                && er.op == FlagOp::None
+                && let Some(f) = t.fall_idx[k]
+                && f != k + 1
+                && pfl.is_none()
+                && pf_gpr.is_none()
+                && zero_scan.as_ref().is_none_or(|zs| k != zs.tail)
+            {
+                // Taken target is the immediately following instruction (`k + 1`), while fall-through
+                // is elsewhere (`f`): invert `B.cc +8; B f` into a single `B.!cc f` falling into `k + 1`!
+                let at = a.branch(cc ^ 1);
+                let fr = live
+                    .as_ref()
+                    .map_or(hex_state::FlagRecipe::NONE, |l| l.fall_recipes[k]);
+                if fr.op != FlagOp::None {
+                    internal_sinks.push((at, f, fr));
+                } else {
+                    branches.push((at, f));
+                }
+                fall = None;
             } else {
                 let at = a.branch(cc);
                 if let Some(j) = t.target_of(k) {
-                    if pfl.is_some() && j == 0 {
+                    if let Some(ref zs) = zero_scan
+                        && k == zs.tail
+                        && j == zs.head
+                    {
+                        zs_tail_back = Some(at);
+                    } else if pfl.is_some() && j == 0 {
                         if er.op != FlagOp::None {
                             pfl_back_sinks.push((at, er));
                         } else {
@@ -6582,6 +7019,7 @@ pub fn compile_trace_into_scratch(
             && t.leaf_entry_push[k + 1].is_none()
             && t.inlined_ret[k + 1].is_none()
             && t.unsupported != Some(t.insns[k + 1].ip())
+            && zero_scan.as_ref().is_none_or(|zs| k + 1 != zs.tail)
             && let Some((at, fused_nzcv)) = emit::try_fuse_branch(
                 &mut a,
                 i,
@@ -6597,6 +7035,12 @@ pub fn compile_trace_into_scratch(
                 .as_ref()
                 .map_or(hex_state::FlagRecipe::NONE, |l| l.exit_recipes[k + 1]);
             let inv_fast = t.target_of(k + 1) == Some(k + 2) && t.fall_idx[k + 1].is_none();
+            let inv_internal = !inv_fast
+                && t.target_of(k + 1) == Some(k + 2)
+                && er.op == FlagOp::None
+                && t.fall_idx[k + 1].is_some_and(|f| f != k + 2)
+                && pfl.is_none()
+                && pf_gpr.is_none();
             if inv_fast {
                 // Invert fused CBZ/CBNZ, TBZ/TBNZ, or B.cond so taken epilogue falls straight through!
                 let w = a.code[at];
@@ -6606,6 +7050,22 @@ pub fn compile_trace_into_scratch(
                     w ^ 0x01000000
                 };
                 exits.push((at, jcc.next_ip(), er));
+            } else if inv_internal {
+                let f = t.fall_idx[k + 1].unwrap();
+                let w = a.code[at];
+                a.code[at] = if (w & 0xff000010) == 0x54000000 {
+                    w ^ 1
+                } else {
+                    w ^ 0x01000000
+                };
+                let fr = live
+                    .as_ref()
+                    .map_or(hex_state::FlagRecipe::NONE, |l| l.fall_recipes[k + 1]);
+                if fr.op != FlagOp::None {
+                    internal_sinks.push((at, f, fr));
+                } else {
+                    branches.push((at, f));
+                }
             } else if let Some(j) = t.target_of(k + 1) {
                 if pfl.is_some() && j == 0 {
                     if er.op != FlagOp::None {
@@ -6630,7 +7090,7 @@ pub fn compile_trace_into_scratch(
             } else {
                 exits.push((at, jcc.near_branch_target(), er));
             }
-            let fr = if inv_fast {
+            let fr = if inv_fast || inv_internal {
                 hex_state::FlagRecipe::NONE
             } else {
                 live.as_ref()
@@ -6669,11 +7129,16 @@ pub fn compile_trace_into_scratch(
                 Some((ip, n)) if ip.wrapping_add(*n as u64) == jcc.ip() => *n += jcc.len(),
                 _ => guest_ranges.push((jcc.ip(), jcc.len())),
             }
-            fall = if inv_fast { None } else { Some(jcc.next_ip()) };
+            fall = if inv_fast || inv_internal {
+                None
+            } else {
+                Some(jcc.next_ip())
+            };
             cur_nzcv = fused_nzcv;
             // If Pattern 2 (`CMP [base+disp], 0; JE/JNE`) loaded `[base+disp]` into `T0` (`x6`),
             // record it for 1-instruction TSO-legal forwarding into an immediate `MOV`/`MOVZX`!
             if !inv_fast
+                && !inv_internal
                 && fr.op == FlagOp::None
                 && i.mnemonic() == Cmp
                 && i.op0_kind() == OpKind::Memory
@@ -8260,6 +8725,111 @@ pub fn compile_trace_into_scratch(
         for &at in pfl_back_branches.as_slice() {
             a.target(at, pfl_steady_head);
         }
+        if let Some(ref zs) = zero_scan {
+            let cnt_reg = zs.idx.unwrap_or(zs.ptr);
+            let cmp_recipe = hex_state::FlagRecipe {
+                op: FlagOp::Cmp,
+                width: 64,
+                lhs_reg: cnt_reg,
+                rhs_reg: zs.limit,
+                imm: 0,
+            };
+            let head_i = &t.insns[zs.head];
+            let tail_i = &t.insns[zs.tail];
+            let cont_cc = if zs.is_jb {
+                hex_spell::arm64::LO
+            } else {
+                hex_spell::arm64::NE
+            };
+            let wide_reentry_init = a.pos();
+            if let Some(at) = zs_entry_to_reentry {
+                a.target(at, wide_reentry_init);
+            }
+            if let Some(at) = zs_tail_back {
+                a.target(at, wide_reentry_init);
+            }
+            // Precompute `x12 = x15 + disp + 7` ONCE before the steady-state 16B/4B loops!
+            if let Some(disp) = zs.stack_disp {
+                a.add_imm(12, 15, disp as u32 + 7, false, 64, false);
+            }
+            let wide_reentry = a.pos();
+            // Hot 16-byte steady-state zero-scan loop (with exact `cmp cnt, lim` fault recipe!).
+            let fails16 = emit_zero_scan_probe(
+                &mut a,
+                zs,
+                16,
+                true,
+                head_i.ip(),
+                head_i.len() as u8,
+                cmp_recipe,
+                zs_order_mem,
+                order_stack,
+                insn_map,
+                flag_recipes,
+            );
+            a.back(cont_cc, wide_reentry);
+            let done16 = a.b_uncond();
+
+            // Hot 4-byte tail zero-scan loop (handles remaining 4..15 bytes in 1..3 probes!).
+            let try4 = a.pos();
+            for &fbr in fails16.as_slice() {
+                a.target(fbr, try4);
+            }
+            let fails4 = emit_zero_scan_probe(
+                &mut a,
+                zs,
+                4,
+                true,
+                head_i.ip(),
+                head_i.len() as u8,
+                cmp_recipe,
+                zs_order_mem,
+                order_stack,
+                insn_map,
+                flag_recipes,
+            );
+            a.back(cont_cc, try4);
+            let done4 = a.b_uncond();
+
+            // Loop finished (`cnt == limit`): route to post-latch target with exact flags!
+            let wide_done = a.pos();
+            if let Some(at) = zs_entry_done {
+                a.target(at, wide_done);
+            }
+            a.target(done16, wide_done);
+            a.target(done4, wide_done);
+            let need_done_lazy = live.as_ref().map_or(true, |l| {
+                l.mem_out[zs.tail] != 0 || l.fall_recipes[zs.tail].op != FlagOp::None
+            });
+            let done_er = if need_done_lazy {
+                cmp_recipe
+            } else {
+                hex_state::FlagRecipe::NONE
+            };
+            if let Some(f) = t.fall_idx[zs.tail] {
+                if done_er.op != FlagOp::None {
+                    internal_sinks.push((a.b_uncond(), f, done_er));
+                } else {
+                    branches.push((a.b_uncond(), f));
+                }
+            } else {
+                exits.push((a.b_uncond(), tail_i.next_ip(), done_er));
+            }
+
+            // Reentry fallback to exact 1-byte scalar `cmp byte [ptr], 0` (when < 4 bytes left,
+            // page boundary, stack overlap, or non-zero byte hit).
+            for &fbr in fails4.as_slice() {
+                a.patch(fbr);
+            }
+            let h_rec = live
+                .as_ref()
+                .map_or(hex_state::FlagRecipe::NONE, |l| l.fault_recipes[zs.head]);
+            if h_rec != cmp_recipe {
+                emit::emit_recipe_to_lazy(&mut a, cmp_recipe);
+            }
+            let to_scalar = a.b_uncond();
+            a.target(to_scalar, zs_scalar_pos);
+        }
         break;
     }
     for &(at, j, er) in internal_sinks.as_slice() {
@@ -8382,8 +8952,16 @@ pub fn compile_trace_into_scratch(
     }
     let mut cold_exit_ret_branches = StackVec::<usize, 8>::new();
     let mut cold_exit_ijmp_branches = StackVec::<usize, 8>::new();
-    for &at in cold_checked_ret.as_slice() {
+    for &(at, er) in cold_checked_ret.as_slice() {
         a.patch(at);
+        if er.op != FlagOp::None {
+            a.mov(12, 6);
+            emit::emit_recipe_to_lazy(&mut a, er);
+            a.mov(6, 12);
+        }
+        if has_xmm_remap {
+            emit_xmm_remap_exit(&mut a, xmm_remap);
+        }
         if ibc {
             a.emit(0xd65f_03c0);
         } else {

@@ -1518,6 +1518,32 @@ pub(super) fn try_fuse_stack_pair(
                 return true;
             }
         }
+        // Contiguous 8-bit and 16-bit zero-store coalescing (`mov byte [b+d], 0` x2 -> `strh/sturh wzr`,
+        // `mov word [b+d], 0` x2 -> `str/stur wzr`) when `!ctx.order_memory`.
+        if matches!(w0, 8 | 16)
+            && w0 == w1
+            && i0.op0_kind() == OpKind::Memory
+            && i1.op0_kind() == OpKind::Memory
+            && let Ok(v0) = i0.try_immediate(1)
+            && let Ok(v1) = i1.try_immediate(1)
+        {
+            let mask = (1u64 << w0) - 1;
+            let elem = (w0 / 8) as i64;
+            if (v0 & mask) == 0 && (v1 & mask) == 0 && (d1 == d0 + elem || d0 == d1 + elem) {
+                let lo_d = d0.min(d1);
+                let b = gpr(i0.memory_base());
+                let wide_w = w0 * 2;
+                let wide_elem = elem * 2;
+                if lo_d >= 0 && lo_d % wide_elem == 0 && lo_d < 4096 * wide_elem {
+                    a.str_uimm(ZR, b, lo_d as usize, wide_w);
+                    return true;
+                }
+                if (-256..=255).contains(&lo_d) {
+                    a.stur(ZR, b, lo_d as i32, wide_w);
+                    return true;
+                }
+            }
+        }
         // General 32-bit and 64-bit `STP` store pairing (reg/reg, reg/0, 0/reg, 0/0, or identical imm)!
         if matches!(w0, 32 | 64)
             && w0 == w1
@@ -4122,8 +4148,15 @@ fn emit_setcc(a: &mut Asm, i: &I, cur_nzcv: Option<Nzcv>, ctx: EmitCtx) -> Outco
     let (cc, kept) = resolve_cond(a, i, cur_nzcv);
     match i.op0_kind() {
         OpKind::Register => {
-            a.set(T0, cc);
-            write_gpr(a, i.op0_register(), 8, T0);
+            let r = i.op0_register();
+            if !is_high_byte(r)
+                && (ctx.zext_hi56_zero & (1u16 << r.full_register().number())) != 0
+            {
+                a.set(gpr(r), cc);
+            } else {
+                a.set(T0, cc);
+                write_gpr(a, r, 8, T0);
+            }
         }
         OpKind::Memory => {
             let addr = mem_addr(a, i, 8, ctx);
@@ -5984,14 +6017,33 @@ fn emit_string_fast(a: &mut Asm, i: &I, ctx: EmitCtx) -> Outcome {
         a.back(14, align_loop);
 
         a.patch(aligned);
-        a.imm(T1, units_per_16 as u64);
-        let vec_loop = a.pos();
+        // Upgrade to 32-byte `STP Q14, Q14, [rdi], #32` loop when rcx >= 32/unit_bytes!
+        // Aligning rdi to 32 bytes guarantees each 32B store stays within one 4 KiB page (100% SEH-exact).
+        let units_per_32 = units_per_16 * 2;
+        a.imm(T1, units_per_32 as u64);
+        a.imm(T2, units_per_16 as u64);
         a.cmp(rcx, T1);
+        let vec16_check = a.branch(LO);
+        let aligned32 = a.tbz(rdi, 4);
+        a.vstr_uimm(14, rdi, 0, 128);
+        a.add_imm(rdi, rdi, 16, false, 64, false);
+        a.sub_imm(rcx, rcx, units_per_16, false, 64, false);
+        a.patch(aligned32);
+        let vec32_loop = a.pos();
+        a.cmp(rcx, T1);
+        let vec16_from_32 = a.branch(LO);
+        // stp q14, q14, [rdi], #32 (post-index, imm7 = +2)
+        a.emit(0xac80_0000 | (2 << 15) | (14 << 10) | (rdi << 5) | 14);
+        a.sub_imm(rcx, rcx, units_per_32, false, 64, false);
+        a.back(14, vec32_loop);
+
+        a.patch(vec16_check);
+        a.patch(vec16_from_32);
+        a.cmp(rcx, T2);
         let tail = a.branch(LO);
         a.vstr_uimm(14, rdi, 0, 128);
         a.add_imm(rdi, rdi, 16, false, 64, false);
         a.sub_imm(rcx, rcx, units_per_16, false, 64, false);
-        a.back(14, vec_loop);
 
         a.patch(tail);
         let tail_loop = a.pos();

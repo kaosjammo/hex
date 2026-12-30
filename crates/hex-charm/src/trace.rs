@@ -406,20 +406,36 @@ fn leaf_rsp_adjust(i: &I) -> Option<i64> {
     None
 }
 
-/// Try to decode a small leaf function (`<= 14` insns in Tier 1, `<= 24` insns with memory writes
-/// & balanced `push`/`pop` in Tier 2), straight-line with optional cold conditional side-exits or
-/// a single forward-branch fast epilogue like `_Query_perf_frequency`, ending in plain `RET`.
-/// Returns `(insns, needs_push, wrote_mem, fast_taken_idx)`.
+/// Try to decode a small leaf function (`<= 22` insns read-only, or `<= 12` insns no-SP
+/// memory-writing when `allow_mem_write && !allow_sp`), straight-line with optional cold
+/// conditional side-exits, a tiny multi-RET alt epilogue, or a single forward-branch fast
+/// epilogue like `_Query_perf_frequency`, ending in plain `RET`.
+/// Returns `(insns, needs_push, wrote_mem, fast_taken_idx, thunk_range)`.
 fn try_decode_leaf(
     callee_ip: u64,
     allow_mem_write: bool,
+    allow_sp: bool,
     has_crypto: bool,
     probe: &mut Asm,
     read: &mut impl FnMut(u64, &mut [u8]) -> usize,
-) -> Option<(Vec<I>, bool, bool, Option<usize>)> {
+    is_readonly: &mut impl FnMut(u64) -> bool,
+) -> Option<(Vec<I>, bool, bool, Option<usize>, Option<(u64, usize)>)> {
     let mut leaf = Vec::new();
     let mut ip = callee_ip;
     let mut bytes = [0u8; 15];
+    let mut thunk_range: Option<(u64, usize)> = None;
+    // Chase a single read-only direct `JMP` thunk at the callee entry (e.g. tail-jump stubs).
+    if is_readonly(ip) {
+        let tc = read(ip, &mut bytes).min(bytes.len());
+        if tc >= 2 {
+            let ji = Decoder::with_ip(64, &bytes[..tc], ip, DecoderOptions::NONE).decode();
+            if ji.is_jmp_short_or_near() {
+                thunk_range = Some((ip, ji.len()));
+                ip = ji.near_branch_target();
+            }
+        }
+    }
+    let entry_ip = ip;
     let mut lbuf = [0u8; 64];
     let mut has_may_fault_or_exit = false;
     let mut wrote_mem = false;
@@ -465,10 +481,10 @@ fn try_decode_leaf(
                 }
                 let main_ret_end = i.next_ip();
                 leaf.push(i);
-                // Multi-RET read-only leaf epilogue (e.g. `cmp; jne L; mov al, 1; ret; L: xor al, al; ret`):
-                // If an earlier Jcc jumped right after this RET to a tiny <=4-insn read-only RET epilogue,
+                // Multi-RET leaf epilogue (e.g. `cmp; jne L; mov [rdx+1], 0; mov rax, rdx; ret; L: ...; ret`):
+                // If an earlier Jcc jumped right after this RET to a tiny <=6-insn no-SP RET epilogue,
                 // include it so both return arms inline seamlessly with zero CALL/RET overhead!
-                if !allow_mem_write && fast_taken_idx.is_none() {
+                if fast_taken_idx.is_none() {
                     let mut alt_tgt: Option<u64> = None;
                     let mut multi = false;
                     for li in &leaf {
@@ -486,7 +502,9 @@ fn try_decode_leaf(
                     if !multi && let Some(mut eip) = alt_tgt {
                         let mut epi = Vec::new();
                         let mut epi_ok = false;
-                        for _ in 0..4 {
+                        let mut epi_wrote_mem = false;
+                        let epi_cap = if allow_mem_write { 6 } else { 4 };
+                        for _ in 0..epi_cap {
                             let ec = read(eip, &mut bytes).min(bytes.len());
                             if ec == 0 {
                                 break;
@@ -507,11 +525,16 @@ fn try_decode_leaf(
                                 epi_ok = true;
                                 break;
                             }
+                            let ew = leaf_writes_memory(&ei);
                             if leaf_touches_rsp(&ei)
-                                || leaf_writes_memory(&ei)
+                                || (ew && (!allow_mem_write || ei.is_string_instruction()))
                                 || ei.flow_control() != iced_x86::FlowControl::Next
                             {
                                 break;
+                            }
+                            if ew {
+                                epi_wrote_mem = true;
+                                has_may_fault_or_exit = true;
                             }
                             if crate::liveness::may_fault(&ei) {
                                 has_may_fault_or_exit = true;
@@ -519,21 +542,32 @@ fn try_decode_leaf(
                             epi.push(ei);
                             eip = ei.next_ip();
                         }
-                        if epi_ok {
+                        if epi_ok && leaf.len() + epi.len() <= 32 {
+                            wrote_mem |= epi_wrote_mem;
                             leaf.extend(epi);
                         }
                     }
                 }
-                return Some((leaf, has_may_fault_or_exit || wrote_mem, wrote_mem, fast_taken_idx));
+                return Some((
+                    leaf,
+                    has_may_fault_or_exit || wrote_mem,
+                    wrote_mem,
+                    fast_taken_idx,
+                    thunk_range,
+                ));
             }
             if let Some(d) = leaf_rsp_adjust(&i) {
+                if !allow_sp {
+                    return None;
+                }
                 rsp_delta = rsp_delta.checked_add(d)?;
                 has_may_fault_or_exit = true;
                 leaf.push(i);
                 ip = i.next_ip();
                 continue;
             }
-            if allow_mem_write
+            if allow_sp
+                && allow_mem_write
                 && matches!(i.mnemonic(), Push | Pop)
                 && i.stack_pointer_increment().unsigned_abs() == 8
                 && i.op0_kind() == iced_x86::OpKind::Register
@@ -549,8 +583,8 @@ fn try_decode_leaf(
             let touches_rsp = leaf_touches_rsp(&i);
             let writes_mem = leaf_writes_memory(&i);
             if touches_rsp {
-                // In Tier 2, allow `[rsp + disp]` memory operands (non-stack-modifying), reject RSP writes.
-                let only_rsp_mem = allow_mem_write
+                let only_rsp_mem = allow_sp
+                    && allow_mem_write
                     && !i.is_stack_instruction()
                     && i.mnemonic() != Leave
                     && !(i.op0_kind() == iced_x86::OpKind::Register
@@ -570,7 +604,7 @@ fn try_decode_leaf(
             }
             if conditional(&i) {
                 let tgt = i.near_branch_target();
-                if tgt >= callee_ip && tgt <= i.ip() {
+                if tgt >= entry_ip && tgt <= i.ip() {
                     return None;
                 }
                 has_may_fault_or_exit = true;
@@ -593,11 +627,15 @@ fn try_decode_leaf(
                             break;
                         }
                         if let Some(d) = leaf_rsp_adjust(&ei) {
+                            if !allow_sp {
+                                break;
+                            }
                             erd += d;
                             eip = ei.next_ip();
                             continue;
                         }
-                        if allow_mem_write
+                        if allow_sp
+                            && allow_mem_write
                             && ei.mnemonic() == Pop
                             && ei.stack_pointer_increment() == 8
                             && ei.op0_kind() == iced_x86::OpKind::Register
@@ -661,6 +699,47 @@ fn try_decode_leaf(
         }
     }
     None
+}
+
+/// Check if a forward conditional target (`64 < fwd <= 4096`) is a tiny straight-line loop latch
+/// (`<= 8` instructions) whose terminator jumps directly back to an already-decoded label in the
+/// current trace (closing `for (...) { if (skip) continue; <large body> }` loops in one trace!).
+fn is_tiny_loop_latch(
+    tgt: u64,
+    labels: &LabelMap,
+    has_crypto: bool,
+    probe: &mut Asm,
+    read: &mut impl FnMut(u64, &mut [u8]) -> usize,
+) -> bool {
+    let mut lbuf = [0u8; 64];
+    let llen = read(tgt, &mut lbuf).min(lbuf.len());
+    if llen == 0 {
+        return false;
+    }
+    let mut dec = Decoder::with_ip(64, &lbuf[..llen], tgt, DecoderOptions::NONE);
+    let mut ins = I::default();
+    for _ in 0..8 {
+        if !dec.can_decode() {
+            return false;
+        }
+        dec.decode_out(&mut ins);
+        if ins.is_invalid() || ins.has_lock_prefix() || ins.is_string_instruction() {
+            return false;
+        }
+        if fast_preflight(&ins, has_crypto).is_none() {
+            probe.code.clear();
+            if probe.lift(&ins).is_err() {
+                return false;
+            }
+        }
+        if conditional(&ins) || ins.is_jmp_short_or_near() {
+            return labels.contains_key(&ins.near_branch_target());
+        }
+        if ins.flow_control() != iced_x86::FlowControl::Next {
+            return false;
+        }
+    }
+    false
 }
 
 /// Try to decode a tiny straight-line EC wrapper (e.g. `_Query_perf_counter`:
@@ -1091,22 +1170,58 @@ impl Trace {
                     }
                 };
 
-                    // Try small read-only leaf CALL inlining!
-                    let max_inlines = 4;
-                    let inline_headroom = 22;
+                    // Try small read-only leaf CALL inlining, plus bounded no-SP memory-writing leaves!
+                    let max_inlines = 8;
                     if i.mnemonic() == Call
                         && i.op0_kind() == iced_x86::OpKind::NearBranch64
                         && inlined_count < max_inlines
-                        && trace.insns.len() + inline_headroom < max_insns
+                        && trace.insns.len() + 4 < max_insns
                     {
                         let callee = i.near_branch_target();
                         let ret_ip = i.next_ip();
-                        if callee != start_ip
-                            && !trace.labels.contains_key(&callee)
-                            && let Some((leaf, needs_push, wrote_mem, fast_taken)) =
-                                try_decode_leaf(callee, false, cfg.has_crypto, probe, &mut read)
+                        let leaf_opt = if callee != start_ip && !trace.labels.contains_key(&callee)
+                        {
+                            try_decode_leaf(
+                                callee,
+                                false,
+                                true,
+                                cfg.has_crypto,
+                                probe,
+                                &mut read,
+                                &mut is_readonly,
+                            )
+                            .or_else(|| {
+                                try_decode_leaf(
+                                    callee,
+                                    true,
+                                    false,
+                                    cfg.has_crypto,
+                                    probe,
+                                    &mut read,
+                                    &mut is_readonly,
+                                )
+                            })
+                            .filter(|(leaf, _, _, _, _)| {
+                                (inlined_count < 4 || leaf.len() <= 4)
+                                    && trace.insns.len() + leaf.len() + 2 <= max_insns
+                                    && leaf.first().is_none_or(|first| {
+                                        first.ip() != start_ip
+                                            && !trace.labels.contains_key(&first.ip())
+                                    })
+                            })
+                        } else {
+                            None
+                        };
+                        if let Some((leaf, needs_push, wrote_mem, fast_taken, thunk_range)) =
+                            leaf_opt
                         {
                             inlined_count += 1;
+                            if let Some(tr) = thunk_range {
+                                trace.peek_ranges.push(tr);
+                            }
+                            if !needs_push {
+                                trace.peek_ranges.push((i.ip(), i.len()));
+                            }
                             trace.blocks += usize::from(new_block);
                             let leaf_start = trace.insns.len();
                             trace.labels.insert_new(ip, leaf_start);
@@ -1157,6 +1272,8 @@ impl Trace {
                             ip = ret_ip;
                             continue;
                         } else if callee != start_ip
+                            && inlined_count < 4
+                            && trace.insns.len() + 14 < max_insns
                             && !trace.labels.contains_key(&callee)
                             && let Some(wrapper) = try_decode_pre_ec_wrapper(
                                 callee,
@@ -1279,15 +1396,34 @@ impl Trace {
                         let max_fwd = 64;
                         let short_back =
                             tgt > start_ip && tgt < i.ip() && i.ip().wrapping_sub(tgt) <= 48;
-                        if ((fwd > 0 && fwd <= max_fwd) || short_back)
+                        let loop_latch = fwd > max_fwd
+                            && fwd <= 4096
+                            && trace.blocks + 1 < max_blocks
+                            && trace.insns.len() + 10 < max_insns
                             && !trace.labels.contains_key(&tgt)
                             && !is_compiled(tgt)
                             && q_tail - q_head < queue.len()
-                        {
-                            queue[q_tail & 15] = tgt;
-                            q_tail += 1;
+                            && is_tiny_loop_latch(tgt, &trace.labels, cfg.has_crypto, probe, &mut read);
+                        if loop_latch {
+                            if !trace.labels.contains_key(&i.next_ip())
+                                && !is_compiled(i.next_ip())
+                                && q_tail - q_head < queue.len()
+                            {
+                                queue[q_tail & 15] = i.next_ip();
+                                q_tail += 1;
+                            }
+                            ip = tgt;
+                        } else {
+                            if ((fwd > 0 && fwd <= max_fwd) || short_back)
+                                && !trace.labels.contains_key(&tgt)
+                                && !is_compiled(tgt)
+                                && q_tail - q_head < queue.len()
+                            {
+                                queue[q_tail & 15] = tgt;
+                                q_tail += 1;
+                            }
+                            ip = i.next_ip();
                         }
-                        ip = i.next_ip();
                     } else if i.is_jmp_short_or_near() {
                         let tgt = i.near_branch_target();
                         let dist = (tgt as i64).wrapping_sub(start_ip as i64).abs();

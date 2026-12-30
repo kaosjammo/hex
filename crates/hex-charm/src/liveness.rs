@@ -1443,8 +1443,49 @@ pub(crate) fn analyse_v2(
 
     // Pass 1: forward CFG tracking of FlagRecipe, CF knowledge, and hardware NZCV.
     // For linear traces (~70% of compiles), skip allocating/updating `fall_state` & `taken_state`!
+    let has_back_edge = !linear
+        && (0..n).any(|k| {
+            t.target_idx[k].is_some_and(|j| j <= k) || t.fall_idx[k].is_some_and(|j| j <= k)
+        });
     let mut fall_state = SmallArr::<FwdState, 64>::filled(FwdState::default(), if linear { 0 } else { n });
     let mut taken_state = SmallArr::<FwdState, 64>::filled(FwdState::default(), if linear { 0 } else { n });
+    let mut loop_hdr_rec = SmallArr::<Option<hex_state::FlagRecipe>, 64>::filled(
+        None,
+        if has_back_edge && enable_recipes { n } else { 0 },
+    );
+    let mut loop_hdr_cf = SmallArr::<Option<bool>, 64>::filled(
+        None,
+        if has_back_edge { n } else { 0 },
+    );
+    let mut pass1_iter = 0u8;
+    'pass1: loop {
+    if pass1_iter > 0 {
+        has_cpsr_recipe = false;
+        has_any_recipe = false;
+        has_exit_recipe = false;
+        has_inc_cf_nzcv = false;
+        inc_cf_nzcv.fill(None);
+        fault_recipes.fill(hex_state::FlagRecipe::NONE);
+        fault_recipe_prod.fill(NONE_IDX);
+        fault_cpsr_dep.fill(NONE_IDX);
+        push_recipes.fill(hex_state::FlagRecipe::NONE);
+        push_recipe_prod.fill(NONE_IDX);
+        push_cpsr_dep.fill(NONE_IDX);
+        exit_recipes.fill(hex_state::FlagRecipe::NONE);
+        exit_recipe_prod.fill(NONE_IDX);
+        fall_recipes.fill(hex_state::FlagRecipe::NONE);
+        fall_recipe_prod.fill(NONE_IDX);
+        clean_entry.fill(false);
+        cf_known.fill(None);
+        join_nzcv_state.fill(None);
+        fault_covered.fill(false);
+        nzcv_consumed.fill(false);
+        need_nzcv.fill(false);
+        nzcv_users.fill(0);
+        cpsr_cf_needed.fill(false);
+        fall_state.fill(FwdState::default());
+        taken_state.fill(FwdState::default());
+    }
     let mut st = FwdState::default();
     for (k, i) in t.insns.iter().enumerate() {
         if k > 0 {
@@ -1467,6 +1508,7 @@ pub(crate) fn analyse_v2(
                 let mut merged_cf: Option<bool> = None;
                 let mut cf_ok = true;
                 let mut preds = 0usize;
+                let mut saw_back = false;
                 for p in 0..n {
                     for (edge_matches, pst) in [
                         (t.fall_idx[p] == Some(k), &fall_state[p]),
@@ -1476,6 +1518,7 @@ pub(crate) fn analyse_v2(
                             continue;
                         }
                         if p >= k {
+                            saw_back = true;
                             ok = false;
                             rec_ok = false;
                             cf_ok = false;
@@ -1536,9 +1579,20 @@ pub(crate) fn analyse_v2(
                     st.recipe = Some(r);
                     st.recipe_prod = NONE_IDX;
                     st.recipe_cpsr_dep = NONE_IDX;
+                } else if pass1_iter > 0
+                    && saw_back
+                    && has_back_edge
+                    && enable_recipes
+                    && let Some(r) = loop_hdr_rec[k]
+                {
+                    st.recipe = Some(r);
+                    st.recipe_prod = NONE_IDX;
+                    st.recipe_cpsr_dep = NONE_IDX;
                 }
                 if cf_ok && preds >= 2 {
                     st.cf_known = merged_cf;
+                } else if pass1_iter > 0 && saw_back && has_back_edge && loop_hdr_cf[k].is_some() {
+                    st.cf_known = loop_hdr_cf[k];
                 }
             }
         }
@@ -1563,6 +1617,21 @@ pub(crate) fn analyse_v2(
                 }
                 crate::trace::InlinedRet::Checked { .. } => {
                     st.nzcv = None;
+                    if enable_recipes
+                        && let Some(r) = st.recipe
+                        && is_sinkable_recipe(r.op)
+                        && r.op != hex_state::FlagOp::FpCmp
+                        && r.lhs_reg != hex_state::RSP as u8
+                        && r.rhs_reg != hex_state::RSP as u8
+                        && r.lhs_reg != hex_state::SCRATCH_T0
+                        && r.rhs_reg != hex_state::SCRATCH_T1
+                        && !uses_cpsr_recipe(r.op)
+                    {
+                        exit_recipes[k] = r;
+                        exit_recipe_prod[k] = st.recipe_prod;
+                        has_exit_recipe = true;
+                        has_any_recipe = true;
+                    }
                     if let Some(r) = st.recipe
                         && (r.lhs_reg == hex_state::RSP as u8
                             || r.rhs_reg == hex_state::RSP as u8
@@ -1961,6 +2030,129 @@ pub(crate) fn analyse_v2(
             fall_state[k] = st;
         }
     }
+    if has_back_edge {
+        if pass1_iter == 0 {
+            let mut found = false;
+            for k in 1..n {
+                if unique_pred[k].is_some() {
+                    continue;
+                }
+                let mut saw_back = false;
+                let mut preds = 0usize;
+                let mut rec_ok = enable_recipes;
+                let mut merged_rec: Option<hex_state::FlagRecipe> = None;
+                let mut cf_ok = true;
+                let mut merged_cf: Option<bool> = None;
+                for p in 0..n {
+                    for (edge_matches, pst) in [
+                        (t.fall_idx[p] == Some(k), &fall_state[p]),
+                        (t.target_idx[p] == Some(k), &taken_state[p]),
+                    ] {
+                        if !edge_matches {
+                            continue;
+                        }
+                        if p >= k {
+                            saw_back = true;
+                        }
+                        preds += 1;
+                        if rec_ok {
+                            if let Some(r) = pst.recipe
+                                && r.op != hex_state::FlagOp::None
+                                && !uses_cpsr_recipe(r.op)
+                                && r.lhs_reg != hex_state::SCRATCH_T0
+                                && r.rhs_reg != hex_state::SCRATCH_T1
+                            {
+                                match merged_rec {
+                                    None => merged_rec = Some(r),
+                                    Some(prev) if prev == r => {}
+                                    _ => rec_ok = false,
+                                }
+                            } else {
+                                rec_ok = false;
+                            }
+                        }
+                        if cf_ok {
+                            if let Some(cf) = pst.cf_known {
+                                match merged_cf {
+                                    None => merged_cf = Some(cf),
+                                    Some(prev) if prev == cf => {}
+                                    _ => cf_ok = false,
+                                }
+                            } else {
+                                cf_ok = false;
+                            }
+                        }
+                    }
+                    if !rec_ok && !cf_ok {
+                        break;
+                    }
+                }
+                if saw_back && preds >= 2 {
+                    if rec_ok && let Some(r) = merged_rec {
+                        loop_hdr_rec[k] = Some(r);
+                        found = true;
+                    }
+                    if cf_ok && let Some(cf) = merged_cf {
+                        loop_hdr_cf[k] = Some(cf);
+                        found = true;
+                    }
+                }
+            }
+            if found {
+                pass1_iter = 1;
+                continue 'pass1;
+            }
+        } else {
+            // Fixpoint soundness verification: every seeded loop header MUST still have all
+            // predecessors (forward and backedge) agreeing on its seeded recipe / CF value!
+            let mut broke = false;
+            for k in 1..n {
+                let want_rec = if enable_recipes { loop_hdr_rec[k] } else { None };
+                let want_cf = loop_hdr_cf[k];
+                if want_rec.is_none() && want_cf.is_none() {
+                    continue;
+                }
+                let mut rec_valid = want_rec.is_some();
+                let mut cf_valid = want_cf.is_some();
+                for p in 0..n {
+                    for (edge_matches, pst) in [
+                        (t.fall_idx[p] == Some(k), &fall_state[p]),
+                        (t.target_idx[p] == Some(k), &taken_state[p]),
+                    ] {
+                        if !edge_matches {
+                            continue;
+                        }
+                        if rec_valid && pst.recipe != want_rec {
+                            rec_valid = false;
+                        }
+                        if cf_valid && pst.cf_known != want_cf {
+                            cf_valid = false;
+                        }
+                    }
+                }
+                if want_rec.is_some() && !rec_valid {
+                    loop_hdr_rec[k] = None;
+                    broke = true;
+                }
+                if want_cf.is_some() && !cf_valid {
+                    loop_hdr_cf[k] = None;
+                    broke = true;
+                }
+            }
+            if broke {
+                if pass1_iter >= 2 {
+                    if enable_recipes {
+                        loop_hdr_rec.fill(None);
+                    }
+                    loop_hdr_cf.fill(None);
+                }
+                pass1_iter = pass1_iter.saturating_add(1);
+                continue 'pass1;
+            }
+        }
+    }
+    break 'pass1;
+    }
 
     // Validate CpsrC fault recipes (skipped for ~99% of traces):
     if has_cpsr_recipe {
@@ -1992,10 +2184,6 @@ pub(crate) fn analyse_v2(
 
     // Pass 2: backward liveness for GuestState.rflags materialisation.
     // Fast scalar sweep for linear traces (~70% of compiles): zero `mem_in` array!
-    let has_back_edge = !linear
-        && (0..n).any(|k| {
-            t.target_idx[k].is_some_and(|j| j <= k) || t.fall_idx[k].is_some_and(|j| j <= k)
-        });
 
     // Loop-Header Fault Peeling (`loop_peel_len = 1`):
     // When a self-loop targets `k = 0` and `insns[0]` is a single faulting memory op right
@@ -2139,7 +2327,13 @@ pub(crate) fn analyse_v2(
                 let out = if let Some(iret) = t.inlined_ret[k] {
                     match iret {
                         crate::trace::InlinedRet::Unchecked { ret_ip, .. } => fall_live(ret_ip),
-                        crate::trace::InlinedRet::Checked { .. } => ALL,
+                        crate::trace::InlinedRet::Checked { ret_ip } => {
+                            if exit_recipes[k].op != hex_state::FlagOp::None {
+                                fall_live(ret_ip)
+                            } else {
+                                ALL
+                            }
+                        }
                     }
                 } else if i.is_jmp_short_or_near() {
                     if exit_recipes[k].op != hex_state::FlagOp::None {
@@ -2243,7 +2437,13 @@ pub(crate) fn analyse_v2(
                             crate::trace::InlinedRet::Unchecked { ret_ip, .. } => {
                                 edge(t.fall_idx[k], ret_ip)
                             }
-                            crate::trace::InlinedRet::Checked { .. } => ALL,
+                            crate::trace::InlinedRet::Checked { ret_ip } => {
+                                if exit_recipes[k].op != hex_state::FlagOp::None {
+                                    edge(t.fall_idx[k], ret_ip)
+                                } else {
+                                    ALL
+                                }
+                            }
                         }
                     } else if i.is_jmp_short_or_near() {
                         if exit_recipes[k].op != hex_state::FlagOp::None {
