@@ -3814,6 +3814,9 @@ struct ByteZeroScanLoop {
     /// True if safe to run wide probe immediately on iteration 0 (no stack store or
     /// Page-Span already proved the stack store non-faulting before the loop).
     entry_direct: bool,
+    /// True if the latch `[rsp + disp]` store requires x86-TSO store-store ordering
+    /// (`!no_tso && rsp_escaped[stack_store_idx]`).
+    order_stack_store: bool,
 }
 
 /// Recognize `+1` increment of a 64-bit non-RSP GPR (`inc r64`, `add r64, 1`, `lea r64, [r64+1]`).
@@ -3848,6 +3851,8 @@ fn analyze_byte_zero_scan_loop(
     publish_alt: &[bool],
     spec_fp_in_win: &[bool],
     spec_fp_start: &[Option<u16>],
+    no_tso: bool,
+    rsp_escaped: &[bool],
 ) -> Option<ByteZeroScanLoop> {
     let n = t.insns.len();
     for h in 0..n.saturating_sub(3) {
@@ -3994,6 +3999,7 @@ fn analyze_byte_zero_scan_loop(
             None => true,
             Some(sk) => !publish_alt[h] && live.is_some_and(|l| !l.may_fault[sk]),
         };
+        let order_stack_store = stack_store_idx.is_some_and(|sk| !no_tso && rsp_escaped[sk]);
         return Some(ByteZeroScanLoop {
             head: h,
             tail,
@@ -4003,6 +4009,7 @@ fn analyze_byte_zero_scan_loop(
             stack_disp,
             is_jb: t.insns[tail].mnemonic() == Jb,
             entry_direct,
+            order_stack_store,
         });
     }
     None
@@ -5985,6 +5992,8 @@ pub fn compile_trace_into_scratch(
                 &publish_alt,
                 &spec_fp_in_win,
                 &spec_fp_start,
+                no_tso,
+                &rsp_escaped,
             )
         } else {
             None
@@ -6230,7 +6239,7 @@ pub fn compile_trace_into_scratch(
                         h_recipe,
                         order_this,
                         cfg.has_lrcpc,
-                        order_stack,
+                        zs.order_stack_store,
                         insn_map,
                         flag_recipes,
                     );
@@ -8810,7 +8819,7 @@ pub fn compile_trace_into_scratch(
                 cmp_recipe,
                 zs_order_mem,
                 cfg.has_lrcpc,
-                order_stack,
+                zs.order_stack_store,
                 insn_map,
                 flag_recipes,
             );
@@ -8832,7 +8841,7 @@ pub fn compile_trace_into_scratch(
                 cmp_recipe,
                 zs_order_mem,
                 cfg.has_lrcpc,
-                order_stack,
+                zs.order_stack_store,
                 insn_map,
                 flag_recipes,
             );

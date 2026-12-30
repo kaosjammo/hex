@@ -1872,8 +1872,8 @@ fn v2_wave5_zero_scan_leaf_inlining_and_backedge_recipes() {
         &b_be_neg.code[..b_be_neg.cold_offset / 4]
     );
 
-    // 2. Distant loop-latch capture (>64B body) + `ByteZeroScanLoop` (16B LDP + 4B LDR + DMB_LD in MT,
-    //    no DMB in ST) + `inv_internal` branch inversion (`cbnz`, no `cbz +8; b`).
+    // 2. Distant loop-latch capture (>64B body) + `ByteZeroScanLoop` (aligned 8B/4B LDAPR in MT,
+    //    16B LDP + 4B LDR with no DMB in ST) + `inv_internal` branch inversion (`cbnz`, no `cbz +8; b`).
     let mut zs_code = alloc::vec::Vec::new();
     // 0: cmp byte [rdi], 0 (3 bytes)
     zs_code.extend_from_slice(&[0x80, 0x3f, 0x00]);
@@ -2126,5 +2126,46 @@ fn v2_wave5_review_regression_guards() {
         !b2.alt_entries.iter().any(|&(ip, _, _)| ip == 0x1009),
         "loop_hdr_cf-seeded loop header must not be published as alt_entry: {:?}",
         b2.alt_entries
+    );
+
+    // Bug 3b: Escaped `[rsp+0x60]` (`lea rdx, [rsp+0x60]` before zero-scan loop) under MT
+    // `escape_tso: true` MUST emit `DMB ISHST` (`0xd503_3abf`) before the wide-probe stack store!
+    let mt_cfg = CharmConfig {
+        single_thread: false,
+        ..st_cfg
+    };
+    let mut zs_esc = alloc::vec::Vec::new();
+    // 0: lea rdx, [rsp+0x60] (5 bytes -> marks rsp_escaped = true for all subsequent insns!)
+    zs_esc.extend_from_slice(&[0x48, 0x8d, 0x54, 0x24, 0x60]);
+    // 5: cmp byte [rdi], 0 (3 bytes)
+    zs_esc.extend_from_slice(&[0x80, 0x3f, 0x00]);
+    // 8: je +72 (near rel32: 6 bytes, target = 14 + 72 = 86)
+    zs_esc.extend_from_slice(&[0x0f, 0x84, 72, 0, 0, 0]);
+    // 14..86: 72-byte non-zero body
+    zs_esc.resize(83, 0x90);
+    zs_esc.extend_from_slice(&[0x31, 0xc0, 0xc3]);
+    // 86: latch (`inc rbx; inc rdi; mov [rsp+0x60], rbx; cmp rbx, r12; jb 5`)
+    zs_esc.extend_from_slice(&[
+        0x48, 0xff, 0xc3, // 86: inc rbx
+        0x48, 0xff, 0xc7, // 89: inc rdi
+        0x48, 0x89, 0x5c, 0x24, 0x60, // 92: mov [rsp+0x60], rbx
+        0x4c, 0x39, 0xe3, // 97: cmp rbx, r12
+        0x72, 0x00, // 100: jb 5 (5 - 102 = -97; patched below)
+        0x31, 0xc0, // 102: xor eax, eax
+        0xc3, // 104: ret
+    ]);
+    zs_esc[101] = (5isize - 102isize) as i8 as u8;
+    let b3_esc = v2::compile_block(0x2000, &zs_esc, mt_cfg, false);
+    // Wide probes (8B + 4B) plus scalar store must emit DMB_ST (`0xd503_3abf`) at least 3 times!
+    let dmb_st_cnt = b3_esc
+        .code
+        .iter()
+        .filter(|&&w| w == hex_spell::arm64::DMB_ST)
+        .count();
+    assert!(
+        dmb_st_cnt >= 3,
+        "escaped RSP in MT ByteZeroScanLoop must emit DMB_ST on scalar + 8B + 4B stack stores (got {}): {:x?}",
+        dmb_st_cnt,
+        b3_esc.code
     );
 }
