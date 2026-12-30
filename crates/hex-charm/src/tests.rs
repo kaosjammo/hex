@@ -2169,4 +2169,54 @@ fn v2_wave5_review_regression_guards() {
         dmb_st_cnt,
         b3_esc.code
     );
+
+    // Bug 4 (HEX_V2_TRACE=0 crash `rip=0xffffffffff601636`): NO inline CRT stub may ever clobber
+    // `x11` (resident `IMG_ANCHOR`), otherwise subsequent anchor-relative RIP/address synthesis
+    // computes `(clobbered_x11 - img_anchor + target)`!
+    let stubs: [(&str, alloc::vec::Vec<u32>); 12] = [
+        ("memcpy_st", v2::compile_inline_memcpy_stub(false)),
+        ("memcpy_mt", v2::compile_inline_memcpy_stub(true)),
+        ("memset_st", v2::compile_inline_memset_stub(false)),
+        ("memset_mt", v2::compile_inline_memset_stub(true)),
+        ("memcmp_st", v2::compile_inline_memcmp_stub(false)),
+        ("memcmp_mt", v2::compile_inline_memcmp_stub(true)),
+        ("strcmp_st", v2::compile_inline_strcmp_stub(false)),
+        ("strcmp_mt", v2::compile_inline_strcmp_stub(true)),
+        ("strlen_st", v2::compile_inline_strlen_stub(false)),
+        ("strlen_mt", v2::compile_inline_strlen_stub(true)),
+        ("fabsf", v2::compile_inline_fabs_stub(false)),
+        ("fabs", v2::compile_inline_fabs_stub(true)),
+    ];
+    for (name, code) in &stubs {
+        for (idx, &w) in code.iter().enumerate() {
+            let is_branch = (w & 0x1c00_0000) == 0x1400_0000;
+            let is_store = (w & 0x0a00_0000) == 0x0800_0000 && (w & 0x0040_0000) == 0;
+            let is_sys = (w & 0xffc0_0000) == 0xd500_0000;
+            let is_fp = (w & 0x0e00_0000) == 0x0e00_0000;
+            if !is_branch && !is_store && !is_sys && !is_fp {
+                assert_ne!(
+                    w & 31,
+                    11,
+                    "inline CRT stub `{name}` word {idx} ({w:#010x}) writes x11 (IMG_ANCHOR)!"
+                );
+            }
+        }
+    }
+
+    // Bug 4b: `HEX_V2_TRACE=0` (`trace_fusion: false`) must support v2 ISA extensions (e.g. AES-NI
+    // `aeskeygenassist xmm1, xmm0, 1`) via `fast_preflight` instead of marking them unimplemented!
+    let aes_ka = [0x66, 0x0f, 0x3a, 0xdf, 0xc8, 0x01, 0xc3];
+    let b_aes_notrace = v2::compile_block(
+        0x4000,
+        &aes_ka,
+        CharmConfig {
+            trace_fusion: false,
+            ..st_cfg
+        },
+        false,
+    );
+    assert_eq!(
+        b_aes_notrace.unimplemented_rip, None,
+        "HEX_V2_TRACE=0 must not reject v2 ISA extensions like aeskeygenassist"
+    );
 }

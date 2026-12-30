@@ -915,8 +915,17 @@ fn try_decode_pre_ec_wrapper(
 
 impl Trace {
     pub fn decode(
+        ip: u64,
+        cfg: CharmConfig,
+        read: impl FnMut(u64, &mut [u8]) -> usize,
+    ) -> Self {
+        Self::decode_inner(ip, cfg, false, read)
+    }
+
+    fn decode_inner(
         mut ip: u64,
         cfg: CharmConfig,
+        v2_ext: bool,
         mut read: impl FnMut(u64, &mut [u8]) -> usize,
     ) -> Self {
         let mut trace = Self::default();
@@ -938,15 +947,20 @@ impl Trace {
             trace.blocks += usize::from(new_block);
             trace.labels.insert(ip, trace.insns.len());
             trace.insns.push(i);
-            // Use SPELL as the authority on supported operand combinations.
-            // Never let a rejected instruction kill incoming flags.
-            probe.code.clear();
-            let Ok(end) = probe.lift(&i) else {
-                trace.unsupported = Some(ip);
-                break;
+            // Tier-1 uses SPELL as the authority on supported operand combinations;
+            // RUNE v2 (`v2_ext = true`) also accepts v2 ISA extensions via `fast_preflight`.
+            let ends_block = if v2_ext && let Some(eb) = fast_preflight(&i, cfg.has_crypto) {
+                eb
+            } else {
+                probe.code.clear();
+                let Ok(end) = probe.lift(&i) else {
+                    trace.unsupported = Some(ip);
+                    break;
+                };
+                trace.written = probe.dirty;
+                end.is_some()
             };
-            trace.written = probe.dirty;
-            new_block = end.is_some();
+            new_block = ends_block;
             if new_block && (!cfg.trace_fusion || !(conditional(&i) || i.is_jmp_short_or_near())) {
                 break;
             }
@@ -1027,7 +1041,7 @@ impl Trace {
         mut is_compiled: impl FnMut(u64) -> bool,
     ) {
         if !cfg.trace_fusion || cfg.max_trace_blocks <= 1 {
-            *self = Self::decode(start_ip, cfg, read);
+            *self = Self::decode_inner(start_ip, cfg, true, read);
             return;
         }
         self.clear();

@@ -528,16 +528,16 @@ pub fn compile_inline_strlen_stub(order_memory: bool) -> Vec<u32> {
     a.emit(0xb200_0000 | enc80 | (ZR << 5) | 12); // mov x12, #0x8080...
     let swar = a.pos();
     a.ldr_post(9, 6, 8, 64);
-    a.sub(11, 9, 10); // sub x11, x9, x10
-    a.op(0x8a20_0000, 11, 11, 9); // bic x11, x11, x9
-    a.op(0xea00_0000, ZR, 11, 12); // tst x11, x12
+    a.sub(7, 9, 10); // sub x7, x9, x10 (never clobber x11 = IMG_ANCHOR!)
+    a.op(0x8a20_0000, 7, 7, 9); // bic x7, x7, x9
+    a.op(0xea00_0000, ZR, 7, 12); // tst x7, x12
     a.back(hex_spell::arm64::EQ, swar);
 
-    a.op(0x8a00_0000, 11, 11, 12); // and x11, x11, x12
-    a.emit(0xdac0_016b); // rbit x11, x11
-    a.emit(0xdac0_116b); // clz x11, x11
+    a.op(0x8a00_0000, 7, 7, 12); // and x7, x7, x12
+    a.emit(0xdac0_00e7); // rbit x7, x7
+    a.emit(0xdac0_10e7); // clz x7, x7
     a.sub_imm(6, 6, 8, false, 64, false);
-    a.emit(0x8b4b_0ccc); // add x12, x6, x11, lsr #3
+    a.emit(0x8b47_0ccc); // add x12, x6, x7, lsr #3
     a.sub(8, 12, 0);
     let done_swar = a.b_uncond();
 
