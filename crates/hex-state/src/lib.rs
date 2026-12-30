@@ -552,6 +552,8 @@ pub mod lazy_flags {
     pub const OP_SHR64: u64 = 27;
     pub const OP_SAR32: u64 = 28;
     pub const OP_SAR64: u64 = 29;
+    /// Deferred `UCOMIS`/`COMIS` flags: `lazy_lhs` holds raw ARM64 `NZCV` (`mrs x10, nzcv`).
+    pub const OP_FPCMP: u64 = 30;
 
     #[inline]
     pub const fn encode(kind: u64, width: u32) -> u64 {
@@ -613,6 +615,22 @@ pub mod lazy_flags {
         } else {
             (op, rhs)
         };
+        if op == OP_FPCMP {
+            let n = (lhs >> 31) & 1;
+            let z = (lhs >> 30) & 1;
+            let v = (lhs >> 28) & 1;
+            let mut flags = base_rflags & !rflags::ARITH_MASK;
+            if (n | v) != 0 {
+                flags |= rflags::CF;
+            }
+            if v != 0 {
+                flags |= rflags::PF;
+            }
+            if (z | v) != 0 {
+                flags |= rflags::ZF;
+            }
+            return flags;
+        }
         if (OP_SHL32..=OP_SAR64).contains(&op) {
             let w: u32 = if (op & 1) == 1 { 64 } else { 32 };
             let mask = if w == 64 { u64::MAX } else { 0xffff_ffff };

@@ -1406,3 +1406,168 @@ fn v2_wave3_review_regression_guards() {
         b6b.code
     );
 }
+
+#[test]
+fn v2_wave4_shifts_fpcmp_alu8_and_pf_gpr_loop() {
+    let st_cfg = CharmConfig {
+        dead_flags: true,
+        trace_fusion: true,
+        single_thread: true,
+        escape_tso: true,
+        daz_active: false,
+        fp_exact: false,
+        strict_fp_nan: false,
+        ..CharmConfig::default()
+    };
+
+    // 1. Direct 8/16-bit live-flag immediate shifts (no 61-insn `sub sp, sp, #512` SPELL fallback!).
+    let shl8_live = [0xc0, 0xe0, 0x04, 0xc3]; // shl al, 4; ret
+    let b1 = v2::compile_block(0x1000, &shl8_live, st_cfg, false);
+    assert!(
+        !b1.code.contains(&0xd108_03ff),
+        "8-bit live-flag shl must not fall back to SPELL bit-loop: {:x?}",
+        b1.code
+    );
+    assert!(
+        b1.code.contains(&0xb241_014a),
+        "expected `orr x10, x10, #(1<<63)` lazy-flag override in {:x?}",
+        b1.code
+    );
+
+    //    8-bit dead-flag rotate: `rol al, 3; xor eax, eax; ret` -> direct `orr+lsr`!
+    let rol8_dead = [0xc0, 0xc0, 0x03, 0x31, 0xc0, 0xc3];
+    let b1r = v2::compile_block(0x1000, &rol8_dead, st_cfg, false);
+    assert!(
+        !b1r.code.contains(&0xd108_03ff),
+        "8-bit dead-flag rol must not fall back to SPELL: {:x?}",
+        b1r.code
+    );
+
+    // 2. 3-instruction `OP_FPCMP` lazy flags (`mrs x10, nzcv` = 0xd53b_420a, no `[x17, #136]` RMW!)
+    //    + exact `hex_state::lazy_flags::reconstruct` for all 4 ARM64 `fcmp` NZCV states.
+    let ucomiss_live = [0x0f, 0x2e, 0xc1, 0xc3]; // ucomiss xmm0, xmm1; ret
+    let b2 = v2::compile_block(0x1000, &ucomiss_live, st_cfg, false);
+    assert!(
+        b2.code.contains(&0xd53b_420a),
+        "expected `mrs x10, nzcv` lazy OP_FPCMP in {:x?}",
+        b2.code
+    );
+    assert!(
+        !b2.code.iter().any(|&w| (w & 0xffbf_fc00) == 0xf940_4620),
+        "live ucomiss must not eagerly read [x17, #136]: {:x?}",
+        b2.code
+    );
+    use hex_state::{lazy_flags, rflags};
+    let base = rflags::DEFAULT | rflags::OF | rflags::SF | rflags::AF;
+    assert_eq!(
+        lazy_flags::reconstruct(base, lazy_flags::OP_FPCMP, 1u64 << 31, 0) & rflags::ARITH_MASK,
+        rflags::CF
+    );
+    assert_eq!(
+        lazy_flags::reconstruct(base, lazy_flags::OP_FPCMP, 3u64 << 29, 0) & rflags::ARITH_MASK,
+        rflags::ZF
+    );
+    assert_eq!(
+        lazy_flags::reconstruct(base, lazy_flags::OP_FPCMP, 1u64 << 29, 0) & rflags::ARITH_MASK,
+        0
+    );
+    assert_eq!(
+        lazy_flags::reconstruct(base, lazy_flags::OP_FPCMP, 3u64 << 28, 0) & rflags::ARITH_MASK,
+        rflags::CF | rflags::PF | rflags::ZF
+    );
+
+    // 3. Low-bits `FlagRecipe` preservation across `movzx r8d, r8b` + 2-insn `add r8b, 0xd0; movzx r8d, r8b`!
+    let alu8_movzx = [
+        0x41, 0x80, 0xc0, 0xd0, // add r8b, 0xd0
+        0x45, 0x0f, 0xb6, 0xc0, // movzx r8d, r8b
+        0x0f, 0xb6, 0x07, // movzx eax, byte ptr [rdi] (faults -> needs fault_recipe from add r8b!)
+        0x31, 0xd2, // xor edx, edx (kills flags)
+        0xc3,
+    ];
+    let b3 = v2::compile_block(0x1000, &alu8_movzx, st_cfg, false);
+    assert!(
+        b3.code.contains(&0x1103_4042) && b3.code.contains(&0x1200_1c42),
+        "expected 2-insn `add w2, w2, #208; and w2, w2, #0xff` in {:x?}",
+        b3.code
+    );
+    assert!(
+        b3.flag_recipes
+            .iter()
+            .any(|&(_, r)| r.op == hex_state::FlagOp::Add && r.width == 8 && r.lhs_reg == 8),
+        "expected 8-bit Add fault_recipe preserved across movzx: {:?}",
+        b3.flag_recipes
+    );
+
+    // 4. 8-bit `TEST r8, imm8` + `zero_set`: `xor ecx, ecx; test al, 1; sete cl; xor edx, edx; ret`
+    let zero_set8 = [0x31, 0xc9, 0xa8, 0x01, 0x0f, 0x94, 0xc1, 0x31, 0xd2, 0xc3];
+    let b4 = v2::compile_block(0x1000, &zero_set8, st_cfg, false);
+    assert!(
+        b4.code.contains(&0x7200_011f) && b4.code.contains(&0x1a9f_17e0),
+        "expected `tst w8, #1; cset w0, eq` in {:x?}",
+        b4.code
+    );
+
+    // 5. `movaps xmm14, xmm15; shufps xmm14, xmm15, 0; ret` -> 1 store to `xmm14` (`[x17, #416]`)!
+    let shuf_spilled = [0x45, 0x0f, 0x28, 0xf7, 0x45, 0x0f, 0xc6, 0xf7, 0x00, 0xc3];
+    let b5 = v2::compile_block(0x1000, &shuf_spilled, st_cfg, false);
+    let str_xmm14 = 0x3d80_6a2e; // str q14, [x17, #416]
+    assert_eq!(
+        b5.code.iter().filter(|&&w| w == str_xmm14).count(),
+        1,
+        "movaps+shufps on xmm14/xmm15 must fuse to a single store to xmm14: {:x?}",
+        b5.code
+    );
+
+    // 6. Loop-invariant Page-Span preservation + `PrivateFrameGprLoop` on an inner self-loop (`head > 0`)!
+    //    Setup writes `[rsp+0x20]` & `[rsp+0x30]`, then inner loop performs 6 stack ops across 2 slots
+    //    (`[rsp+0x24]` & `[rsp+0x28]` -> promoted to `x7`, `x9`; zero stack ops in Phase 1!).
+    let mut pf_gpr_code = [
+        0x89, 0x44, 0x24, 0x20, // mov [rsp+0x20], eax (setup)
+        0x89, 0x5c, 0x24, 0x30, // mov [rsp+0x30], ebx (setup)
+        // loop head (offset 8):
+        0x89, 0x44, 0x24, 0x24, // mov [rsp+0x24], eax (mem #1)
+        0x01, 0x5c, 0x24, 0x24, // add [rsp+0x24], ebx (mem #2)
+        0x8b, 0x4c, 0x24, 0x28, // mov ecx, [rsp+0x28] (mem #3)
+        0x01, 0xc1, // add ecx, eax
+        0x89, 0x4c, 0x24, 0x28, // mov [rsp+0x28], ecx (mem #4)
+        0x33, 0x44, 0x24, 0x24, // xor eax, [rsp+0x24] (mem #5)
+        0x8b, 0x5c, 0x24, 0x28, // mov ebx, [rsp+0x28] (mem #6)
+        0xff, 0xca, // dec edx
+        0x75, 0x00, // jne loop_head (offset 8, patched below)
+        0x31, 0xc0, // xor eax, eax (kills flags on exit so loop body has mem_out == 0)
+        0xc3, // ret
+    ];
+    let jne_idx = pf_gpr_code.len() - 4; // index of rel8 byte
+    let back_disp = 8isize - ((jne_idx + 1) as isize);
+    pf_gpr_code[jne_idx] = (back_disp as i8) as u8;
+    let pf_cfg = CharmConfig {
+        max_trace_blocks: 1,
+        ..st_cfg
+    };
+    let b6 = v2::compile_block(0x1000, &pf_gpr_code, pf_cfg, false);
+    let bne_positions: Vec<usize> = b6
+        .code
+        .iter()
+        .enumerate()
+        .filter_map(|(idx, &w)| ((w & 0xff00_001f) == 0x5400_0001).then_some(idx))
+        .collect();
+    assert_eq!(
+        bne_positions.len(),
+        2,
+        "expected Phase-0 + Phase-1 `b.ne` in PrivateFrameGprLoop: {:x?}",
+        b6.code
+    );
+    let p1_bne = bne_positions[1];
+    let p1_target = (p1_bne as isize
+        + ((((b6.code[p1_bne] >> 5) & 0x7ffff) as i32) << 13 >> 13) as isize)
+        as usize;
+    let p1_mem_ops = b6.code[p1_target..p1_bne]
+        .iter()
+        .filter(|&&w| (w & 0x3b80_03e0) == 0x3900_01e0)
+        .count();
+    assert_eq!(
+        p1_mem_ops, 0,
+        "Phase-1 PrivateFrameGprLoop must execute zero stack memory ops: {:x?}",
+        &b6.code[p1_target..=p1_bne]
+    );
+}

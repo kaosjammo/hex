@@ -982,18 +982,7 @@ pub(super) fn emit_recipe_to_lazy(a: &mut Asm, r: hex_state::FlagRecipe) {
             }
         }
         FlagOp::FpCmp => {
-            a.ldr_uimm(T2, 17, off::RFLAGS, 64);
-            a.imm(EA, 0x8d5); // OF|SF|ZF|AF|PF|CF
-            a.op(0x8a200000, T2, T2, EA); // bic x9, x9, x12
-            a.set(T3, LT);
-            a.set(EA, 6); // VS
-            a.or(T2, T2, T3);
-            a.emit(0xaa000800 | (EA << 16) | (T2 << 5) | T2); // orr x9, x9, x12, lsl #2
-            a.set(T3, EQ);
-            a.or(T3, T3, EA);
-            a.emit(0xaa001800 | (T3 << 16) | (T2 << 5) | T2); // orr x9, x9, x10, lsl #6
-            a.str_uimm(T2, 17, off::RFLAGS, 64);
-            emit_clear_lazy(a);
+            emit_store_lazy_fpcmp(a);
         }
         FlagOp::None
         | FlagOp::Inc
@@ -1994,6 +1983,49 @@ pub(super) fn try_fuse_shift_logic(
     })
 }
 
+fn emit_store_lazy_fpcmp(a: &mut Asm) {
+    a.emit(0xd53b_420a); // mrs x10, nzcv
+    a.imm(T2, lazy_flags::OP_FPCMP);
+    a.stp_off(T2, T3, 16, lazy_flags::OP_OFF);
+}
+
+/// Fuse dead-flag 8-bit `ADD/SUB r8, imm8; MOVZX r32/r64, r8` (same full GPR, e.g. `add r8b, 0xd0; movzx r8d, r8b`)
+/// into 2 instructions: `add/sub wd, wd, #imm8; and wd, wd, #0xff` (eliminates `ubfx + mov + add + bfxil + ubfx`).
+pub(super) fn try_fuse_alu8_movzx(a: &mut Asm, i0: &I, i1: &I, mask0: u32, need_nzcv0: bool) -> bool {
+    if mask0 != 0
+        || need_nzcv0
+        || !matches!(i0.mnemonic(), Add | Sub)
+        || i1.mnemonic() != Movzx
+        || i0.has_lock_prefix()
+        || i1.has_lock_prefix()
+        || i0.op0_kind() != OpKind::Register
+        || i1.op0_kind() != OpKind::Register
+        || i1.op1_kind() != OpKind::Register
+        || width(i0, 0) != 8
+        || width(i1, 1) != 8
+        || !matches!(width(i1, 0), 32 | 64)
+        || is_high_byte(i0.op0_register())
+        || i1.op1_register() != i0.op0_register()
+        || i1.op0_register().full_register() != i0.op0_register().full_register()
+    {
+        return false;
+    }
+    let Ok(raw) = i0.try_immediate(1) else {
+        return false;
+    };
+    let imm8 = (raw & 0xff) as u32;
+    let d = gpr(i0.op0_register());
+    if imm8 != 0 {
+        if i0.mnemonic() == Add {
+            a.add_imm(d, d, imm8, false, 32, false);
+        } else {
+            a.sub_imm(d, d, imm8, false, 32, false);
+        }
+    }
+    a.emit(0x1200_1c00 | (d << 5) | d); // and wd, wd, #0xff (zero-extends xd cleanly!)
+    true
+}
+
 /// Emit register-only `CMP A, B` or `TEST A, B` (equal width 32/64) for ALCHEMY predicate fusions,
 /// optionally recording lazy flags BEFORE a following `CSEL`/`CSET` modifies `D`.
 fn emit_pred_cmp_test(a: &mut Asm, q: &I, mask_q: u32) -> Option<bool> {
@@ -2116,6 +2148,30 @@ pub(super) fn try_fuse_zero_set(
         _ => return None,
     };
     let cc = pred_cc(i2, is_cmp)?;
+    // 8-bit `TEST r8, imm8` + `SETE`/`SETNE` fast path (`xor ecx, ecx; test al, 1; sete cl` -> 2/4 insns!).
+    // Restricting to `(imm8 & 0x80) == 0` guarantees `N == 0 == SF(8-bit)` AND `Z == ZF(8-bit)` for all consumers.
+    if !is_cmp
+        && width(i1, 0) == 8
+        && !is_high_byte(i1.op0_register())
+        && matches!(i2.mnemonic(), Sete | Setne)
+        && let Ok(raw) = i1.try_immediate(1)
+    {
+        let imm8 = (raw & 0xff) as u64;
+        if (imm8 & 0x80) == 0
+            && let Some(enc) = hex_spell::arm64::encode_logical_imm(imm8, 32)
+        {
+            let lhs = gpr(i1.op0_register());
+            if mask_q != 0 {
+                a.emit(0x7200_0000 | enc | (lhs << 5) | T3); // ands w10, w_lhs, #imm8
+                emit_store_lazy_logic(a, 8, T3);
+            } else {
+                a.emit(0x7200_0000 | enc | (lhs << 5) | ZR); // tst w_lhs, #imm8
+            }
+            let d = gpr(d_full);
+            a.emit(0x1a9f_07e0 | ((cc ^ 1) << 12) | d); // cset wd, eq/ne
+            return Some(Outcome::set(Nzcv::int(false, false, false)));
+        }
+    }
     let _ = emit_pred_cmp_test(a, i1, mask_q)?;
     let d = gpr(d_full);
     // cset wd, cc == csinc wd, wzr, wzr, invert(cc) — zero-extends xd cleanly!
@@ -2632,6 +2688,26 @@ pub(super) fn try_fuse_simd_pair(
             return true;
         }
         return false;
+    }
+    // 3-address `movaps/movapd/movdqa xmm14/15, s; shufps xmm14/15, s, 0x00/0x55/0xaa/0xff` -> splat + 1 store!
+    if d_opt.is_none()
+        && m1 == Shufps
+        && i1.op1_kind() == OpKind::Register
+        && i1.op1_register() == s_reg
+        && s_reg.is_xmm()
+        && let Ok(imm) = i1.try_immediate(2)
+        && matches!(imm, 0x00 | 0x55 | 0xaa | 0xff)
+    {
+        let idx = (imm as u32) & 3;
+        let imm5 = (idx << 3) | 4;
+        if let Some(s) = xmm_host(s_reg, ctx1.xmm_remap) {
+            a.emit(0x4e00_0400 | (imm5 << 16) | (s << 5) | 14); // dup v14.4s, vs.s[idx]
+        } else {
+            a.vldr_uimm(14, 17, off::xmm(s_reg.number()) + (idx as usize) * 4, 32);
+            a.emit(0x4e04_0400 | (14 << 5) | 14); // dup v14.4s, v14.s[0]
+        }
+        a.vstr_uimm(14, 17, off::xmm(d_num), 128);
+        return true;
     }
     let Some(d) = d_opt else {
         return false;
@@ -4348,6 +4424,17 @@ fn emit_alu(
             && let Ok(imm) = i.try_immediate(1)
         {
             let masked = imm & ((1u64 << w) - 1);
+            if (masked & (1u64 << (w - 1))) == 0
+                && let Some(enc) = encode_logical_imm(masked, 32)
+            {
+                if mask != 0 {
+                    a.emit(0x72000000 | enc | (l << 5) | T3); // ands w10, w_l, #masked
+                    emit_store_lazy_logic(a, w, T3);
+                } else {
+                    a.emit(0x72000000 | enc | (l << 5) | ZR); // tst w_l, #masked
+                }
+                return Outcome::set(Nzcv::int(false, false, false));
+            }
             if mask == 0
                 && let Some(enc) = encode_logical_imm(masked << sh, 32)
             {
@@ -5171,6 +5258,85 @@ fn emit_shift(a: &mut Asm, i: &I, w: u32, mask: u32, live_out: u32, ctx: EmitCtx
                 return Outcome::clobber();
             }
         }
+        // Direct 8/16-bit immediate SHL/SAL/SHR/SAR (`1 <= k < w`) with live flags via
+        // `KIND_LOGIC` + `ovr_en|ovr_cf|ovr_of` bits [63:60] (eliminates 61-insn SPELL bit-loop!).
+        if matches!(w, 8 | 16)
+            && matches!(m, Shl | Sal | Shr | Sar)
+            && let Some(k) = imm_count
+            && k < w
+        {
+            let ord = is_ordered_mem(i, ctx);
+            let mem_dest = i.op0_kind() == OpKind::Memory;
+            let addr = if mem_dest {
+                Some(mem_addr(a, i, w, ctx))
+            } else {
+                None
+            };
+            if k == 0 {
+                if mem_dest {
+                    emit_load(a, T0, addr.unwrap(), w, ord, ctx);
+                    emit_store(a, T0, addr.unwrap(), w, ord, ctx);
+                }
+                return Outcome::keep();
+            }
+            let src = if mem_dest {
+                emit_load(a, T0, addr.unwrap(), w, ord, ctx);
+                T0
+            } else {
+                read_gpr_zext(a, i.op0_register(), w, T0)
+            };
+            // Compute shifted result into `T1` and store memory BEFORE touching `T2`/`T3`
+            // (so `addr` in `ea_extra[1]`=`T2` is never clobbered and write faults preserve prior flags!).
+            match m {
+                Shl | Sal => a.lsl_imm(T1, src, k, 32),
+                Shr => a.lsr_imm(T1, src, k, 32),
+                Sar => {
+                    a.sext_to(T1, src, w, 32);
+                    a.asr_imm(T1, T1, k, 32);
+                }
+                _ => unreachable!(),
+            }
+            if mem_dest {
+                emit_store(a, T1, addr.unwrap(), w, ord, ctx);
+            }
+            let need_of = (mask & F::OF) != 0;
+            let of_reg = match m {
+                Shl | Sal => {
+                    a.bits(T0, src, w - k, 1); // CF
+                    if need_of {
+                        a.bits(T2, T1, w - 1, 1);
+                        a.xor(T2, T2, T0); // OF = CF ^ msb(res)
+                        T2
+                    } else {
+                        ZR
+                    }
+                }
+                Shr => {
+                    if need_of {
+                        a.bits(T2, src, w - 1, 1); // OF = msb(orig)
+                    }
+                    a.bits(T0, src, k - 1, 1); // CF
+                    if need_of { T2 } else { ZR }
+                }
+                Sar => {
+                    a.bits(T0, src, k - 1, 1); // CF
+                    ZR // OF = 0
+                }
+                _ => unreachable!(),
+            };
+            if !mem_dest {
+                write_gpr(a, i.op0_register(), w, T1);
+            }
+            // Pack `KIND_LOGIC(w) | ovr_en(63) | CF(61) | OF(60)` + `lazy_lhs = T1`!
+            a.imm(T3, lazy_flags::encode(lazy_flags::KIND_LOGIC, w));
+            a.emit(0xb241_014a); // orr x10, x10, #(1 << 63)
+            a.insert(T3, T0, 61, 1);
+            if of_reg != ZR {
+                a.insert(T3, of_reg, 60, 1);
+            }
+            a.stp_off(T3, T1, 16, lazy_flags::OP_OFF);
+            return Outcome::keep();
+        }
         // Direct 32/64-bit SHL/SAL/SHR/SAR (BOTH immediate and variable CL!) via Global Lazy Flags!
         if !matches!(w, 32 | 64) || !matches!(m, Shl | Sal | Shr | Sar) {
             return Outcome::UNHANDLED;
@@ -5263,8 +5429,40 @@ fn emit_shift(a: &mut Asm, i: &I, w: u32, mask: u32, live_out: u32, ctx: EmitCtx
         let Some(k) = imm_count else {
             return Outcome::UNHANDLED;
         };
-        if !matches!(m, Shl | Sal | Shr | Sar) {
+        if !matches!(m, Shl | Sal | Shr | Sar | Rol | Ror) {
             return Outcome::UNHANDLED;
+        }
+        if matches!(m, Rol | Ror) {
+            let k_rot = k & (w - 1);
+            let ord = is_ordered_mem(i, ctx);
+            let mem_dest = i.op0_kind() == OpKind::Memory;
+            let addr = if mem_dest {
+                Some(mem_addr(a, i, w, ctx))
+            } else {
+                None
+            };
+            if k_rot == 0 {
+                if mem_dest {
+                    emit_load(a, T0, addr.unwrap(), w, ord, ctx);
+                    emit_store(a, T0, addr.unwrap(), w, ord, ctx);
+                }
+                return Outcome::keep();
+            }
+            let v = if mem_dest {
+                emit_load(a, T0, addr.unwrap(), w, ord, ctx);
+                T0
+            } else {
+                read_gpr_zext(a, i.op0_register(), w, T0)
+            };
+            let ror_k = if m == Rol { w - k_rot } else { k_rot };
+            a.emit(0x2a00_0000 | (v << 16) | (w << 10) | (v << 5) | T0); // orr w6, wv, wv, lsl #w
+            a.lsr_imm(T0, T0, ror_k, 32);
+            if mem_dest {
+                emit_store(a, T0, addr.unwrap(), w, ord, ctx);
+            } else {
+                write_gpr(a, i.op0_register(), w, T0);
+            }
+            return Outcome::keep();
         }
         let ord = is_ordered_mem(i, ctx);
         let mem_dest = i.op0_kind() == OpKind::Memory;
@@ -5959,20 +6157,7 @@ fn emit_simd_fast(
             let fcmp = (if w == 64 { 0x1e602000 } else { 0x1e202000 }) | if signaling { 0x10 } else { 0 };
             a.emit(fcmp | (vb << 16) | (va << 5));
             if mask != 0 {
-                // Pack exact x86 ZF, PF, CF into RFLAGS without modifying NZCV, and clear lazy_op.
-                // On ARM64 fcmp: LT = Less||Unordered (CF), VS = Unordered (PF), EQ|VS = ZF.
-                a.ldr_uimm(T2, 17, off::RFLAGS, 64);
-                a.imm(EA, 0x8d5); // OF|SF|ZF|AF|PF|CF
-                a.op(0x8a200000, T2, T2, EA); // bic x9, x9, x12
-                a.set(T3, LT);
-                a.set(EA, 6); // VS
-                a.or(T2, T2, T3);
-                a.emit(0xaa000800 | (EA << 16) | (T2 << 5) | T2); // orr x9, x9, x12, lsl #2
-                a.set(T3, EQ);
-                a.or(T3, T3, EA);
-                a.emit(0xaa001800 | (T3 << 16) | (T2 << 5) | T2); // orr x9, x9, x10, lsl #6
-                a.str_uimm(T2, 17, off::RFLAGS, 64);
-                emit_clear_lazy(a);
+                emit_store_lazy_fpcmp(a);
             }
             Outcome::set(Nzcv::fp())
         }

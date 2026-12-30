@@ -3491,6 +3491,246 @@ fn analyze_private_frame_loop(
     })
 }
 
+/// General-purpose private-frame scalar GPR stack-slot promotion plan (`head..=tail`):
+/// Promotes up to 4 disjoint 32/64-bit constant `[rsp+D]` stack slots inside a single-entry,
+/// straight-line `!rsp_escaped` self-loop into unused host scratch GPRs (`x7, x9, x12, x6`).
+/// - Phase 0 runs `0..=tail` (proving every `[rsp+D]` slot mapped & writable on iter 0!).
+/// - Phase 1 loads promoted slots once, executes `head..=tail` with pure register ops (0 stack
+///   memory ops in steady state, post-emit verified to never clobber allocated scratch GPRs), and
+///   spills dirty slots back to `[rsp+D]` once on loop exit.
+#[derive(Copy, Clone)]
+struct GprSlot {
+    disp: u16,
+    width: u8,
+    s_reg: u8,
+    dirty: bool,
+}
+
+struct PrivateFrameGprLoop {
+    head: usize,
+    slots: StackVec<GprSlot, 4>,
+    insn_slot: liveness::SmallArr<u8, 64>,
+}
+
+fn analyze_private_frame_gpr_loop(
+    t: &Trace,
+    cfg: CharmConfig,
+    live: Option<&liveness::V2Live>,
+    rsp_escaped: &[bool],
+    publish_alt: &[bool],
+    spec_fp_end: &[Option<SpecFpEnd>],
+) -> Option<PrivateFrameGprLoop> {
+    use iced_x86::{Mnemonic::*, OpKind, Register as R};
+    let live = live?;
+    let n = t.insns.len();
+    if !cfg.escape_tso
+        || cfg.daz_active
+        || t.unsupported.is_some()
+        || n < 6
+        || spec_fp_end.iter().any(|e| e.is_some())
+    {
+        return None;
+    }
+    let tail = n - 1;
+    if !t.insns[tail].is_jcc_short_or_near()
+        || t.insns[tail].condition_code() == iced_x86::ConditionCode::None
+        || t.fall_idx[tail].is_some()
+        || publish_alt[tail]
+        || rsp_escaped[tail]
+        || t.leaf_entry_push[tail].is_some()
+        || t.inlined_ret[tail].is_some()
+        || live.exit_recipes[tail].op != FlagOp::None
+        || live.fall_recipes[tail].op != FlagOp::None
+    {
+        return None;
+    }
+    let head = t.target_idx[tail]?;
+    if head >= tail || tail - head < 5 {
+        return None;
+    }
+    // No branch from before `head` may jump into `(head+1)..=tail`.
+    if (0..head).any(|p| {
+        t.target_idx[p].is_some_and(|d| d > head && d <= tail)
+            || t.fall_idx[p].is_some_and(|d| d > head && d <= tail)
+    }) {
+        return None;
+    }
+    const SCRATCH_POOL: [u8; 4] = [7, 9, 12, 6];
+    let mut slots = StackVec::<GprSlot, 4>::new();
+    let mut insn_slot = liveness::SmallArr::<u8, 64>::filled(0xff, n);
+    let mut mem_ops = 0usize;
+
+    for k in head..tail {
+        let i = &t.insns[k];
+        let m = i.mnemonic();
+        if t.target_idx[k].is_some()
+            || t.fall_idx[k] != Some(k + 1)
+            || publish_alt[k]
+            || rsp_escaped[k]
+            || t.leaf_entry_push[k].is_some()
+            || t.inlined_ret[k].is_some()
+            || i.has_lock_prefix()
+            || i.is_stack_instruction()
+            || i.is_string_instruction()
+            || live.save_t0[k]
+            || (live.mem_out[k] & live.writes[k] as u32) != 0
+            || matches!(
+                m,
+                Call | Ret
+                    | Jmp
+                    | Leave
+                    | Enter
+                    | Syscall
+                    | Sysret
+                    | Int
+                    | Int1
+                    | Int3
+                    | Ud2
+                    | Div
+                    | Idiv
+                    | Xchg
+                    | Xadd
+                    | Cmpxchg
+                    | Cmpxchg8b
+                    | Cmpxchg16b
+                    | Mulx
+                    | Cpuid
+                    | Rdtsc
+                    | Rdtscp
+                    | Xgetbv
+                    | Lahf
+                    | Xlatb
+                    | Ldmxcsr
+                    | Vldmxcsr
+                    | Stmxcsr
+                    | Vstmxcsr
+                    | Fxsave
+                    | Fxsave64
+                    | Fxrstor
+                    | Fxrstor64
+                    | Xsave
+                    | Xsave64
+                    | Xsaveopt
+                    | Xsaveopt64
+                    | Xsavec
+                    | Xsavec64
+                    | Xrstor
+                    | Xrstor64
+                    | Vzeroall
+                    | Vzeroupper
+                    | Pblendvb
+                    | Blendvps
+                    | Blendvpd
+                    | Maskmovq
+                    | Maskmovdqu
+                    | Vmaskmovdqu
+                    | Vmaskmovps
+                    | Vmaskmovpd
+                    | Vpmaskmovd
+                    | Vpmaskmovq
+                    | Vgatherdps
+                    | Vgatherdpd
+                    | Vgatherqps
+                    | Vgatherqpd
+                    | Vpgatherdd
+                    | Vpgatherdq
+                    | Vpgatherqd
+                    | Vpgatherqq
+                    | Pcmpestri
+                    | Pcmpestrm
+                    | Pcmpistri
+                    | Pcmpistrm
+                    | Vpcmpestri
+                    | Vpcmpestrm
+                    | Vpcmpistri
+                    | Vpcmpistrm
+            )
+            || (i.op0_kind() == OpKind::Register
+                && i.op0_register().full_register() == R::RSP
+                && !matches!(m, Cmp | Test | Bt))
+        {
+            return None;
+        }
+        let has_mem = (0..i.op_count()).any(|op| i.op_kind(op) == OpKind::Memory) && m != Lea;
+        if !has_mem {
+            continue;
+        }
+        if i.segment_prefix() != R::None
+            || i.memory_base() != R::RSP
+            || i.memory_index() != R::None
+            || !matches!(m, Mov | Add | Sub | Xor | And | Or)
+            || i.op_count() != 2
+        {
+            return None;
+        }
+        if m != Mov && live.need_nzcv[k] {
+            return None;
+        }
+        let w = hex_spell::width(i, 0);
+        if !matches!(w, 32 | 64) {
+            return None;
+        }
+        let is_store = i.op0_kind() == OpKind::Memory
+            && i.op1_kind() == OpKind::Register
+            && i.op1_register().is_gpr()
+            && i.op1_register().full_register() != R::RSP
+            && hex_spell::width(i, 1) == w;
+        let is_load = i.op0_kind() == OpKind::Register
+            && i.op0_register().is_gpr()
+            && i.op0_register().full_register() != R::RSP
+            && i.op1_kind() == OpKind::Memory;
+        if !is_store && !is_load {
+            return None;
+        }
+        let bytes = (w / 8) as i64;
+        let disp64 = i.memory_displacement64() as i64;
+        if disp64 < 0 || disp64 > 16380 || disp64 % bytes != 0 {
+            return None;
+        }
+        let disp = disp64 as u16;
+        let mut found = None;
+        for (idx, s) in slots.as_slice().iter().enumerate() {
+            let s_lo = s.disp as i64;
+            let s_hi = s_lo + (s.width / 8) as i64;
+            if s_lo == disp64 && s.width == w as u8 {
+                found = Some(idx);
+                break;
+            }
+            if disp64 < s_hi && s_lo < disp64 + bytes {
+                return None; // Partial overlap with another slot
+            }
+        }
+        let slot_idx = if let Some(idx) = found {
+            if is_store {
+                slots.as_mut_slice()[idx].dirty = true;
+            }
+            idx
+        } else {
+            if slots.len() == SCRATCH_POOL.len() {
+                return None;
+            }
+            let idx = slots.len();
+            slots.push(GprSlot {
+                disp,
+                width: w as u8,
+                s_reg: SCRATCH_POOL[idx],
+                dirty: is_store,
+            });
+            idx
+        };
+        insn_slot[k] = slot_idx as u8;
+        mem_ops += 1;
+    }
+    if mem_ops < 6 || slots.len() < 2 {
+        return None;
+    }
+    Some(PrivateFrameGprLoop {
+        head,
+        slots,
+        insn_slot,
+    })
+}
+
 fn find_aes_ctr_2x_loop(t: &Trace, live: Option<&liveness::V2Live>, publish_alt: &[bool]) -> Option<AesCtrLoop> {
     let n = t.insns.len();
     for j in 0..n {
@@ -5279,6 +5519,7 @@ pub fn compile_trace_into_scratch(
     let mut pfl_exit_reloads = StackVec::<(u8, i32), 16>::new();
     let mut pfl_phase1_traps = usize::MAX;
     let mut pfl_phase1_daz = usize::MAX;
+    let mut allow_pf_gpr = true;
     let mut pending_alt_entries = StackVec::<(u64, usize), 8>::new();
     let out_zext = &mut scratch.out_zext;
     let out_nzcv = &mut scratch.out_nzcv;
@@ -5339,8 +5580,22 @@ pub fn compile_trace_into_scratch(
         } else {
             None
         };
-        let loop_peel =
-            live.as_ref().is_some_and(|l| l.loop_peel_len == 1) && aes_2x_loop.is_none() && pfl.is_none();
+        let pf_gpr = if allow_pf_gpr && aes_2x_loop.is_none() && pfl.is_none() {
+            analyze_private_frame_gpr_loop(
+                t,
+                cfg,
+                live.as_ref(),
+                &rsp_escaped,
+                &publish_alt,
+                &spec_fp_end,
+            )
+        } else {
+            None
+        };
+        let loop_peel = live.as_ref().is_some_and(|l| l.loop_peel_len == 1)
+            && aes_2x_loop.is_none()
+            && pfl.is_none()
+            && pf_gpr.is_none();
         let loop_peel_recipe = live
             .as_ref()
             .map_or(hex_state::FlagRecipe::NONE, |l| l.loop_peel_recipe);
@@ -5350,6 +5605,9 @@ pub fn compile_trace_into_scratch(
         let mut aes_2x_done: Option<usize> = None;
         let mut pfl_phase: u8 = 0;
         let mut pfl_steady_head: usize = 0;
+        let mut pf_gpr_load_head: usize = 0;
+        let mut pf_gpr_enter_branches = StackVec::<usize, 4>::new();
+        let mut retry_no_pf_gpr = false;
         let mut pfl_saved_guest_len: usize = 0;
         let mut pfl_saved_guest_ranges: usize = 0;
         let mut pfl_back_branches = StackVec::<usize, 4>::new();
@@ -5358,6 +5616,63 @@ pub fn compile_trace_into_scratch(
         while k < t.insns.len() {
         let i = &t.insns[k];
         if pfl_phase == 1 && pfl.as_ref().is_some_and(|p| p.skip_steady[k]) {
+            t0_mem = None;
+            prev_store = None;
+            k += 1;
+            continue;
+        }
+        if pfl_phase == 1
+            && let Some(ref pg) = pf_gpr
+            && pg.insn_slot[k] != 0xff
+        {
+            let slot = pg.slots.as_slice()[pg.insn_slot[k] as usize];
+            let s_reg = slot.s_reg as u32;
+            let sf = u32::from(slot.width == 64) << 31;
+            let start = a.pos();
+            offsets[k] = start;
+            let m = i.mnemonic();
+            if m == Mov {
+                if i.op0_kind() == OpKind::Memory {
+                    let src = emit::gpr(i.op1_register());
+                    if slot.width == 64 {
+                        a.mov(s_reg, src);
+                    } else {
+                        a.emit(0x2a00_03e0 | (src << 16) | s_reg); // mov ws, wsrc
+                    }
+                } else {
+                    let dst = emit::gpr(i.op0_register());
+                    if slot.width == 64 {
+                        a.mov(dst, s_reg);
+                    } else {
+                        a.emit(0x2a00_03e0 | (s_reg << 16) | dst); // mov wd, ws (zero-ext!)
+                    }
+                    aligned16_mask &= !(1u16 << i.op0_register().full_register().number());
+                    update_zext(&mut zext, i);
+                }
+            } else {
+                let opc = match m {
+                    Add => 0x0b00_0000u32,
+                    Sub => 0x4b00_0000,
+                    Xor => 0x4a00_0000,
+                    And => 0x0a00_0000,
+                    Or => 0x2a00_0000,
+                    _ => unreachable!(),
+                };
+                if i.op0_kind() == OpKind::Memory {
+                    let src = emit::gpr(i.op1_register());
+                    a.op(sf | opc, s_reg, s_reg, src);
+                } else {
+                    let dst = emit::gpr(i.op0_register());
+                    a.op(sf | opc, dst, dst, s_reg);
+                    aligned16_mask &= !(1u16 << i.op0_register().full_register().number());
+                    update_zext(&mut zext, i);
+                }
+                cur_nzcv = None;
+                lazy_clear = false;
+            }
+            if a.pos() != start {
+                insn_map.push(((start * 4) as u32, i.ip(), i.len() as u8));
+            }
             t0_mem = None;
             prev_store = None;
             k += 1;
@@ -5446,7 +5761,8 @@ pub fn compile_trace_into_scratch(
         let cur_prev_store = prev_store.take();
         let next_pfl_skipped = pfl_phase == 1
             && k + 1 < t.insns.len()
-            && pfl.as_ref().is_some_and(|p| p.skip_steady[k + 1]);
+            && (pfl.as_ref().is_some_and(|p| p.skip_steady[k + 1])
+                || pf_gpr.as_ref().is_some_and(|pg| pg.insn_slot[k + 1] != 0xff));
         if let Some(ref lp) = aes_2x_loop
             && k == lp.head
         {
@@ -5785,6 +6101,15 @@ pub fn compile_trace_into_scratch(
                     if pfl.is_some() && j == 0 {
                         if er.op != FlagOp::None {
                             pfl_back_sinks.push((at, er));
+                        } else {
+                            pfl_back_branches.push(at);
+                        }
+                    } else if let Some(ref pg) = pf_gpr
+                        && k + 1 == t.insns.len()
+                        && j == pg.head
+                    {
+                        if pfl_phase == 0 {
+                            pf_gpr_enter_branches.push(at);
                         } else {
                             pfl_back_branches.push(at);
                         }
@@ -6276,6 +6601,15 @@ pub fn compile_trace_into_scratch(
                     } else {
                         pfl_back_branches.push(at);
                     }
+                } else if let Some(ref pg) = pf_gpr
+                    && k + 2 == t.insns.len()
+                    && j == pg.head
+                {
+                    if pfl_phase == 0 {
+                        pf_gpr_enter_branches.push(at);
+                    } else {
+                        pfl_back_branches.push(at);
+                    }
                 } else if er.op != FlagOp::None {
                     internal_sinks.push((at, j, er));
                 } else {
@@ -6522,6 +6856,37 @@ pub fn compile_trace_into_scratch(
                 _ => guest_ranges.push((last.ip(), last.len())),
             }
             fall = Some(last.next_ip());
+        } else if !no_fuse_peel
+            && k + 1 < t.insns.len()
+            && matches!(i.mnemonic(), Add | Sub)
+            && t.insns[k + 1].mnemonic() == Movzx
+            && t.fall_idx[k] == Some(k + 1)
+            && (linear || !joins[k + 1])
+            && !publish_alt[k + 1]
+            && t.leaf_entry_push[k + 1].is_none()
+            && t.inlined_ret[k + 1].is_none()
+            && t.unsupported != Some(t.insns[k + 1].ip())
+            && emit::try_fuse_alu8_movzx(&mut a, i, &t.insns[k + 1], mask, need_nzcv)
+        {
+            if a.pos() != start {
+                insn_map.push(((start * 4) as u32, i.ip(), i.len() as u8));
+            }
+            emitted_map = true;
+            cur_nzcv = None;
+            let next = &t.insns[k + 1];
+            aligned16_mask &= !(1u16 << next.op0_register().full_register().number());
+            update_zext(&mut zext, next);
+            mem_cache.update(i, false, false, false, &zext);
+            mem_cache.update(next, false, false, false, &zext);
+            kill_ea_reg(&mut ea_cache, &mut ea_extra, emit::gpr(next.op0_register()));
+            k += 1;
+            offsets[k] = a.pos();
+            guest_len += next.len();
+            match guest_ranges.last_mut() {
+                Some((ip, n)) if ip.wrapping_add(*n as u64) == next.ip() => *n += next.len(),
+                _ => guest_ranges.push((next.ip(), next.len())),
+            }
+            fall = Some(next.next_ip());
         } else if !no_fuse_peel
             && k + 2 < t.insns.len()
             && i.mnemonic() == Xor
@@ -6903,6 +7268,7 @@ pub fn compile_trace_into_scratch(
             }
             emitted_map = true;
             let next = &t.insns[k + 1];
+            aligned16_mask &= !(1u16 << next.op0_register().full_register().number());
             update_zext(&mut zext, next);
             mem_cache.update(i, false, false, false, &zext);
             mem_cache.update(next, false, false, false, &zext);
@@ -6957,7 +7323,9 @@ pub fn compile_trace_into_scratch(
                 insn_map.push(((start * 4) as u32, i.ip(), i.len() as u8));
             }
             emitted_map = true;
+            cur_nzcv = None;
             let next = &t.insns[k + 1];
+            aligned16_mask &= !(1u16 << next.op0_register().full_register().number());
             update_zext(&mut zext, next);
             mem_cache.update(i, false, false, false, &zext);
             mem_cache.update(next, false, false, false, &zext);
@@ -6992,6 +7360,7 @@ pub fn compile_trace_into_scratch(
             emitted_map = true;
             cur_nzcv = None;
             let next = &t.insns[k + 1];
+            aligned16_mask &= !(1u16 << next.op0_register().full_register().number());
             update_zext(&mut zext, next);
             mem_cache.update(i, false, false, false, &zext);
             mem_cache.update(next, false, false, false, &zext);
@@ -7040,6 +7409,7 @@ pub fn compile_trace_into_scratch(
             emitted_map = true;
             cur_nzcv = None;
             let next = &t.insns[k + 1];
+            aligned16_mask &= !(1u16 << next.op0_register().full_register().number());
             update_zext(&mut zext, next);
             mem_cache.update(i, false, false, false, &zext);
             mem_cache.update(next, false, false, false, &zext);
@@ -7154,6 +7524,7 @@ pub fn compile_trace_into_scratch(
             }
             emitted_map = true;
             let next = &t.insns[k + 1];
+            aligned16_mask &= !(1u16 << next.op0_register().full_register().number());
             update_zext(&mut zext, next);
             mem_cache.update(i, false, false, false, &zext);
             mem_cache.update(next, false, false, false, &zext);
@@ -7660,6 +8031,19 @@ pub fn compile_trace_into_scratch(
                 }
             }
         }
+        if pfl_phase == 1
+            && let Some(ref pg) = pf_gpr
+            && (a.code[start..].iter().any(|&w| {
+                pg.slots
+                    .as_slice()
+                    .iter()
+                    .any(|s| arm64_may_write_gpr(w, s.s_reg as u32))
+            }) || cold_traps.len() > pfl_phase1_traps
+                || cold_daz_exits.len() > pfl_phase1_daz)
+        {
+            retry_no_pf_gpr = true;
+            break;
+        }
         if let Some(next_ip) = fall {
             if t.fall_idx[k] != Some(k + 1) {
                 if let Some(j) = t.fall_idx[k] {
@@ -7681,6 +8065,16 @@ pub fn compile_trace_into_scratch(
                             } else {
                                 a.vldr_uimm(14, 15, disp as usize, 128);
                                 a.vstr_uimm(14, 17, hex_state::offsets::xmm(xn as usize), 128);
+                            }
+                        }
+                    }
+                    if pfl_phase == 1
+                        && let Some(ref pg) = pf_gpr
+                    {
+                        // Spill dirty promoted scalar GPR slots back to `[rsp+disp]` once on exit!
+                        for s in pg.slots.as_slice() {
+                            if s.dirty {
+                                a.str_uimm(s.s_reg as u32, 15, s.disp as usize, s.width as u32);
                             }
                         }
                     }
@@ -7733,6 +8127,35 @@ pub fn compile_trace_into_scratch(
             k = 0;
             continue;
         }
+        if let Some(ref pg) = pf_gpr
+            && pfl_phase == 0
+            && k + 1 == t.insns.len()
+        {
+            pfl_phase = 1;
+            pfl_saved_guest_len = guest_len;
+            pfl_saved_guest_ranges = guest_ranges.len();
+            pfl_phase1_traps = cold_traps.len();
+            pfl_phase1_daz = cold_daz_exits.len();
+            pf_gpr_load_head = a.pos();
+            for s in pg.slots.as_slice() {
+                a.ldr_uimm(s.s_reg as u32, 15, s.disp as usize, s.width as u32);
+            }
+            pfl_steady_head = a.pos();
+            cur_nzcv = None;
+            lazy_clear = false;
+            zext = [0u8; 16];
+            ea_cache = emit::EaCache::None;
+            ea_extra = EA_EXTRA_EMPTY;
+            mem_cache.clear();
+            t0_mem = None;
+            prev_store = None;
+            aligned16_mask = 0;
+            xmm_hi64_zero = hi64_zero_in[pg.head];
+            xmm_hi96_zero = hi96_zero_in[pg.head];
+            xmm_alias = [0xffu8; 16];
+            k = pg.head;
+            continue;
+        }
         if peel_entry_phase && k == 0 {
             peel_skip = Some(a.b_uncond());
             peel_entry_phase = false;
@@ -7764,9 +8187,14 @@ pub fn compile_trace_into_scratch(
             guest_len = pfl_saved_guest_len;
             guest_ranges.truncate(pfl_saved_guest_ranges);
         }
-        if retry_no_remap {
-            xmm_remap = [0xff, 0xff];
-            has_xmm_remap = false;
+        if retry_no_remap || retry_no_pf_gpr {
+            if retry_no_remap {
+                xmm_remap = [0xff, 0xff];
+                has_xmm_remap = false;
+            }
+            if retry_no_pf_gpr {
+                allow_pf_gpr = false;
+            }
             a.code.clear();
             guest_ranges.clear();
             insn_map.clear();
@@ -7803,6 +8231,9 @@ pub fn compile_trace_into_scratch(
             emit::emit_recipe_to_lazy(&mut a, er);
             let b_at = a.b_uncond();
             a.target(b_at, pfl_steady_head);
+        }
+        for &at in pf_gpr_enter_branches.as_slice() {
+            a.target(at, pf_gpr_load_head);
         }
         for &at in pfl_back_branches.as_slice() {
             a.target(at, pfl_steady_head);

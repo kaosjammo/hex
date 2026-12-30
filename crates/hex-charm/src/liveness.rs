@@ -112,6 +112,26 @@ pub(crate) fn analyse(t: &Trace) -> Live {
 }
 
 #[inline(always)]
+/// Like `clobbers_gpr`, but allows same-register `MOVZX`/`MOVSX` that preserves the low `width`
+/// bits of `reg` verbatim (e.g. `add r8b, 0xd0; movzx r8d, r8b` keeps `r8[7:0]` intact for
+/// downstream 8-bit `FlagRecipe` reconstruction).
+fn clobbers_gpr_bits(i: &I, reg: u8, width: u8) -> bool {
+    if width <= 16
+        && matches!(i.mnemonic(), Movzx | Movsx)
+        && i.op0_kind() == OpKind::Register
+        && i.op1_kind() == OpKind::Register
+        && i.op0_register().is_gpr()
+        && i.op1_register().is_gpr()
+        && !is_high_byte(i.op1_register())
+        && i.op0_register().full_register().number() == reg as usize
+        && i.op1_register().full_register().number() == reg as usize
+        && hex_spell::width(i, 1) >= width as u32
+    {
+        return false;
+    }
+    clobbers_gpr(i, reg)
+}
+
 fn clobbers_gpr(i: &I, reg: u8) -> bool {
     let r = reg as usize;
     if i.op0_kind() == OpKind::Register
@@ -147,7 +167,8 @@ fn clobbers_gpr(i: &I, reg: u8) -> bool {
             r,
             hex_state::RAX | hex_state::RBX | hex_state::RCX | hex_state::RDX
         ),
-        Cmpxchg => r == hex_state::RAX,
+        Cmpxchg | Lahf | Xlatb => r == hex_state::RAX,
+        Cmpxchg8b | Cmpxchg16b => matches!(r, hex_state::RAX | hex_state::RDX),
         Loop | Loope | Loopne => r == hex_state::RCX,
         _ => false,
     }
@@ -991,12 +1012,66 @@ pub(crate) fn analyse_v2(
     let mut w_span = [(i64::MAX, i64::MIN); 16];
     let mut gpr_max_u = [u64::MAX; 16];
     let mut aligned16: u16 = 0;
+    let mut span_pinned = SmallArr::<bool, 64>::filled(false, n);
     for (k, i) in t.insns.iter().enumerate() {
         if k > 0 && (t.fall_idx[k - 1] != Some(k) || (!linear && unique_pred[k].is_none())) {
-            r_span = [(i64::MAX, i64::MIN); 16];
-            w_span = [(i64::MAX, i64::MIN); 16];
+            // Preserve proven-valid `r_span`/`w_span`/`aligned16` across a dominated natural loop
+            // header `k` for loop-invariant base GPRs (e.g. constant `RSP` in ChaCha20 `0x2810`),
+            // pinning `clean_entry[k..=max_back] = false` so no alt-entry bypasses `0..k`!
+            let mut preserved_mask: u16 = 0;
+            if !linear && t.fall_idx[k - 1] == Some(k) {
+                let mut max_back = 0usize;
+                for j in k..n {
+                    if t.target_idx[j] == Some(k) || t.fall_idx[j] == Some(k) {
+                        max_back = j;
+                    }
+                }
+                let no_ext_entry = max_back >= k
+                    && !(0..k.saturating_sub(1))
+                        .any(|p| t.target_idx[p] == Some(k) || t.fall_idx[p] == Some(k))
+                    && !(0..k).any(|p| {
+                        t.target_idx[p].is_some_and(|d| d > k && d <= max_back)
+                            || t.fall_idx[p].is_some_and(|d| d > k && d <= max_back)
+                    })
+                    && !(k..=max_back).any(|j| {
+                        matches!(
+                            t.insns[j].mnemonic(),
+                            Call | Syscall | Sysret | Int | Int1 | Int3 | Ud2 | Leave | Enter
+                        )
+                    });
+                if no_ext_entry {
+                    for r in 0..16usize {
+                        let has_span = r_span[r].0 <= r_span[r].1
+                            || w_span[r].0 <= w_span[r].1
+                            || (aligned16 & (1u16 << r)) != 0;
+                        if !has_span {
+                            continue;
+                        }
+                        if may_align_fault
+                            && (r != hex_state::RSP
+                                || rsp_escaped.get(k).copied().unwrap_or(true))
+                        {
+                            continue;
+                        }
+                        if !(k..=max_back).any(|j| clobbers_gpr(&t.insns[j], r as u8)) {
+                            preserved_mask |= 1u16 << r;
+                        }
+                    }
+                    if preserved_mask != 0 {
+                        for p in &mut span_pinned[k..=max_back] {
+                            *p = true;
+                        }
+                    }
+                }
+            }
+            for r in 0..16usize {
+                if (preserved_mask & (1u16 << r)) == 0 {
+                    r_span[r] = (i64::MAX, i64::MIN);
+                    w_span[r] = (i64::MAX, i64::MIN);
+                }
+            }
             gpr_max_u = [u64::MAX; 16];
-            aligned16 = 0;
+            aligned16 &= preserved_mask;
         }
         let w = writes(i);
         writes_arr[k] = w as u16;
@@ -1462,7 +1537,7 @@ pub(crate) fn analyse_v2(
         }
         // Start optimistically with incoming NZCV-free & recipe-free entries; after Pass 2 we
         // also clear any `k` crossed by an active fault/push/exit recipe interval from `< k`.
-        clean_entry[k] = st.nzcv.is_none() && st.recipe.is_none();
+        clean_entry[k] = !span_pinned[k] && st.nzcv.is_none() && st.recipe.is_none();
         cf_known[k] = st.cf_known;
         if t.unsupported == Some(i.ip()) {
             st = FwdState::default();
@@ -1756,8 +1831,8 @@ pub(crate) fn analyse_v2(
             if let Some(r) = fl.recipe
                 && ((r.lhs_reg == hex_state::SCRATCH_T0 && !i.is_jcc_short_or_near())
                     || (r.rhs_reg == hex_state::SCRATCH_T1 && !i.is_jcc_short_or_near())
-                    || (r.lhs_reg < 16 && clobbers_gpr(i, r.lhs_reg))
-                    || (r.rhs_reg < 16 && clobbers_gpr(i, r.rhs_reg)))
+                    || (r.lhs_reg < 16 && clobbers_gpr_bits(i, r.lhs_reg, r.width))
+                    || (r.rhs_reg < 16 && clobbers_gpr_bits(i, r.rhs_reg, r.width)))
             {
                 fl.recipe = None;
                 fl.recipe_prod = NONE_IDX;
@@ -1867,8 +1942,8 @@ pub(crate) fn analyse_v2(
                 && ((r.lhs_reg == hex_state::SCRATCH_T0 && !preserves_t0_in_v2(i))
                     || (r.rhs_reg == hex_state::SCRATCH_T1 && !preserves_t1_after(i))
                     || (uses_cpsr_recipe(r.op) && !keep_nzcv)
-                    || (r.lhs_reg < 16 && clobbers_gpr(i, r.lhs_reg))
-                    || (r.rhs_reg < 16 && clobbers_gpr(i, r.rhs_reg)))
+                    || (r.lhs_reg < 16 && clobbers_gpr_bits(i, r.lhs_reg, r.width))
+                    || (r.rhs_reg < 16 && clobbers_gpr_bits(i, r.rhs_reg, r.width)))
             {
                 st.recipe = None;
                 st.recipe_prod = NONE_IDX;

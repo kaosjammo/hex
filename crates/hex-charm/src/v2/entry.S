@@ -316,6 +316,8 @@ hex_v2_flush_flags:
     cset x10, hs
     b .Llf_pack_arith_cf_loaded
 .Llf_shift:
+    cmp w9, #30
+    b.eq .Llf_fpcmp
     cmp w9, #26
     b.hs .Llf_shr_sar
     cmp w9, #24
@@ -326,6 +328,21 @@ hex_v2_flush_flags:
     eor w9, w10, w12, lsr #31
     ands w12, w12, w12
     b .Llf_pack_shift
+.Llf_fpcmp:
+    ldr x9, [x17, #0x88]
+    mov x12, #0x8d5
+    bic x9, x9, x12
+    ubfx x10, x6, #28, #1
+    ubfx x12, x6, #31, #1
+    orr x12, x12, x10
+    orr x9, x9, x12
+    orr x9, x9, x10, lsl #2
+    ubfx x12, x6, #30, #1
+    orr x12, x12, x10
+    orr x9, x9, x12, lsl #6
+    str x9, [x17, #0x88]
+    ldp x6, x7, [x16, #-0x20]
+    ret
 .Llf_shl64:
     neg x10, x7
     lsr x10, x6, x10
