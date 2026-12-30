@@ -1668,8 +1668,11 @@ fn update_ea_cache(
                         && (disp as usize) % bytes == 0
                         && (disp as usize) / bytes < 4096)
                         || (-256..=255).contains(&disp)));
-            if wrote_ea {
+            let wrote_x12 = emitted.iter().any(|&w| arm64_may_write_gpr(w, 12));
+            if wrote_ea && wrote_x12 {
                 *ea = emit::EaCache::BaseDisp(emit::gpr(i.memory_base()), disp);
+            } else if wrote_x12 {
+                *ea = emit::EaCache::None;
             }
         } else if seg == R::None && i.memory_base().is_gpr64() && i.memory_index().is_gpr64() {
             let disp = i.memory_displacement64() as i64;
@@ -3002,6 +3005,7 @@ fn analyze_private_frame_loop(
     }
     let tail = n - 1;
     if !t.insns[tail].is_jcc_short_or_near()
+        || t.insns[tail].condition_code() == iced_x86::ConditionCode::None
         || t.target_idx[tail] != Some(0)
         || t.fall_idx[tail].is_some()
         || publish_alt[tail]
@@ -3033,14 +3037,47 @@ fn analyze_private_frame_loop(
                     | Syscall
                     | Sysret
                     | Int
+                    | Int1
                     | Int3
+                    | Ud2
                     | Div
                     | Idiv
+                    | Xchg
+                    | Xadd
+                    | Cmpxchg
+                    | Cmpxchg8b
+                    | Cmpxchg16b
+                    | Mulx
+                    | Cpuid
+                    | Rdtsc
+                    | Rdtscp
+                    | Xgetbv
+                    | Lahf
+                    | Xlatb
+                    | Ldmxcsr
+                    | Vldmxcsr
+                    | Stmxcsr
+                    | Vstmxcsr
                     | Pblendvb
                     | Blendvps
                     | Blendvpd
+                    | Maskmovq
                     | Maskmovdqu
                     | Vmaskmovdqu
+                    | Vmaskmovps
+                    | Vmaskmovpd
+                    | Vpmaskmovd
+                    | Vpmaskmovq
+                    | Vgatherdps
+                    | Vgatherdpd
+                    | Vgatherqps
+                    | Vgatherqpd
+                    | Vpgatherdd
+                    | Vpgatherdq
+                    | Vpgatherqd
+                    | Vpgatherqq
+                    | Vzeroall
+                    | Vzeroupper
                     | Fxsave
                     | Fxsave64
                     | Fxrstor
@@ -3080,13 +3117,50 @@ fn analyze_private_frame_loop(
         let has_mem = (0..i.op_count()).any(|op| i.op_kind(op) == OpKind::Memory) && m != Lea;
         if has_mem {
             let writes_mem = i.op0_kind() == OpKind::Memory
-                && !matches!(m, Cmp | Test | Bt | Comiss | Comisd | Ucomiss | Ucomisd);
-            let reads_mem = i.op1_kind() == OpKind::Memory
+                && !matches!(
+                    m,
+                    Cmp | Test
+                        | Bt
+                        | Comiss
+                        | Comisd
+                        | Ucomiss
+                        | Ucomisd
+                        | Vcomiss
+                        | Vcomisd
+                        | Vucomiss
+                        | Vucomisd
+                );
+            let reads_mem = (1..i.op_count()).any(|op| i.op_kind(op) == OpKind::Memory)
                 || (i.op0_kind() == OpKind::Memory
                     && !matches!(
                         m,
-                        Mov | Movaps | Movapd | Movups | Movupd | Movdqa | Movdqu | Movss | Movsd
-                            | Movd | Movq
+                        Mov | Movaps
+                            | Movapd
+                            | Movups
+                            | Movupd
+                            | Movdqa
+                            | Movdqu
+                            | Movss
+                            | Movsd
+                            | Movd
+                            | Movq
+                            | Movntps
+                            | Movntpd
+                            | Movntdq
+                            | Movnti
+                            | Vmovaps
+                            | Vmovapd
+                            | Vmovups
+                            | Vmovupd
+                            | Vmovdqa
+                            | Vmovdqu
+                            | Vmovss
+                            | Vmovsd
+                            | Vmovd
+                            | Vmovq
+                            | Vmovntps
+                            | Vmovntpd
+                            | Vmovntdq
                     ));
             let is_rsp_mem = i.segment_prefix() == R::None && i.memory_base() == R::RSP;
             let sz = i.memory_size().size() as i64;
@@ -3111,7 +3185,27 @@ fn analyze_private_frame_loop(
             } else {
                 None
             };
-            let aligned_req = matches!(m, Movaps | Movapd | Movdqa);
+            let aligned_req = matches!(
+                m,
+                Movaps
+                    | Movapd
+                    | Movdqa
+                    | Movntps
+                    | Movntpd
+                    | Movntdq
+                    | Movntdqa
+                    | Vmovaps
+                    | Vmovapd
+                    | Vmovdqa
+                    | Vmovntps
+                    | Vmovntpd
+                    | Vmovntdq
+                    | Vmovntdqa
+            ) || (sz >= 16
+                && !matches!(
+                    m,
+                    Movups | Movupd | Movdqu | Vmovups | Vmovupd | Vmovdqu | Lddqu | Vlddqu
+                ));
             if writes_mem {
                 let Some((lo, hi)) = interval else {
                     return None;
@@ -3141,14 +3235,31 @@ fn analyze_private_frame_loop(
             }
         }
 
-        // Track XMM uses & 128-bit constant `[rsp+D]` spills/reloads.
+        // Track XMM/YMM/ZMM uses & 128-bit constant `[rsp+D]` spills/reloads.
         let is_xmm16_mov = matches!(m, Movaps | Movapd | Movups | Movupd | Movdqa | Movdqu);
         for op in 0..i.op_count() {
-            if i.op_kind(op) == OpKind::Register && i.op_register(op).is_xmm() {
-                let xn = i.op_register(op).number();
-                xmm_uses[xn] = xmm_uses[xn].saturating_add(1);
-                if op == 0 && !matches!(m, Comiss | Comisd | Ucomiss | Ucomisd) {
-                    xmm_writes[xn] = xmm_writes[xn].saturating_add(1);
+            if i.op_kind(op) == OpKind::Register {
+                let r = i.op_register(op);
+                if r.is_xmm() || r.is_ymm() || r.is_zmm() {
+                    let xn = r.number();
+                    if xn < 16 {
+                        xmm_uses[xn] = xmm_uses[xn].saturating_add(1);
+                        if op == 0
+                            && !matches!(
+                                m,
+                                Comiss
+                                    | Comisd
+                                    | Ucomiss
+                                    | Ucomisd
+                                    | Vcomiss
+                                    | Vcomisd
+                                    | Vucomiss
+                                    | Vucomisd
+                            )
+                        {
+                            xmm_writes[xn] = xmm_writes[xn].saturating_add(1);
+                        }
+                    }
                 }
             }
         }
@@ -3224,10 +3335,23 @@ fn analyze_private_frame_loop(
                         {
                             reg_max[dst].and_then(|v| v.checked_mul(2))
                         }
-                        Shl | Sal => i
-                            .try_immediate(1)
-                            .ok()
-                            .and_then(|c| reg_max[dst].and_then(|v| v.checked_shl((c as u32) & (w - 1)))),
+                        Shl | Sal => i.try_immediate(1).ok().and_then(|c| {
+                            let shift = (c as u32) & (w - 1);
+                            reg_max[dst].and_then(|v| {
+                                if shift == 0 {
+                                    Some(v)
+                                } else if shift < 64 && v.leading_zeros() >= shift {
+                                    let res = v << shift;
+                                    if w == 32 && res > u32::MAX as u64 {
+                                        None
+                                    } else {
+                                        Some(res)
+                                    }
+                                } else {
+                                    None
+                                }
+                            })
+                        }),
                         Shr => i
                             .try_immediate(1)
                             .ok()
@@ -3318,11 +3442,15 @@ fn analyze_private_frame_loop(
         };
         let all_writes_safe = write_intervals.as_slice().iter().all(|&(kw, lo, hi, aligned_req)| {
             skip_steady[kw]
-                || (covered(lo, hi) && (!aligned_req || (proves_rsp_aligned16 && (lo & 15) == 0)))
+                || (covered(lo, hi)
+                    && (!aligned_req
+                        || (proves_rsp_aligned16 && (lo & 15) == 0 && (hi - lo) <= 16)))
         });
         let all_reads_safe = read_intervals.as_slice().iter().all(|&(kr, lo, hi, aligned_req)| {
             skip_steady[kr]
-                || (covered(lo, hi) && (!aligned_req || (proves_rsp_aligned16 && (lo & 15) == 0)))
+                || (covered(lo, hi)
+                    && (!aligned_req
+                        || (proves_rsp_aligned16 && (lo & 15) == 0 && (hi - lo) <= 16)))
         });
         if all_writes_safe && all_reads_safe {
             for &(xn, disp, k_ld) in reload_candidates.as_slice() {
@@ -5128,6 +5256,9 @@ pub fn compile_trace_into_scratch(
     let mut cold_checked_ret = StackVec::<usize, 4>::new();
     let mut cold_fp_deopts = StackVec::<ColdFpDeopt, 8>::new();
     let mut cold_daz_exits = StackVec::<(usize, u64), 4>::new();
+    let mut pfl_exit_reloads = StackVec::<(u8, i32), 16>::new();
+    let mut pfl_phase1_traps = usize::MAX;
+    let mut pfl_phase1_daz = usize::MAX;
     let mut pending_alt_entries = StackVec::<(u64, usize), 8>::new();
     let out_zext = &mut scratch.out_zext;
     let out_nzcv = &mut scratch.out_nzcv;
@@ -6261,34 +6392,31 @@ pub fn compile_trace_into_scratch(
             update_xmm_hi_zero(next, &mut xmm_hi64_zero, &mut xmm_hi96_zero);
             update_xmm_alias(next, &mut xmm_alias);
             mem_cache.update(next, next_priv, false, false, &zext);
-            if i.memory_index() != iced_x86::Register::None
-                || next.memory_index() != iced_x86::Register::None
-            {
-                // Indexed 128-bit LDP/STP Q pairs compute `x12 = base + idx*scale + 0` and encode
-                // `d0` in the pair immediate, so clear `ea_cache` instead of recording `disp`.
+            // `try_fuse_stack_pair` emits direct `LDP`/`STP` (never `mem_addr` `EaCache::BaseDisp`):
+            // invalidate `ea_cache`/`ea_extra` only for clobbered host scratch (`x12`, `x9`) and
+            // modified guest GPRs (`POP`/`LDP`/`PUSH`), never fabricating a stale `EaCache` entry.
+            let pair_emitted = &a.code[start..];
+            if pair_emitted.iter().any(|&w| arm64_may_write_gpr(w, 12)) {
                 ea_cache = emit::EaCache::None;
-                for slot in &mut ea_extra {
+            }
+            for slot in &mut ea_extra {
+                if slot.1.is_some()
+                    && pair_emitted.iter().any(|&w| arm64_may_write_gpr(w, slot.0))
+                {
                     slot.1 = None;
                 }
-            } else {
-                update_ea_cache(
-                    &mut ea_cache,
-                    &mut ea_extra,
-                    i,
-                    false,
-                    use_lrcpc,
-                    cfg.img_anchor,
-                    &a.code[start..],
-                );
-                update_ea_cache(
-                    &mut ea_cache,
-                    &mut ea_extra,
-                    next,
-                    false,
-                    use_lrcpc,
-                    cfg.img_anchor,
-                    &a.code[start..],
-                );
+            }
+            for ins in [i, next] {
+                if ins.op0_kind() == OpKind::Register && ins.op0_register().is_gpr() {
+                    kill_ea_reg(&mut ea_cache, &mut ea_extra, emit::gpr(ins.op0_register()));
+                }
+                if ins.is_stack_instruction() {
+                    kill_ea_reg(
+                        &mut ea_cache,
+                        &mut ea_extra,
+                        emit::gpr(iced_x86::Register::RSP),
+                    );
+                }
             }
             k += 1;
             offsets[k] = a.pos();
@@ -7560,6 +7688,12 @@ pub fn compile_trace_into_scratch(
             pfl_steady_head = a.pos();
             pfl_saved_guest_len = guest_len;
             pfl_saved_guest_ranges = guest_ranges.len();
+            pfl_exit_reloads = StackVec::new();
+            for &entry in p.exit_reloads.as_slice() {
+                pfl_exit_reloads.push(entry);
+            }
+            pfl_phase1_traps = cold_traps.len();
+            pfl_phase1_daz = cold_daz_exits.len();
             cur_nzcv = None;
             lazy_clear = false;
             zext = [0u8; 16];
@@ -7636,6 +7770,9 @@ pub fn compile_trace_into_scratch(
             cold_checked_ret = StackVec::new();
             cold_fp_deopts = StackVec::new();
             cold_daz_exits = StackVec::new();
+            pfl_exit_reloads = StackVec::new();
+            pfl_phase1_traps = usize::MAX;
+            pfl_phase1_daz = usize::MAX;
             pending_alt_entries = StackVec::new();
             guest_len = 0;
             exit_kind = ExitKind::Continue;
@@ -7752,8 +7889,21 @@ pub fn compile_trace_into_scratch(
             cold_exit_cont_branches.push(a.b_uncond());
         }
     }
-    for &(at, next_ip) in cold_daz_exits.as_slice() {
+    for (idx, &(at, next_ip)) in cold_daz_exits.as_slice().iter().enumerate() {
         a.patch(at);
+        if idx >= pfl_phase1_daz {
+            for &(xn, disp) in pfl_exit_reloads.as_slice() {
+                if let Some(v) = emit::xmm_host_num(xn as usize, xmm_remap) {
+                    a.vldr_uimm(v, 15, disp as usize, 128);
+                } else {
+                    a.vldr_uimm(14, 15, disp as usize, 128);
+                    a.vstr_uimm(14, 17, hex_state::offsets::xmm(xn as usize), 128);
+                }
+            }
+            if has_xmm_remap {
+                emit_xmm_remap_exit(&mut a, xmm_remap);
+            }
+        }
         emit::emit_const_anchor(&mut a, 6, next_ip, cfg.img_anchor);
         cold_exit_cont_branches.push(a.b_uncond());
     }
@@ -7865,6 +8015,16 @@ pub fn compile_trace_into_scratch(
     if cold_traps.len() == 1 {
         let (at, ip) = cold_traps[0];
         a.patch(at);
+        if 0 >= pfl_phase1_traps {
+            for &(xn, disp) in pfl_exit_reloads.as_slice() {
+                if let Some(v) = emit::xmm_host_num(xn as usize, xmm_remap) {
+                    a.vldr_uimm(v, 15, disp as usize, 128);
+                } else {
+                    a.vldr_uimm(14, 15, disp as usize, 128);
+                    a.vstr_uimm(14, 17, hex_state::offsets::xmm(xn as usize), 128);
+                }
+            }
+        }
         if has_xmm_remap {
             emit_xmm_remap_exit(&mut a, xmm_remap);
         }
@@ -7874,8 +8034,18 @@ pub fn compile_trace_into_scratch(
         emit_exit_br(&mut a);
     } else if !cold_traps.is_empty() {
         let mut trap_tail_branches = alloc::vec::Vec::with_capacity(cold_traps.len());
-        for &(at, ip) in cold_traps.iter() {
+        for (idx, &(at, ip)) in cold_traps.iter().enumerate() {
             a.patch(at);
+            if idx >= pfl_phase1_traps {
+                for &(xn, disp) in pfl_exit_reloads.as_slice() {
+                    if let Some(v) = emit::xmm_host_num(xn as usize, xmm_remap) {
+                        a.vldr_uimm(v, 15, disp as usize, 128);
+                    } else {
+                        a.vldr_uimm(14, 15, disp as usize, 128);
+                        a.vstr_uimm(14, 17, hex_state::offsets::xmm(xn as usize), 128);
+                    }
+                }
+            }
             emit::emit_const_anchor(&mut a, 6, ip, cfg.img_anchor);
             trap_tail_branches.push(a.b_uncond());
         }
