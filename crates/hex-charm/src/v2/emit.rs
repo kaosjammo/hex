@@ -88,6 +88,7 @@ pub(super) struct EmitCtx {
     pub ea_extra_ok: bool,
     pub lazy_clear: bool,
     pub fwd_rhs_reg: Option<u32>,
+    pub unsigned_cmp_only: bool,
 }
 
 #[derive(Clone, Copy)]
@@ -887,6 +888,54 @@ fn emit_store_lazy_unary(a: &mut Asm, kind: u64, w: u32, lhs: u32) {
     a.stp_off(T2, lhs, 16, lazy_flags::OP_OFF);
 }
 
+/// Store `KIND_INC`/`KIND_DEC` lazy flags with in-place `lazy_op[63:61]` CF override
+/// (`OVR_EN | OVR_CF_ONLY | (cf << 61)`) when `cf_known` or live `cur_nzcv` supplies CF,
+/// eliminating the `[x17, #136]` (`GuestState.rflags`) read-modify-write completely!
+/// Caller guarantees `lhs` is neither `T2` (`x9`) nor `T3` (`x10`).
+fn emit_store_lazy_incdec(
+    a: &mut Asm,
+    kind: u64,
+    w: u32,
+    lhs: u32,
+    need_cf: bool,
+    cf_known: Option<bool>,
+    cur_nzcv: Option<Nzcv>,
+    lazy_clear: bool,
+) {
+    if !need_cf || lazy_clear {
+        emit_store_lazy_unary(a, kind, w, lhs);
+        return;
+    }
+    let enc = lazy_flags::encode(kind, w) as u32;
+    if let Some(cf) = cf_known {
+        a.emit(0xd280_0000 | (enc << 5) | T2); // movz x9, #enc
+        a.emit((if cf { 0xf2fc_0000 } else { 0xf2f8_0000 }) | T2); // movk x9, #0xe000/0xc000, lsl #48
+        a.stp_off(T2, lhs, 16, lazy_flags::OP_OFF);
+    } else if let Some(st) = cur_nzcv
+        && !st.keeps_cf
+        && !st.fp_cmp
+    {
+        a.set(T3, if st.sub { LO } else { HS }); // cset x10, lo/hs
+        a.emit(0xd280_0000 | (enc << 5) | T2); // movz x9, #enc
+        a.emit(0xf2f8_0000 | T2); // movk x9, #0xc000, lsl #48
+        a.emit(0xb343_0000 | (T3 << 5) | T2); // bfi x9, x10, #61, #1
+        a.stp_off(T2, lhs, 16, lazy_flags::OP_OFF);
+    } else {
+        emit_store_lazy_unary(a, kind, w, lhs);
+    }
+}
+
+#[inline]
+fn can_inline_incdec_cf(
+    cf_known: Option<bool>,
+    cur_nzcv: Option<Nzcv>,
+    lazy_clear: bool,
+) -> bool {
+    lazy_clear
+        || cf_known.is_some()
+        || cur_nzcv.is_some_and(|st| !st.keeps_cf && !st.fp_cmp)
+}
+
 /// Sink a `FlagRecipe` into Global Lazy Flags `[sp, #0x190..0x1a8]` in a cold exit stub.
 pub(super) fn emit_recipe_to_lazy(a: &mut Asm, r: hex_state::FlagRecipe) {
     use hex_state::FlagOp;
@@ -938,6 +987,32 @@ pub(super) fn emit_recipe_to_lazy(a: &mut Asm, r: hex_state::FlagRecipe) {
                 let imm = (r.imm as i64 as u64) & (u64::MAX >> (64 - w));
                 emit_store_lazy_binop_imm(a, lazy_flags::KIND_SUB, w, lhs, imm);
             }
+        }
+        FlagOp::CmpImmAdj => {
+            let delta = (r.rhs_reg as i8) as i64;
+            let aw = if w == 64 { 64 } else { 32 };
+            if delta >= 0 {
+                a.sub_imm(T0, lhs, delta as u32, false, aw, false);
+            } else {
+                a.add_imm(T0, lhs, (-delta) as u32, false, aw, false);
+            }
+            let imm = (r.imm as i64 as u64) & (u64::MAX >> (64 - w));
+            emit_store_lazy_binop_imm(a, lazy_flags::KIND_SUB, w, T0, imm);
+        }
+        FlagOp::DecT2Cf | FlagOp::IncT2Cf => {
+            let aw = if w == 64 { 64 } else { 32 };
+            let kind = if r.op == FlagOp::DecT2Cf {
+                a.add_imm(T0, lhs, 1, false, aw, false); // pre-dec lhs = post + 1
+                lazy_flags::KIND_DEC
+            } else {
+                a.sub_imm(T0, lhs, 1, false, aw, false); // pre-inc lhs = post - 1
+                lazy_flags::KIND_INC
+            };
+            let enc = lazy_flags::encode(kind, w) as u32;
+            a.emit(0xd280_0000 | (enc << 5) | T3); // movz x10, #enc
+            a.emit(0xf2f8_0000 | T3); // movk x10, #0xc000, lsl #48 (OVR_EN | OVR_CF_ONLY)
+            a.emit(0xb343_0000 | (T2 << 5) | T3); // bfi x10, x9, #61, #1 (CF = T2[0])
+            a.stp_off(T3, T0, 16, lazy_flags::OP_OFF);
         }
         FlagOp::Add => {
             if r.rhs_reg < 16 || r.rhs_reg == hex_state::SCRATCH_T1 {
@@ -4292,12 +4367,18 @@ fn emit_alu(
         }
         let ord = is_ordered_mem(i, ctx);
         let mem_dest = i.op0_kind() == OpKind::Memory;
-        // Inc/Dec preserve CF from canonical RFLAGS: update bit 0 inline from cf_known/cur_nzcv,
-        // or defer CF-only flush until after memory store when `!need_nzcv` (avoiding full flush_flags!).
+        // Inc/Dec preserve CF from canonical RFLAGS: pack CF directly into `lazy_op[63:61]`
+        // when `cf_known`/`cur_nzcv`/`lazy_clear` can supply it, avoiding `[x17, #136]` RMW!
         let flush_incdec = mask != 0 && matches!(m, Inc | Dec) && (live_out & F::CF) != 0;
-        let defer_mem_cf = flush_incdec && mem_dest && !need_nzcv;
+        let inline_incdec_cf = flush_incdec
+            && if !need_nzcv {
+                can_inline_incdec_cf(cf_known, cur_nzcv, ctx.lazy_clear)
+            } else {
+                !mem_dest && (ctx.lazy_clear || cf_known.is_some())
+            };
+        let defer_mem_cf = flush_incdec && !inline_incdec_cf && mem_dest && !need_nzcv;
         let mut clobbered_nzcv = false;
-        if flush_incdec && !defer_mem_cf {
+        if flush_incdec && !inline_incdec_cf && !defer_mem_cf {
             if mem_dest {
                 emit_flush_lazy(a);
                 clobbered_nzcv = true;
@@ -4440,8 +4521,26 @@ fn emit_alu(
                     Add => emit_store_lazy_binop(a, lazy_flags::KIND_ADD, w, l, r),
                     Sub | Cmp => emit_store_lazy_binop(a, lazy_flags::KIND_SUB, w, l, r),
                     Neg => emit_store_lazy_binop(a, lazy_flags::KIND_SUB, w, ZR, l),
-                    Inc => emit_store_lazy_unary(a, lazy_flags::KIND_INC, w, l),
-                    Dec => emit_store_lazy_unary(a, lazy_flags::KIND_DEC, w, l),
+                    Inc => emit_store_lazy_incdec(
+                        a,
+                        lazy_flags::KIND_INC,
+                        w,
+                        l,
+                        inline_incdec_cf,
+                        cf_known,
+                        cur_nzcv,
+                        ctx.lazy_clear,
+                    ),
+                    Dec => emit_store_lazy_incdec(
+                        a,
+                        lazy_flags::KIND_DEC,
+                        w,
+                        l,
+                        inline_incdec_cf,
+                        cf_known,
+                        cur_nzcv,
+                        ctx.lazy_clear,
+                    ),
                     _ => unreachable!(),
                 }
             }
@@ -4488,6 +4587,38 @@ fn emit_alu(
                 emit_store_lazy_logic(a, w, l);
             }
             return Outcome::set(Nzcv::int(false, false, false));
+        }
+        // Fast 1- or 2-insn 8/16-bit unsigned/equality `CMP` when both operands are already
+        // zero-extended to `w` bits and NO downstream consumer reads `SF` or `OF` (`Z` and `C`
+        // of unshifted 32-bit `subs wzr, w_a, w_b` are bit-identical to `(a << sh) - (b << sh)`!).
+        if m == Cmp && mask == 0 && ctx.unsigned_cmp_only {
+            let lhs_zext = if mem_dest {
+                Some(l)
+            } else if !is_high_byte(i.op0_register()) {
+                let z0 = zext[i.op0_register().full_register().number()];
+                (z0 > 0 && z0 <= w as u8).then_some(gpr(i.op0_register()))
+            } else {
+                None
+            };
+            if let Some(lz) = lhs_zext {
+                if let Ok(imm) = i.try_immediate(1) {
+                    let masked = (imm & ((1u64 << w) - 1)) as u32;
+                    if masked < 4096 {
+                        a.sub_imm(ZR, lz, masked, false, 32, true);
+                        return Outcome::set(Nzcv::int(true, false, false));
+                    }
+                } else if i.op1_kind() == OpKind::Register && !is_high_byte(i.op1_register()) {
+                    let z1 = zext[i.op1_register().full_register().number()];
+                    if z1 > 0 && z1 <= w as u8 {
+                        a.op(0x6b000000, ZR, lz, gpr(i.op1_register()));
+                        return Outcome::set(Nzcv::int(true, false, false));
+                    }
+                } else if i.op1_kind() == OpKind::Memory {
+                    emit_load(a, T1, addr.unwrap(), w, ord, ctx);
+                    a.op(0x6b000000, ZR, lz, T1);
+                    return Outcome::set(Nzcv::int(true, false, false));
+                }
+            }
         }
         a.lsl_imm(T3, l, sh, 32);
         // Compile-time fold `imm << sh` for 8/16-bit CMP/ADD/SUB/AND/OR/XOR/TEST immediate!
@@ -4607,8 +4738,26 @@ fn emit_alu(
                     }
                 }
                 Neg => emit_store_lazy_binop(a, lazy_flags::KIND_SUB, w, ZR, l),
-                Inc => emit_store_lazy_unary(a, lazy_flags::KIND_INC, w, l),
-                Dec => emit_store_lazy_unary(a, lazy_flags::KIND_DEC, w, l),
+                Inc => emit_store_lazy_incdec(
+                    a,
+                    lazy_flags::KIND_INC,
+                    w,
+                    l,
+                    inline_incdec_cf,
+                    cf_known,
+                    None,
+                    ctx.lazy_clear,
+                ),
+                Dec => emit_store_lazy_incdec(
+                    a,
+                    lazy_flags::KIND_DEC,
+                    w,
+                    l,
+                    inline_incdec_cf,
+                    cf_known,
+                    None,
+                    ctx.lazy_clear,
+                ),
                 _ => unreachable!(),
             }
         }
@@ -4666,12 +4815,13 @@ fn emit_alu(
 
     let mem_dest = i.op0_kind() == OpKind::Memory;
     let mem_src = i.op1_kind() == OpKind::Memory;
-    // Inc/Dec preserve CF: update bit 0 inline from cf_known/cur_nzcv, or defer CF-only flush
-    // until after memory store so `INC [mem]`/`DEC [mem]` NEVER calls full `hex_v2_flush_flags`!
+    // Inc/Dec preserve CF: pack CF directly into `lazy_op[63:61]` when `cf_known`/`cur_nzcv`/
+    // `lazy_clear` supplies it (zero `[x17, #136]` RMW!), else defer CF-only flush on mem_dest.
     let flush_incdec = mask != 0 && unit && (live_out & F::CF) != 0;
+    let inline_incdec_cf = flush_incdec && can_inline_incdec_cf(cf_known, cur_nzcv, ctx.lazy_clear);
     let defer_mem_cf = flush_incdec && mem_dest;
     let mut clobbered_nzcv = false;
-    if flush_incdec && !defer_mem_cf {
+    if flush_incdec && !inline_incdec_cf && !defer_mem_cf {
         clobbered_nzcv = emit_update_cf_for_incdec(a, cf_known, cur_nzcv, ctx.lazy_clear);
     }
     let ord = is_ordered_mem(i, ctx);
@@ -4739,7 +4889,7 @@ fn emit_alu(
                 };
                 if mask != 0 && !mem_dest {
                     if unit {
-                        emit_store_lazy_unary(
+                        emit_store_lazy_incdec(
                             a,
                             if m == Inc {
                                 lazy_flags::KIND_INC
@@ -4748,6 +4898,10 @@ fn emit_alu(
                             },
                             w,
                             l,
+                            inline_incdec_cf,
+                            cf_known,
+                            cur_nzcv,
+                            ctx.lazy_clear,
                         );
                     } else {
                         emit_store_lazy_binop_imm(a, kind, w, l, imm);
@@ -4765,7 +4919,25 @@ fn emit_alu(
                     emit_store(a, dest, addr.unwrap(), w, ord, ctx);
                 }
                 if defer_mem_cf {
-                    clobbered_nzcv = emit_update_cf_for_incdec(a, cf_known, cur_nzcv, ctx.lazy_clear);
+                    if inline_incdec_cf {
+                        emit_store_lazy_incdec(
+                            a,
+                            if m == Inc {
+                                lazy_flags::KIND_INC
+                            } else {
+                                lazy_flags::KIND_DEC
+                            },
+                            w,
+                            l,
+                            true,
+                            cf_known,
+                            cur_nzcv,
+                            ctx.lazy_clear,
+                        );
+                    } else {
+                        clobbered_nzcv =
+                            emit_update_cf_for_incdec(a, cf_known, cur_nzcv, ctx.lazy_clear);
+                    }
                     if set {
                         if eff_sub {
                             a.sub_imm(ZR, l, im, sh12, w, true);
@@ -4774,7 +4946,7 @@ fn emit_alu(
                         }
                     }
                 }
-                if mask != 0 && mem_dest {
+                if mask != 0 && mem_dest && !(defer_mem_cf && inline_incdec_cf) {
                     if unit {
                         emit_store_lazy_unary(
                             a,
@@ -6072,26 +6244,54 @@ fn emit_string_fast(a: &mut Asm, i: &I, ctx: EmitCtx) -> Outcome {
         return Outcome::clobber();
     }
 
-    // REP MOVS*: fast 16-byte loop when DF == 0 and no forward overlap < 16 bytes
-    // AND neither rsi nor rdi crosses a 4 KiB page boundary on the 16-byte access.
+    // REP MOVS*: fast 32-byte (`LDP/STP Q14, Q15`) + 16-byte loop when DF == 0,
+    // no forward overlap `< chunk_bytes`, and neither `rsi` nor `rdi` crosses a 4 KiB page!
     let units_per_16 = 16 / unit_bytes;
+    let units_per_32 = units_per_16 * 2;
     a.sub(T1, rdi, rsi);
-    a.imm(T2, 16);
-    a.cmp(T1, T2);
+    a.sub_imm(ZR, T1, 16, false, 64, true);
     let unit_fwd = a.branch(LO); // 0 <= rdi - rsi < 16 (overlapping forward copy!)
 
-    a.imm(T2, units_per_16 as u64);
-    let vec_loop = a.pos();
-    a.cmp(rcx, T2);
-    let tail = a.branch(LO);
-    // Check both rsi and rdi stay within current 4 KiB page (`(addr & 4095) <= 4080`) for 100% SEH precision!
+    a.sub_imm(ZR, T1, 32, false, 64, true);
+    let try_16_overlap = a.branch(LO); // 16 <= rdi - rsi < 32
+    a.imm(EA, 4064);
+    let vec32_loop = a.pos();
+    a.sub_imm(ZR, rcx, units_per_32, false, 64, true);
+    let try_16_rem = a.branch(LO);
+    // Check both `(rsi & 4095) <= 4064` AND `(rdi & 4095) <= 4064` in 1 branch via `CCMP`!
     a.bits(T3, rsi, 0, 12);
     a.bits(T0, rdi, 0, 12);
-    a.imm(EA, 4080);
     a.cmp(T3, EA);
+    a.emit(0xfa40_9002 | (EA << 16) | (T0 << 5)); // ccmp x6, x12, #2, ls
+    let page_step32 = a.branch(HI);
+    a.emit(0xad40_0000 | (15 << 10) | (rsi << 5) | 14); // ldp q14, q15, [rsi]
+    a.emit(0xad00_0000 | (15 << 10) | (rdi << 5) | 14); // stp q14, q15, [rdi]
+    a.add_imm(rsi, rsi, 32, false, 64, false);
+    a.add_imm(rdi, rdi, 32, false, 64, false);
+    a.sub_imm(rcx, rcx, units_per_32, false, 64, false);
+    a.back(14, vec32_loop);
+
+    // Single-unit step across page boundary, then resume 32-byte loop!
+    a.patch(page_step32);
+    a.ldr_uimm(T0, rsi, 0, unit_w);
+    a.str_uimm(T0, rdi, 0, unit_w);
+    a.add_imm(rsi, rsi, unit_bytes, false, 64, false);
+    a.add_imm(rdi, rdi, unit_bytes, false, 64, false);
+    a.sub_imm(rcx, rcx, 1, false, 64, false);
+    a.back(14, vec32_loop);
+
+    a.patch(try_16_overlap);
+    a.patch(try_16_rem);
+    a.imm(EA, 4080);
+    let vec_loop = a.pos();
+    a.sub_imm(ZR, rcx, units_per_16, false, 64, true);
+    let tail = a.branch(LO);
+    // Check both `(rsi & 4095) <= 4080` AND `(rdi & 4095) <= 4080` via `CCMP`!
+    a.bits(T3, rsi, 0, 12);
+    a.bits(T0, rdi, 0, 12);
+    a.cmp(T3, EA);
+    a.emit(0xfa40_9002 | (EA << 16) | (T0 << 5)); // ccmp x6, x12, #2, ls
     let page_step1 = a.branch(HI);
-    a.cmp(T0, EA);
-    let page_step2 = a.branch(HI);
     a.vldr_uimm(14, rsi, 0, 128);
     a.vstr_uimm(14, rdi, 0, 128);
     a.add_imm(rsi, rsi, 16, false, 64, false);
@@ -6099,9 +6299,8 @@ fn emit_string_fast(a: &mut Asm, i: &I, ctx: EmitCtx) -> Outcome {
     a.sub_imm(rcx, rcx, units_per_16, false, 64, false);
     a.back(14, vec_loop);
 
-    // Single-unit step across page boundary, then resume vector loop!
+    // Single-unit step across page boundary, then resume 16-byte loop!
     a.patch(page_step1);
-    a.patch(page_step2);
     a.ldr_uimm(T0, rsi, 0, unit_w);
     a.str_uimm(T0, rdi, 0, unit_w);
     a.add_imm(rsi, rsi, unit_bytes, false, 64, false);

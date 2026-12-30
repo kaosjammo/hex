@@ -241,6 +241,13 @@ pub enum FlagOp {
     Sar = 23,
     /// ARM64 `fcmp` NZCV in `cpsr` -> x86 `UCOMIS`/`COMIS` flags (`CF=N^V`, `PF=V`, `ZF=Z|V`).
     FpCmp = 24,
+    /// `CMP r32/r64, imm` whose `lhs_reg` was subsequently adjusted by `LEA r, [r + delta]`
+    /// with signed `delta` in `-128..=127` stored in `rhs_reg as i8` (`lhs_orig = r - delta`).
+    CmpImmAdj = 25,
+    /// `DEC r32/r64` with post-op result in `lhs_reg` and saved incoming `CF` in host `T2` (`x9[0]`).
+    DecT2Cf = 26,
+    /// `INC r32/r64` with post-op result in `lhs_reg` and saved incoming `CF` in host `T2` (`x9[0]`).
+    IncT2Cf = 27,
 }
 
 /// Sentinel `FlagRecipe::lhs_reg` value indicating host scratch register `T0` (`x6`).
@@ -265,6 +272,13 @@ impl FlagRecipe {
         rhs_reg: 0xff,
         imm: 0,
     };
+
+    /// Whether `self.rhs_reg` encodes a guest/scratch register index (false when repurposed
+    /// for a signed adjustment delta such as `FlagOp::CmpImmAdj`).
+    #[inline]
+    pub const fn uses_rhs_reg(self) -> bool {
+        !matches!(self.op, FlagOp::CmpImmAdj)
+    }
 
     /// Reconstruct exact x86-64 RFLAGS from `base_rflags` and the recovered
     /// guest GPR values at the faulting instruction boundary.
@@ -300,13 +314,29 @@ impl FlagRecipe {
         t1: u64,
         cpsr: u32,
     ) -> u64 {
+        self.reconstruct_with_t0_t1_t2_cpsr(base_rflags, gpr, t0, t1, 0, cpsr)
+    }
+
+    /// Reconstruct exact x86-64 RFLAGS, supplying host scratch `T0` (`x6`),
+    /// `T1` (`x7`), `T2` (`x9`), and ARM64 `Cpsr` (for hardware `NZCV.C` bit 29).
+    pub fn reconstruct_with_t0_t1_t2_cpsr(
+        self,
+        base_rflags: u64,
+        gpr: &[u64; 16],
+        t0: u64,
+        t1: u64,
+        t2: u64,
+        cpsr: u32,
+    ) -> u64 {
         if self.op == FlagOp::None {
             return base_rflags;
         }
         let w = self.width as u32;
         let mask = if w == 64 { u64::MAX } else { (1u64 << w) - 1 };
         let sign_bit = 1u64 << (w - 1);
-        let rhs_val = if self.rhs_reg < 16 {
+        let rhs_val = if !self.uses_rhs_reg() {
+            self.imm as i64 as u64
+        } else if self.rhs_reg < 16 {
             gpr[self.rhs_reg as usize]
         } else if self.rhs_reg == SCRATCH_T1 {
             t1
@@ -422,7 +452,8 @@ impl FlagRecipe {
             | FlagOp::IncCf0
             | FlagOp::IncCf1
             | FlagOp::IncCpsrC
-            | FlagOp::IncCpsrCInv => {
+            | FlagOp::IncCpsrCInv
+            | FlagOp::IncT2Cf => {
                 let b = if self.op == FlagOp::Add { rhs_val } else { 1 };
                 let res = lhs_val;
                 let a = res.wrapping_sub(b) & mask;
@@ -447,6 +478,11 @@ impl FlagRecipe {
                             flags |= rflags::CF;
                         }
                     }
+                    FlagOp::IncT2Cf => {
+                        if (t2 & 1) != 0 {
+                            flags |= rflags::CF;
+                        }
+                    }
                     _ => {
                         if res < a {
                             flags |= rflags::CF;
@@ -460,14 +496,22 @@ impl FlagRecipe {
             | FlagOp::DecCf1
             | FlagOp::DecCpsrC
             | FlagOp::DecCpsrCInv
-            | FlagOp::Cmp => {
+            | FlagOp::DecT2Cf
+            | FlagOp::Cmp
+            | FlagOp::CmpImmAdj => {
                 let (a, b, res) = match self.op {
                     FlagOp::Cmp => (lhs_val, rhs_val, lhs_val.wrapping_sub(rhs_val) & mask),
+                    FlagOp::CmpImmAdj => {
+                        let delta = (self.rhs_reg as i8) as i64 as u64;
+                        let orig = lhs_val.wrapping_sub(delta) & mask;
+                        (orig, rhs_val, orig.wrapping_sub(rhs_val) & mask)
+                    }
                     FlagOp::Dec
                     | FlagOp::DecCf0
                     | FlagOp::DecCf1
                     | FlagOp::DecCpsrC
-                    | FlagOp::DecCpsrCInv => {
+                    | FlagOp::DecCpsrCInv
+                    | FlagOp::DecT2Cf => {
                         let res = lhs_val;
                         (res.wrapping_add(1) & mask, 1, res)
                     }
@@ -494,6 +538,11 @@ impl FlagRecipe {
                     }
                     FlagOp::DecCpsrCInv => {
                         if ((cpsr >> 29) & 1) == 0 {
+                            flags |= rflags::CF;
+                        }
+                    }
+                    FlagOp::DecT2Cf => {
+                        if (t2 & 1) != 0 {
                             flags |= rflags::CF;
                         }
                     }

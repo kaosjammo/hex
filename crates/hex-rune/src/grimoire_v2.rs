@@ -25,7 +25,7 @@ use hex_state::{FlagOp, FlagRecipe};
 pub const MAGIC: [u8; 8] = *b"HEXGRIM2";
 pub const FORMAT_VERSION: u32 = 1;
 /// Bump whenever RUNE v2 codegen, register mapping, or ABI layout changes.
-pub const CODEGEN_REV: u32 = 27;
+pub const CODEGEN_REV: u32 = 28;
 pub const HEADER_SIZE: usize = 88;
 pub const DIR_ENTRY_SIZE: usize = 16;
 pub const TRACE_HDR_SIZE: usize = 24;
@@ -212,6 +212,9 @@ fn flag_op_from_u8(v: u8) -> Option<FlagOp> {
         22 => Some(FlagOp::Shr),
         23 => Some(FlagOp::Sar),
         24 => Some(FlagOp::FpCmp),
+        25 => Some(FlagOp::CmpImmAdj),
+        26 => Some(FlagOp::DecT2Cf),
+        27 => Some(FlagOp::IncT2Cf),
         _ => None,
     }
 }
@@ -1903,6 +1906,9 @@ mod tests {
             FlagOp::Shr,
             FlagOp::Sar,
             FlagOp::FpCmp,
+            FlagOp::CmpImmAdj,
+            FlagOp::DecT2Cf,
+            FlagOp::IncT2Cf,
         ];
         for (i, &op) in ops.iter().enumerate() {
             assert_eq!(op as u8, i as u8);

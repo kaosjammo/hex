@@ -2220,3 +2220,276 @@ fn v2_wave5_review_regression_guards() {
         "HEX_V2_TRACE=0 must not reject v2 ISA extensions like aeskeygenassist"
     );
 }
+
+#[test]
+fn wave6_optimizations_and_soundness_guards() {
+    let st_cfg = CharmConfig {
+        single_thread: true,
+        strict_fp_nan: false,
+        daz_active: false,
+        ..CharmConfig::default()
+    };
+    let mt_cfg = CharmConfig {
+        single_thread: false,
+        strict_fp_nan: false,
+        daz_active: false,
+        ..CharmConfig::default()
+    };
+
+    // 1. 1-EOR uniform IBC hash (`rip ^ (rip >> 11)`):
+    assert_eq!(v2::index(0x14000_2a29), ((0x14000_2a29u64 ^ (0x14000_2a29u64 >> 11)) & 0x7ff) as usize);
+    let jmp_rcx = [0xff, 0xe1]; // jmp rcx
+    let b_ibc = v2::compile_block(0x4000, &jmp_rcx, st_cfg, true);
+    assert!(
+        b_ibc.code.contains(&0xca40_2c09),
+        "expected 1-EOR IBC hash `eor x9, x0, x0, lsr #11` (0xca402c09), got {:08x?}",
+        b_ibc.code
+    );
+    assert!(
+        !b_ibc.code.iter().any(|&w| (w & 0xffe0_ffff) == 0xca40_3d29),
+        "old 2-EOR `lsr #15` IBC hash must not be emitted"
+    );
+
+    // 2. 32-byte REP MOVSB (`ldp/stp q14, q15` non-post-index + `ccmp` page guard):
+    let rep_movsb = [0xf3, 0xa4, 0xc3]; // rep movsb; ret
+    let b_movs = v2::compile_block(0x4000, &rep_movsb, st_cfg, false);
+    assert!(
+        b_movs.code.contains(&0xad40_3f2e) && b_movs.code.contains(&0xad00_3f4e),
+        "expected non-post-index 32-byte `ldp/stp q14, q15` in REP MOVSB"
+    );
+    assert!(
+        b_movs.code.contains(&0xfa4c_90c2),
+        "expected `ccmp x6, x12, #2, ls` combined page guard in REP MOVSB"
+    );
+    assert!(
+        !b_movs.code.contains(&0xacc1_3f2e),
+        "must not emit post-index `ldp q14, q15, [x25], #32` (unsafe on write fault!)"
+    );
+
+    // 3. In-place `lazy_op[63:61]` CF override for INC/DEC (zero `[x17, #136]` RMW):
+    // xor ebx, ebx (CF=0); inc eax; ret
+    let inc_known_cf = [0x31, 0xdb, 0xff, 0xc0, 0xc3];
+    let b_inc = v2::compile_block(0x4000, &inc_known_cf, st_cfg, false);
+    assert!(
+        b_inc.code.contains(&0xf2f8_0009),
+        "expected in-place `movk x9, #0xc000, lsl #48` CF=0 override on INC, got {:08x?}",
+        b_inc.code
+    );
+    // Must NOT load/store GuestState.rflags (`[x17, #136]`: ldr=0xf940462*, str=0xf900462*).
+    assert!(
+        !b_inc.code.iter().any(|&w| (w & 0xffbf_ffe0) == 0xf900_4620),
+        "in-place INC CF override must not RMW [x17, #136], got {:08x?}",
+        b_inc.code
+    );
+    let op_inc_cf0 = hex_state::lazy_flags::encode(hex_state::lazy_flags::KIND_INC, 32) | (0xc000u64 << 48);
+    let op_inc_cf1 = hex_state::lazy_flags::encode(hex_state::lazy_flags::KIND_INC, 32) | (0xe000u64 << 48);
+    assert_eq!(hex_state::lazy_flags::reconstruct(1, op_inc_cf0, 0xffff_ffff, 0) & hex_state::rflags::CF, 0);
+    assert_eq!(hex_state::lazy_flags::reconstruct(0, op_inc_cf1, 0xffff_ffff, 0) & hex_state::rflags::CF, hex_state::rflags::CF);
+
+    // 4. `FlagOp::CmpImmAdj` across `LEA r, [r + 4]` (LZ4-style loop) + out-of-range negative guard:
+    // 0: mov ecx, [rsi+r13]       (42 8b 0c 2e)
+    // 4: cmp ecx, [r15]           (41 3b 0f)
+    // 7: jne +0x20                (75 20)
+    // 9: add r15, 4               (49 83 c7 04)
+    // d: cmp r13, 0xfff3          (49 81 fd f3 ff 00 00)
+    // 14: lea r13, [r13 + 4]      (4d 8d 6d 04)
+    // 18: jle -0x1a (0)           (7e e6)
+    // 1a: ret                     (c3)
+    let lz4_loop = [
+        0x42, 0x8b, 0x0c, 0x2e,
+        0x41, 0x3b, 0x0f,
+        0x75, 0x20,
+        0x49, 0x83, 0xc7, 0x04,
+        0x49, 0x81, 0xfd, 0xf3, 0xff, 0x00, 0x00,
+        0x4d, 0x8d, 0x6d, 0x04,
+        0x7e, 0xe6,
+        0xc3,
+    ];
+    let b_lz4 = v2::compile_block(0x4000, &lz4_loop, st_cfg, false);
+    assert!(
+        b_lz4.flag_recipes.iter().any(|&(_, r)| {
+            r.op == hex_state::FlagOp::CmpImmAdj
+                && r.lhs_reg == hex_state::R13 as u8
+                && r.rhs_reg == 4
+                && r.imm == 0xfff3
+        }),
+        "expected CmpImmAdj(+4) fault recipe on peeled LZ4-style reentry, got {:?}",
+        b_lz4.flag_recipes
+    );
+    // Verify `CmpImmAdj` reconstructs exact flags from post-LEA R13:
+    let rec_adj = hex_state::FlagRecipe {
+        op: hex_state::FlagOp::CmpImmAdj,
+        width: 64,
+        lhs_reg: hex_state::R13 as u8,
+        rhs_reg: 4,
+        imm: 0xfff3,
+    };
+    let mut gpr = [0u64; 16];
+    gpr[hex_state::R13] = 0xfff7; // pre-LEA was 0xfff3 -> equal -> ZF=1, CF=0!
+    let f_eq = rec_adj.reconstruct(0, &gpr);
+    assert_ne!(f_eq & hex_state::rflags::ZF, 0);
+    assert_eq!(f_eq & hex_state::rflags::CF, 0);
+    gpr[hex_state::R13] = 0xfff6; // pre-LEA was 0xfff2 < 0xfff3 -> CF=1, SF=1!
+    let f_lt = rec_adj.reconstruct(0, &gpr);
+    assert_eq!(f_lt & hex_state::rflags::ZF, 0);
+    assert_ne!(f_lt & hex_state::rflags::CF, 0);
+    assert_ne!(f_lt & hex_state::rflags::SF, 0);
+    // Negative guard: `lea r13, [r13 + 0x200]` (out of i8 range) must NOT produce CmpImmAdj!
+    let lz4_big_lea = [
+        0x42, 0x8b, 0x0c, 0x2e,
+        0x41, 0x3b, 0x0f,
+        0x75, 0x20,
+        0x49, 0x83, 0xc7, 0x04,
+        0x49, 0x81, 0xfd, 0xf3, 0xff, 0x00, 0x00,
+        0x4d, 0x8d, 0xad, 0x00, 0x02, 0x00, 0x00, // lea r13, [r13 + 0x200]
+        0x7e, 0xe3,
+        0xc3,
+    ];
+    let b_lz4_big = v2::compile_block(0x4000, &lz4_big_lea, st_cfg, false);
+    assert!(
+        !b_lz4_big.flag_recipes.iter().any(|&(_, r)| r.op == hex_state::FlagOp::CmpImmAdj),
+        "out-of-range LEA disp +0x200 must not produce CmpImmAdj"
+    );
+
+    // 5. Deferred-CF `DecT2Cf` loop (JSON B-tree style) + `reconstruct_with_t0_t1_t2_cpsr`:
+    // 0: lea r9d, [rax - 1]        (44 8d 48 ff)
+    // 4: cmp edx, [rcx + r9*4 + 8] (42 3b 54 89 08)
+    // 9: jge +0x20                 (7d 20)
+    // b: dec eax                   (ff c8)
+    // d: jg -0xf (0)               (7f f1)
+    // f: mov eax, [rcx]            (8b 01)  ; faulting fallthrough keeps flags live!
+    // 11: ret                      (c3)
+    let json_loop = [
+        0x44, 0x8d, 0x48, 0xff,
+        0x42, 0x3b, 0x54, 0x89, 0x08,
+        0x7d, 0x20,
+        0xff, 0xc8,
+        0x7f, 0xf1,
+        0x8b, 0x01,
+        0xc3,
+    ];
+    let b_json = v2::compile_block(0x4000, &json_loop, st_cfg, false);
+    assert!(
+        b_json.flag_recipes.iter().any(|&(_, r)| {
+            r.op == hex_state::FlagOp::DecT2Cf && r.lhs_reg == hex_state::RAX as u8 && r.width == 32
+        }),
+        "expected DecT2Cf fault recipe on peeled JSON-style loop, got {:?}",
+        b_json.flag_recipes
+    );
+    assert!(
+        b_json.code.contains(&0xb343_012a),
+        "expected `bfi x10, x9, #61, #1` sunk onto loop exit fallthrough"
+    );
+    let rec_dec = hex_state::FlagRecipe {
+        op: hex_state::FlagOp::DecT2Cf,
+        width: 32,
+        lhs_reg: hex_state::RAX as u8,
+        rhs_reg: 0xff,
+        imm: 0,
+    };
+    gpr[hex_state::RAX] = 0; // pre-dec was 1 -> ZF=1, CF comes from t2[0]!
+    let d_cf0 = rec_dec.reconstruct_with_t0_t1_t2_cpsr(hex_state::rflags::CF, &gpr, 0, 0, 0, 0);
+    let d_cf1 = rec_dec.reconstruct_with_t0_t1_t2_cpsr(0, &gpr, 0, 0, 1, 0);
+    assert_ne!(d_cf0 & hex_state::rflags::ZF, 0);
+    assert_eq!(d_cf0 & hex_state::rflags::CF, 0);
+    assert_ne!(d_cf1 & hex_state::rflags::CF, 0);
+
+    // 6. 8/16-bit zero-extended unsigned/equality CMP vs signed CMP negative guard:
+    // movzx ecx, word [rdi]; movzx eax, word [rsi]; cmp cx, ax; cmovb ax, cx; xor edx, edx; ret
+    let cmp16_unsigned = [
+        0x0f, 0xb7, 0x0f,
+        0x0f, 0xb7, 0x06,
+        0x66, 0x39, 0xc1,
+        0x66, 0x0f, 0x42, 0xc1,
+        0x31, 0xd2,
+        0xc3,
+    ];
+    let b_u16 = v2::compile_block(0x4000, &cmp16_unsigned, st_cfg, false);
+    // Single `subs wzr, w0, w8` = 0x6b08_001f (no `lsl w*, #16` = 0x5310_3c**)!
+    assert!(
+        b_u16.code.contains(&0x6b08_001f),
+        "expected unshifted `cmp w0, w8` for unsigned 16-bit zext CMP, got {:08x?}",
+        b_u16.code
+    );
+    assert!(
+        !b_u16.code.iter().any(|&w| (w & 0xffff_fc00) == 0x5310_3c00),
+        "unsigned 16-bit zext CMP must not emit `lsl w*, #16`, got {:08x?}",
+        b_u16.code
+    );
+    // Negative guard: signed `cmovl ax, cx` (0f 4c) MUST still emit `lsl w*, #16`!
+    let cmp16_signed = [
+        0x0f, 0xb7, 0x0f,
+        0x0f, 0xb7, 0x06,
+        0x66, 0x39, 0xc1,
+        0x66, 0x0f, 0x4c, 0xc1,
+        0x31, 0xd2,
+        0xc3,
+    ];
+    let b_s16 = v2::compile_block(0x4000, &cmp16_signed, st_cfg, false);
+    assert!(
+        b_s16.code.iter().any(|&w| (w & 0xffff_fc00) == 0x5310_3c00),
+        "signed 16-bit CMP (`cmovl`) MUST preserve `lsl w*, #16` for exact SF/OF!"
+    );
+
+    // 7. General-purpose `Fp64AxpyLoop` NEON `f64x2` vectorization (ZERO FMA) + negative guards:
+    // 0: movsd xmm1, [r10 + rdi*8 - 0x10]   (f2 41 0f 10 4c fa f0)
+    // 7: mulsd xmm1, xmm0                   (f2 0f 59 c8)
+    // b: addsd xmm1, [rcx + rdi*8 - 0x10]   (f2 0f 58 4c f9 f0)
+    // 11: movsd [rcx + rdi*8 - 0x10], xmm1  (f2 0f 11 4c f9 f0)
+    // 17: movsd xmm1, [r10 + rdi*8 - 8]     (f2 41 0f 10 4c fa f8)
+    // 1e: mulsd xmm1, xmm0                  (f2 0f 59 c8)
+    // 22: addsd xmm1, [rcx + rdi*8 - 8]     (f2 0f 58 4c f9 f8)
+    // 28: movsd [rcx + rdi*8 - 8], xmm1     (f2 0f 11 4c f9 f8)
+    // 2e: movsd xmm1, [r10 + rdi*8]         (f2 41 0f 10 0c fa)
+    // 34: mulsd xmm1, xmm0                  (f2 0f 59 c8)
+    // 38: addsd xmm1, [rcx + rdi*8]         (f2 0f 58 0c f9)
+    // 3d: movsd [rcx + rdi*8], xmm1         (f2 0f 11 0c f9)
+    // 42: add rdi, 3                        (48 83 c7 03)
+    // 46: cmp rdi, 0xc0                     (48 81 ff c0 00 00 00)
+    // 4d: jne -0x4f (0)                     (75 b1)
+    // 4f: ret                               (c3)
+    let axpy_loop = [
+        0xf2, 0x41, 0x0f, 0x10, 0x4c, 0xfa, 0xf0,
+        0xf2, 0x0f, 0x59, 0xc8,
+        0xf2, 0x0f, 0x58, 0x4c, 0xf9, 0xf0,
+        0xf2, 0x0f, 0x11, 0x4c, 0xf9, 0xf0,
+        0xf2, 0x41, 0x0f, 0x10, 0x4c, 0xfa, 0xf8,
+        0xf2, 0x0f, 0x59, 0xc8,
+        0xf2, 0x0f, 0x58, 0x4c, 0xf9, 0xf8,
+        0xf2, 0x0f, 0x11, 0x4c, 0xf9, 0xf8,
+        0xf2, 0x41, 0x0f, 0x10, 0x0c, 0xfa,
+        0xf2, 0x0f, 0x59, 0xc8,
+        0xf2, 0x0f, 0x58, 0x0c, 0xf9,
+        0xf2, 0x0f, 0x11, 0x0c, 0xf9,
+        0x48, 0x83, 0xc7, 0x03,
+        0x48, 0x81, 0xff, 0xc0, 0x00, 0x00, 0x00,
+        0x75, 0xb1,
+        0xc3,
+    ];
+    let b_axpy = v2::compile_block(0x4000, &axpy_loop, st_cfg, false);
+    assert!(
+        b_axpy.code.contains(&0x4fc0_91ce) && b_axpy.code.contains(&0x4e6f_d5ce),
+        "expected separate `fmul v14.2d, v14.2d, v0.d[0]` + `fadd v14.2d, v14.2d, v15.2d` in ST Fp64AxpyLoop"
+    );
+    assert!(
+        b_axpy.code.contains(&0x5e18_0421),
+        "expected `mov d1, v1.d[1]` exact 128-bit scalar restore after Fp64AxpyLoop"
+    );
+    // Must NEVER emit fused FMLA (0x4e6*_cc** / 0x4fc*_1***)!
+    assert!(
+        !b_axpy.code.iter().any(|&w| (w & 0xff20_fc00) == 0x4e20_cc00 || (w & 0xff80_f400) == 0x4f80_1000),
+        "Fp64AxpyLoop must NEVER emit fused FMLA (breaks IEEE-754 double rounding!)"
+    );
+    // Negative guards: MT, strict_fp_nan, and daz_active must all disable Fp64AxpyLoop!
+    for (label, cfg) in [
+        ("MT", mt_cfg),
+        ("strict_fp_nan", CharmConfig { strict_fp_nan: true, ..st_cfg }),
+        ("daz_active", CharmConfig { daz_active: true, ..st_cfg }),
+    ] {
+        let b_neg = v2::compile_block(0x4000, &axpy_loop, cfg, false);
+        assert!(
+            !b_neg.code.contains(&0x4fc0_91ce),
+            "Fp64AxpyLoop must NOT fire under {label}"
+        );
+    }
+}

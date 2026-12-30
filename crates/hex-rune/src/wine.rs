@@ -198,12 +198,14 @@ unsafe extern "system" fn ResetToConsistentState(rec: *mut u8, guest: *mut u8, h
             if recipe.op != hex_state::FlagOp::None {
                 let host_x6 = host.add(8 + 8 * 6).cast::<u64>().read_unaligned();
                 let host_x7 = host.add(8 + 8 * 7).cast::<u64>().read_unaligned();
+                let host_x9 = host.add(8 + 8 * 9).cast::<u64>().read_unaligned();
                 let host_cpsr = host.add(4).cast::<u32>().read_unaligned();
-                flags = recipe.reconstruct_with_t0_t1_cpsr(
+                flags = recipe.reconstruct_with_t0_t1_t2_cpsr(
                     flags,
                     &recovered_gpr,
                     host_x6,
                     host_x7,
+                    host_x9,
                     host_cpsr,
                 );
                 guest.add(0x44).cast::<u32>().write_unaligned(flags as u32);
