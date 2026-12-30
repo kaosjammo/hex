@@ -605,12 +605,16 @@ pub fn compile_inline_lroundf_stub(target_f: u64, entry_thunk: u64) -> Vec<u32> 
     a.stur(ZR, 16, hex_state::lazy_flags::OP_OFF, 64);
     a.emit(0x1e26_400e); // frinta s14, s0
     a.emit(0x1e38_01c8); // fcvtzs w8, s14 (guest EAX = w8)
+    a.emit(0x4a88_7d09); // eor w9, w8, w8, asr #31 (0x7fff_ffff iff i32::MIN or i32::MAX)
+    a.add_imm(ZR, 9, 1, false, 32, true); // adds wzr, w9, #1 (V=1 iff saturated/NaN/Inf/2^31)
+    let slow1 = a.branch(6); // b.vs fallback
     a.emit(0x1e22_010f); // scvtf s15, w8
     a.emit(0x1e2f_21c0); // fcmp s14, s15
-    let slow = a.branch(hex_spell::arm64::NE);
+    let slow2 = a.branch(hex_spell::arm64::NE);
     a.ldr_post(6, 15, 8, 64);
     a.emit(0xd65f_03c0);
-    a.patch(slow);
+    a.patch(slow1);
+    a.patch(slow2);
     emit_ec_stub_body(&mut a, target_f, entry_thunk);
     a.code
 }
@@ -1302,7 +1306,9 @@ fn arm64_may_write_gpr(word: u32, reg: u32) -> bool {
                 return false;
             }
             if (word & 0x1f00_0000) == 0x0e00_0000 || (word & 0x1f00_0000) == 0x0f00_0000 {
-                return (word & 0x3fe0_fc00) == 0x0e00_3c00 && (word & 31) == reg;
+                return ((word & 0x3fe0_fc00) == 0x0e00_3c00
+                    || (word & 0x3fe0_fc00) == 0x0e00_2c00)
+                    && (word & 31) == reg;
             }
             true
         }
@@ -1315,13 +1321,16 @@ fn arm64_may_write_gpr(word: u32, reg: u32) -> bool {
 #[inline]
 fn is_ea_extra_safe(i: &iced_x86::Instruction) -> bool {
     use iced_x86::Mnemonic::*;
+    use iced_x86::Register::{AH, BH, CH, DH};
     if i.has_lock_prefix() || i.segment_prefix() != iced_x86::Register::None {
         return false;
     }
     match i.mnemonic() {
         Mov => {
             (i.op0_kind() == OpKind::Register && i.op1_kind() == OpKind::Memory)
-                || (i.op0_kind() == OpKind::Memory && i.op1_kind() == OpKind::Register)
+                || (i.op0_kind() == OpKind::Memory
+                    && i.op1_kind() == OpKind::Register
+                    && !matches!(i.op1_register(), AH | BH | CH | DH))
         }
         Movzx | Movsx | Movsxd | Movss | Movsd | Movups | Movupd | Movaps | Movapd | Movdqu
         | Movdqa | Movd | Movq | Addss | Subss | Mulss | Divss | Addsd | Subsd | Mulsd | Divsd
@@ -2972,6 +2981,9 @@ fn find_aes_ctr_2x_loop(t: &Trace, live: Option<&liveness::V2Live>, publish_alt:
         if !ok || !(saw_load && saw_xor && saw_store && saw_inc && saw_addp) {
             continue;
         }
+        if t.fall_idx[j].is_some_and(|f| f != j + 1) {
+            continue;
+        }
         let p_reg = emit::gpr(p_gpr?);
         let c_reg = emit::gpr(c_gpr);
         let need_exit_flags = live.map_or(true, |l| (l.mem_out[j - 1] & liveness::ALL) != 0);
@@ -3009,16 +3021,15 @@ fn emit_aes_ctr_2x_prologue(
     let to_scalar2 = a.branch(hex_spell::arm64::LO); // < 2 blocks -> scalar
 
     let loop2x = a.pos();
-    // Load BOTH 16-byte plaintext blocks FIRST, advancing `p_reg` and `c_reg` immediately after
-    // so Cortex-X1's OoO engine can overlap the next iteration's loads & AES rounds in parallel!
-    a.emit(0xad40_0000 | (15 << 10) | (lp.p_reg << 5) | 14); // ldp q14, q15, [p_reg] (fault-safe first!)
+    // Load BOTH 16-byte plaintext blocks FIRST and emit the final `stp` BEFORE advancing
+    // `c_reg` / `p_reg`, so any load or store fault (guard page, COW, RO) preserves exact
+    // pre-iteration guest state at `head_insn.ip()` for SEH recovery.
+    a.emit(0xad40_0000 | (15 << 10) | (lp.p_reg << 5) | 14); // ldp q14, q15, [p_reg]
     a.add_imm(6, lp.c_reg, 1, false, 64, false); // x6 = c + 1
     a.emit(0x4ea0_1c00 | (lp.v_nonce << 16) | (lp.v_nonce << 5) | lp.v_tmp);
     a.emit(0x4ea0_1c00 | (lp.v_nonce << 16) | (lp.v_nonce << 5) | lp.v_state);
     a.emit(0x4e18_1c00 | (lp.c_reg << 5) | lp.v_tmp);
     a.emit(0x4e18_1c00 | (6 << 5) | lp.v_state);
-    a.add_imm(lp.c_reg, lp.c_reg, 2, false, 64, false); // early counter update breaks OoO loop-carried dep!
-    a.add_imm(lp.p_reg, lp.p_reg, 32, false, 64, false); // early ptr update breaks OoO next-iter load stall!
     for r in 0..lp.key_cnt - 1 {
         let kr = lp.keys[r];
         // Keep each `AESE + AESMC` pair adjacent to preserve Cortex-X1/A78/A55 hardware macro-fusion
@@ -3035,8 +3046,10 @@ fn emit_aes_ctr_2x_prologue(
     a.emit(0x6e20_1c00 | (lp.k_final << 16) | (lp.v_state << 5) | lp.v_state);
     a.emit(0x6e20_1c00 | (lp.v_tmp << 16) | (14 << 5) | 14);
     a.emit(0x6e20_1c00 | (lp.v_state << 16) | (15 << 5) | lp.v_tmp);
-    // stp q14, q_tmp, [p_reg, #-32] (signed imm7 = -2 -> 0x7e)
-    a.emit(0xad00_0000 | (0x7e << 15) | (lp.v_tmp << 10) | (lp.p_reg << 5) | 14);
+    // stp q14, q_tmp, [p_reg] — fault-safe before modifying c_reg or p_reg!
+    a.emit(0xad00_0000 | (lp.v_tmp << 10) | (lp.p_reg << 5) | 14);
+    a.add_imm(lp.c_reg, lp.c_reg, 2, false, 64, false);
+    a.add_imm(lp.p_reg, lp.p_reg, 32, false, 64, false);
     a.sub(9, 10, lp.c_reg);
     a.sub_imm(ZR, 9, 2, false, 64, true);
     a.back(hex_spell::arm64::HS, loop2x);
@@ -5523,24 +5536,35 @@ pub fn compile_trace_into_scratch(
             update_xmm_hi_zero(next, &mut xmm_hi64_zero, &mut xmm_hi96_zero);
             update_xmm_alias(next, &mut xmm_alias);
             mem_cache.update(next, next_priv, false, false, &zext);
-            update_ea_cache(
-                &mut ea_cache,
-                &mut ea_extra,
-                i,
-                false,
-                use_lrcpc,
-                cfg.img_anchor,
-                &a.code[start..],
-            );
-            update_ea_cache(
-                &mut ea_cache,
-                &mut ea_extra,
-                next,
-                false,
-                use_lrcpc,
-                cfg.img_anchor,
-                &a.code[start..],
-            );
+            if i.memory_index() != iced_x86::Register::None
+                || next.memory_index() != iced_x86::Register::None
+            {
+                // Indexed 128-bit LDP/STP Q pairs compute `x12 = base + idx*scale + 0` and encode
+                // `d0` in the pair immediate, so clear `ea_cache` instead of recording `disp`.
+                ea_cache = emit::EaCache::None;
+                for slot in &mut ea_extra {
+                    slot.1 = None;
+                }
+            } else {
+                update_ea_cache(
+                    &mut ea_cache,
+                    &mut ea_extra,
+                    i,
+                    false,
+                    use_lrcpc,
+                    cfg.img_anchor,
+                    &a.code[start..],
+                );
+                update_ea_cache(
+                    &mut ea_cache,
+                    &mut ea_extra,
+                    next,
+                    false,
+                    use_lrcpc,
+                    cfg.img_anchor,
+                    &a.code[start..],
+                );
+            }
             k += 1;
             offsets[k] = a.pos();
             guest_len += next.len();
@@ -6065,6 +6089,7 @@ pub fn compile_trace_into_scratch(
                 }
             }
             emitted_map = true;
+            cur_nzcv = None;
             let next = &t.insns[k + 1];
             update_zext(&mut zext, next);
             mem_cache.update(i, false, false, false, &zext);
@@ -6112,6 +6137,7 @@ pub fn compile_trace_into_scratch(
                 }
             }
             emitted_map = true;
+            cur_nzcv = None;
             let next = &t.insns[k + 1];
             update_zext(&mut zext, next);
             mem_cache.update(i, false, false, false, &zext);

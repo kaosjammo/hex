@@ -1932,6 +1932,10 @@ pub(super) fn try_fuse_cmov_pred(
         || mov_i.op1_kind() != OpKind::Register
         || i2.op0_kind() != OpKind::Register
         || i2.op1_kind() != OpKind::Register
+        || !mov_i.op0_register().is_gpr()
+        || !mov_i.op1_register().is_gpr()
+        || !i2.op0_register().is_gpr()
+        || !i2.op1_register().is_gpr()
     {
         return None;
     }

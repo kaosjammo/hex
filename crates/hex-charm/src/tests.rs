@@ -515,6 +515,10 @@ fn v2_alchemy_shift_not_mvn_and_crt_stubs() {
         assert_eq!(code[0], 0xd503_201f, "stub {idx} missing revocable NOP gate");
         assert!(code.contains(&0xd65f_03c0), "stub {idx} missing RAS ret");
     }
+    assert!(
+        stubs[11].contains(&0x4a88_7d09),
+        "lroundf stub must guard +2^31 / i32 saturation via 32-bit eor+adds+b.vs"
+    );
 
     // Verify 2x interleaved AES-CTR loop optimizer emits LDP Q + adjacent AESE+AESMC pairs + STP Q.
     let aes_loop = [

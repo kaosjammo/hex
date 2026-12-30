@@ -109,10 +109,10 @@ pub fn enter_multithreaded() {
 }
 
 /// Called during `ProcessInit` when a large multithreaded Grimoire v2 cache
-/// (`>= 1000` cached MT traces) is loaded for the current image. Avoids compiling
-/// and immediately discarding thousands of single-threaded startup traces before
-/// the application's first `CreateThread`, without forcing MT barriers on small
-/// single-threaded or mixed test binaries.
+/// (`>= 4096` cached MT traces and `>= 1 MiB` `.text` span) is loaded for the
+/// current image. Avoids compiling and immediately discarding thousands of
+/// single-threaded startup traces before the application's first `CreateThread`,
+/// without forcing MT barriers on small single-threaded or mixed test binaries.
 pub fn mark_multi_threaded_from_cache() {
     MULTI_THREADED.store(true, Ordering::Release);
 }
@@ -851,6 +851,7 @@ fn classify_ec_export(pc: u64) -> EcExportKind {
         return EcExportKind::Other;
     };
     let mut mod_base = 0u64;
+    let mut mod_size = 0u64;
     for _ in 0..256 {
         if cur == 0 || cur == head {
             break;
@@ -859,6 +860,7 @@ fn classify_ec_export(pc: u64) -> EcExportKind {
         let size = read_u32_at(cur.wrapping_add(0x30)).unwrap_or(0) as u64;
         if base != 0 && pc >= base && pc < base.wrapping_add(size) {
             mod_base = base;
+            mod_size = size;
             break;
         }
         let Some(next) = read_u64_at(cur) else {
@@ -886,8 +888,13 @@ fn classify_ec_export(pc: u64) -> EcExportKind {
     let lc_rva = read_u32_at(mod_base.wrapping_add(lfanew as u64 + 0xd8)).unwrap_or(0);
     if lc_rva != 0 {
         let lc = mod_base.wrapping_add(lc_rva as u64);
-        let chpe_va = read_u64_at(lc.wrapping_add(0xc8)).unwrap_or(0);
-        if chpe_va >= mod_base && chpe_va < mod_base.wrapping_add(0x2000_0000) {
+        let lc_size = read_u32_at(lc).unwrap_or(0);
+        let chpe_va = if lc_size >= 0xd0 {
+            read_u64_at(lc.wrapping_add(0xc8)).unwrap_or(0)
+        } else {
+            0
+        };
+        if chpe_va >= mod_base && chpe_va < mod_base.wrapping_add(mod_size) {
             let redir_rva = read_u32_at(chpe_va.wrapping_add(0x10)).unwrap_or(0);
             let redir_cnt = read_u32_at(chpe_va.wrapping_add(0x34)).unwrap_or(0).min(16384);
             if redir_rva != 0 && redir_cnt > 0 {
