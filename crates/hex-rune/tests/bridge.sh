@@ -32,6 +32,12 @@ if [[ $engine == v2 ]]; then
     grep -E 'engine=2 chain=1 ibc=1 .*trace=0' "$out/smc.log"
     grep -E 'chains_patched=[1-9]' "$out/smc.log"
     echo 'PASS: direct and indirect entry after a one-byte flush'
+    x86_64-w64-mingw32-clang -O2 -mavx2 -mfma -mxsave -mxsaveopt -mxsavec -maes -mpclmul \
+        crates/hex-rune/tests/avx2_xsave_seh.c -o "$out/avx2_xsave_seh.exe"
+    WINEDEBUG=-all timeout -k 5 90 scripts/run-hex-wine.sh "$out/avx2_xsave_seh.exe" \
+        >"$out/avx2_xsave_seh.out" 2>"$out/avx2_xsave_seh.log"
+    grep -Fq 'PASS_AVX2_XSAVE_SEH' "$out/avx2_xsave_seh.out"
+    echo 'PASS: AVX2/FMA3, CPUID 0x0d, XGETBV, XSAVE/XSAVEOPT/XSAVEC/XRSTOR, fault-suppressed maskmov/gather and SEH YMM0-15 round-trip'
 elif [[ $engine != stage2 && $engine != spell && ${HEX_CHARM_REGPIN:-1} == 1 && ${HEX_CHARM_TRACE:-1} == 1 ]]; then
     test "$(grep -Ec '^\[HEX\] fault pins=\[([0-9]+, ){3}(20|21|22|25|26|27),' "$out/fault.log")" -eq 12
     echo 'PASS: all 12 faults recovered pinned RBX'

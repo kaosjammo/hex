@@ -292,3 +292,52 @@ fn split_emit_prepend_nop_rebases_branches_links_and_alts() {
     flush_and_reclaim();
     assert_eq!(stats().total_mapped_bytes, 0);
 }
+
+#[cfg(target_os = "linux")]
+#[test]
+fn slab_chunk_hole_reuse_and_compact_metadata() {
+    let _serial = SERIAL.lock().unwrap();
+    flush_and_reclaim();
+    let guard = enter_jit();
+    // Fill most of chunk 0 (~24 KiB), open chunk 1 with a 30 KiB block (leaving < 4 KiB in chunk 1),
+    // then verify a 4 KiB block packs back into chunk 0's leftover hole instead of opening chunk 2.
+    let big24 = vec![RET; 6000]; // 24,000 B
+    let big30 = vec![RET; 7500]; // 30,000 B
+    let med4 = vec![RET; 1000]; // 4,000 B
+    let a0 = emit(&big24).unwrap();
+    let a1 = emit(&big30).unwrap();
+    let a2 = emit(&med4).unwrap();
+    let chunk0_base = a0 - SLAB_REVOKE_BYTES;
+    assert_eq!(a1, chunk0_base + CHUNK);
+    assert!(a2 >= chunk0_base && a2 < chunk0_base + CHUNK);
+    // Also verify non-canonical 64-bit target RIPs and high-page invalidation work through compact Edge/PageNode.
+    let weird_rip = 0x1234_5678_9abc_def0u64;
+    let ticket = lookup(weird_rip).unwrap_err();
+    let stub = 0xd280_0006u32;
+    let src_host = emit(&[0xd503201f, stub]).unwrap();
+    let src_entry = CompiledEntry {
+        guest_rip: 0x4000,
+        guest_len: 4,
+        instructions: 1,
+        host_start: src_host,
+        host_len: 8,
+    };
+    assert!(unsafe { publish_v2(src_entry, ticket, vec![], &[(4, weird_rip)], true) });
+    let dst_host = emit(&[0xd503201f, RET]).unwrap();
+    let dst_entry = CompiledEntry {
+        guest_rip: weird_rip,
+        guest_len: 4,
+        instructions: 1,
+        host_start: dst_host,
+        host_len: 8,
+    };
+    assert!(unsafe { publish_v2(dst_entry, lookup(weird_rip).unwrap_err(), vec![], &[], true) });
+    let word = |pc| unsafe { (pc as *const u32).read() };
+    assert_eq!(word(src_host + 4), branch(src_host + 4, dst_host + 4).unwrap());
+    invalidate_range(weird_rip, 4);
+    assert!(lookup(weird_rip).is_err());
+    assert_eq!(word(src_host + 4), stub);
+    drop(guard);
+    flush_and_reclaim();
+    assert_eq!(stats().total_mapped_bytes, 0);
+}

@@ -44,7 +44,9 @@ pub(crate) fn kills(i: &I) -> u32 {
     match i.mnemonic() {
         Add | Sub | Cmp | Neg | Adc | Sbb | And | Or | Xor | Test | Cmpxchg | Xadd
         | Mul | Imul | Div | Idiv | Bsf | Bsr | Andn | Bextr | Blsi | Blsmsk | Blsr | Bzhi
-        | Ptest => return ALL,
+        | Ptest | Vptest | Vtestps | Vtestpd | Vucomiss | Vucomisd | Vcomiss | Vcomisd => {
+            return ALL;
+        }
         Inc | Dec => return ALL & !F::CF,
         Bt | Bts | Btr | Btc => return ALL & !F::ZF,
         Sal | Shl | Shr | Sar | Shld | Shrd => {

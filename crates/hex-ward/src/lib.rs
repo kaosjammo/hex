@@ -402,66 +402,141 @@ fn unmap_slab(base: usize, cap: usize) -> bool {
     }
 }
 
+const CHUNKS_PER_SLAB: usize = SLAB / CHUNK; // 32
+
 struct Slab {
     base: usize,
     cap: usize,
-    /// For chunked slabs (`cap >= SLAB`), start byte offset of current 32 KiB chunk.
-    /// For dedicated oversize slabs, equals `cap`.
-    used: usize,
-    /// Hot allocation cursor within current chunk (grows upward from 0).
-    hot_used: usize,
-    /// Cold allocation cursor within current chunk (grows downward from CHUNK).
-    cold_used: usize,
+    /// Number of 32 KiB chunks opened in this slab (`0` for dedicated oversize slabs).
+    open_chunks: u8,
+    /// Hot (upward) and cold (downward) byte cursors for each 32 KiB chunk.
+    chunk_hot: [u16; CHUNKS_PER_SLAB],
+    chunk_cold: [u16; CHUNKS_PER_SLAB],
     epoch: u64,
     next: Option<Box<Slab>>,
 }
 
 impl Slab {
     fn try_alloc(&mut self, hot_size: usize, cold_size: usize) -> Option<(usize, usize)> {
-        if self.used >= self.cap {
+        let max_chunks = (self.cap / CHUNK).min(CHUNKS_PER_SLAB);
+        if self.open_chunks == 0 || hot_size + cold_size > CHUNK {
             return None;
         }
-        if hot_size + cold_size > CHUNK {
-            return None;
-        }
-        loop {
-            if self.hot_used + hot_size <= self.cold_used.saturating_sub(cold_size) {
-                let hot_addr = self.base + self.used + self.hot_used;
-                self.hot_used += hot_size;
-                self.cold_used -= cold_size;
-                let cold_addr = self.base + self.used + self.cold_used;
+        let open = self.open_chunks as usize;
+        // Check newest open chunks first (up to 8) to pack into leftover holes before dirtying new pages.
+        let scan_start = open.saturating_sub(8);
+        for c in (scan_start..open).rev() {
+            let h = self.chunk_hot[c] as usize;
+            let cd = self.chunk_cold[c] as usize;
+            if h + hot_size + cold_size <= cd {
+                let chunk_base = self.base + c * CHUNK;
+                let hot_addr = chunk_base + h;
+                self.chunk_hot[c] = (h + hot_size) as u16;
+                self.chunk_cold[c] = (cd - cold_size) as u16;
+                let cold_addr = chunk_base + (cd - cold_size);
                 return Some((hot_addr, cold_addr));
             }
-            let next_chunk = self.used + CHUNK;
-            if next_chunk >= self.cap {
-                return None;
-            }
-            self.used = next_chunk;
-            self.hot_used = 0;
-            self.cold_used = CHUNK;
         }
+        if open >= max_chunks {
+            return None;
+        }
+        let c = open;
+        self.open_chunks = (open + 1) as u8;
+        self.chunk_hot[c] = hot_size as u16;
+        self.chunk_cold[c] = (CHUNK - cold_size) as u16;
+        let chunk_base = self.base + c * CHUNK;
+        Some((chunk_base, chunk_base + CHUNK - cold_size))
     }
 }
 
 const NONE: u32 = u32::MAX;
+const EDGE_NONE: u32 = 0x000f_ffff;
+const EDGE_PC_OVF: u32 = 1 << 24;
+const EDGE_TGT_OVF: u32 = 1 << 30;
+const PAGE_NONE: u32 = 0x000f_ffff;
+const PAGE_MASK: u64 = (1u64 << 44) - 1;
 
-// Reverse edges live as long as their source slab. A removed destination
-// reverts all incoming branches to their original word before another lookup can see it.
+#[inline]
+fn is_canonical48(rip: u64) -> bool {
+    (((rip as i64) << 16) >> 16) as u64 == rip
+}
+
+// Compact 16-byte reverse edge (down from 24 B; -33% RAM across ~97k edges).
+// Encodes Windows VA-arena PCs as 24-bit word offsets and canonical 48-bit targets inline;
+// falls back to SlabPool overflow tables for out-of-arena PCs or non-canonical test RIPs.
 #[derive(Clone, Copy)]
 struct Edge {
-    target: u64,
-    pc: usize,
     original: u32,
-    next: u32,
+    pc_meta: u32,
+    target_next_lo: u64,
 }
+
+const _: () = assert!(core::mem::size_of::<Edge>() == 16);
 
 impl Edge {
     const fn empty() -> Self {
         Self {
-            target: 0,
-            pc: 0,
             original: 0,
-            next: NONE,
+            pc_meta: (EDGE_NONE >> 15) << 25,
+            target_next_lo: ((EDGE_NONE & 0x7fff) as u64) << 48,
+        }
+    }
+    #[inline]
+    fn next_idx(&self) -> u32 {
+        let raw = (((self.target_next_lo >> 48) & 0x7fff) as u32)
+            | (((self.pc_meta >> 25) & 0x1f) << 15);
+        if raw == EDGE_NONE { NONE } else { raw }
+    }
+    #[inline]
+    fn target(&self, tgt_ovf: &SlabPool<u64, 10>) -> u64 {
+        if (self.pc_meta & EDGE_TGT_OVF) == 0 {
+            (((self.target_next_lo as i64) << 16) >> 16) as u64
+        } else {
+            *tgt_ovf.get((self.target_next_lo & 0xffff_ffff) as u32)
+        }
+    }
+    #[inline]
+    fn pc(&self, va_base: usize, pc_ovf: &SlabPool<usize, 10>) -> usize {
+        if (self.pc_meta & EDGE_PC_OVF) == 0 {
+            va_base + (((self.pc_meta & 0x00ff_ffff) as usize) << 2)
+        } else {
+            *pc_ovf.get(self.pc_meta & 0x00ff_ffff)
+        }
+    }
+    fn make(
+        target: u64,
+        pc: usize,
+        original: u32,
+        next: u32,
+        va_base: usize,
+        va_end: usize,
+        pc_ovf: &mut SlabPool<usize, 10>,
+        tgt_ovf: &mut SlabPool<u64, 10>,
+    ) -> Self {
+        let next_raw = if next == NONE { EDGE_NONE } else { next };
+        let pc_field = if va_base != 0
+            && pc >= va_base
+            && pc < va_end
+            && ((pc - va_base) & 3) == 0
+            && ((pc - va_base) >> 2) < (1 << 24)
+        {
+            ((pc - va_base) >> 2) as u32
+        } else {
+            let idx = pc_ovf.alloc_slot(|_| NONE);
+            *pc_ovf.get_mut(idx) = pc;
+            EDGE_PC_OVF | idx
+        };
+        let (tgt_field, tgt_flag) = if is_canonical48(target) {
+            (target & 0x0000_ffff_ffff_ffff, 0u32)
+        } else {
+            let idx = tgt_ovf.alloc_slot(|_| NONE);
+            *tgt_ovf.get_mut(idx) = target;
+            (idx as u64, EDGE_TGT_OVF)
+        };
+        Self {
+            original,
+            pc_meta: pc_field | tgt_flag | (((next_raw >> 15) & 0x1f) << 25),
+            target_next_lo: tgt_field | (((next_raw & 0x7fff) as u64) << 48),
         }
     }
 }
@@ -512,20 +587,26 @@ fn branch(pc: usize, dest: usize) -> Option<u32> {
 }
 
 impl Edge {
-    fn patch_deferred(&self, dest: Option<usize>) -> Option<(usize, usize)> {
+    fn patch_deferred(
+        &self,
+        dest: Option<usize>,
+        va_base: usize,
+        pc_ovf: &SlabPool<usize, 10>,
+    ) -> Option<(usize, usize)> {
+        let pc = self.pc(va_base, pc_ovf);
         let word = dest
-            .and_then(|d| patch_branch_word(self.original, self.pc, d))
+            .and_then(|d| patch_branch_word(self.original, pc, d))
             .unwrap_or(self.original);
         // SAFETY: publish_trace requires an aligned writable site in a live
         // slab. The cache lock serialises patches with epoch detachment.
         unsafe {
-            let site = AtomicU32::from_ptr(self.pc as *mut u32);
+            let site = AtomicU32::from_ptr(pc as *mut u32);
             if site.load(Ordering::Relaxed) == word {
                 return None;
             }
             site.store(word, Ordering::Release);
         }
-        Some((self.pc, usize::from(word != self.original)))
+        Some((pc, usize::from(word != self.original)))
     }
 }
 
@@ -678,30 +759,32 @@ const NODE_PERSISTENT: u32 = 1 << 31;
 const HOST_LEN_MASK: u32 = 0x3fff_ffff;
 
 struct Node {
-    // Compact 48-byte node with inline `pad_gate0` word offset (zero heap alloc for 1-call traces!).
+    // Compact 40-byte node (down from 48 B) with inline `pad_gate0` and `direct_delta_w`.
     guest_rip: u64,
     host_start: usize,
-    direct_pc: usize,
     ranges: CompactRanges,
     host_len_flags: u32,
-    guest_len: u32,
     next: u32,
+    guest_len: u16,
     instructions: u16,
     pad_gate0: u16,
+    direct_delta_w: i16,
 }
+
+const _: () = assert!(core::mem::size_of::<Node>() == 40);
 
 impl Node {
     const fn empty() -> Self {
         Self {
             guest_rip: 0,
             host_start: 0,
-            direct_pc: 0,
             ranges: CompactRanges::empty(),
             host_len_flags: 0,
-            guest_len: 0,
             next: NONE,
+            guest_len: 0,
             instructions: 0,
             pad_gate0: 0,
+            direct_delta_w: 0,
         }
     }
     #[inline]
@@ -741,30 +824,56 @@ impl Node {
     ) {
         self.guest_rip = e.guest_rip;
         self.host_start = e.host_start;
-        self.direct_pc = direct_pc;
+        let dw = (direct_pc as isize - e.host_start as isize) >> 2;
+        debug_assert!((i16::MIN as isize..=i16::MAX as isize).contains(&dw));
+        self.direct_delta_w = dw as i16;
         self.host_len_flags = (e.host_len as u32 & HOST_LEN_MASK)
             | if gated { NODE_GATED } else { 0 }
             | if persistent { NODE_PERSISTENT } else { 0 };
-        self.guest_len = e.guest_len as u32;
+        self.guest_len = e.guest_len.min(u16::MAX as usize) as u16;
         self.instructions = e.instructions.min(u16::MAX as usize) as u16;
         self.pad_gate0 = pad_gate0;
     }
 }
 
+// Compact 16-byte page index entry (down from 24 B; -33% RAM).
+// Packs 44-bit page number (covers 56-bit guest VA) + 20-bit SlabPool index.
 #[derive(Clone, Copy)]
 struct PageNode {
-    page: u64,
+    page_next: u64,
     guest_rip: u64,
-    next: u32,
 }
+
+const _: () = assert!(core::mem::size_of::<PageNode>() == 16);
 
 impl PageNode {
     const fn empty() -> Self {
         Self {
-            page: 0,
+            page_next: (PAGE_NONE as u64) << 44,
             guest_rip: 0,
-            next: NONE,
         }
+    }
+    #[inline]
+    fn new(page: u64, guest_rip: u64, next: u32) -> Self {
+        let raw = if next == NONE { PAGE_NONE } else { next };
+        Self {
+            page_next: (page & PAGE_MASK) | ((raw as u64) << 44),
+            guest_rip,
+        }
+    }
+    #[inline]
+    fn page(&self) -> u64 {
+        self.page_next & PAGE_MASK
+    }
+    #[inline]
+    fn next_idx(&self) -> u32 {
+        let raw = (self.page_next >> 44) as u32;
+        if raw == PAGE_NONE { NONE } else { raw }
+    }
+    #[inline]
+    fn set_next(&mut self, next: u32) {
+        let raw = if next == NONE { PAGE_NONE } else { next };
+        self.page_next = (self.page_next & PAGE_MASK) | ((raw as u64) << 44);
     }
 }
 
@@ -876,6 +985,8 @@ struct Removed {
     nodes: [Option<Box<[Node]>>; 16],
     edges: [Option<Box<[Edge]>>; 16],
     pages: [Option<Box<[PageNode]>>; 16],
+    edge_pc_ovf: [Option<Box<[usize]>>; 16],
+    edge_tgt_ovf: [Option<Box<[u64]>>; 16],
 }
 impl Default for Removed {
     fn default() -> Self {
@@ -884,6 +995,8 @@ impl Default for Removed {
             nodes: [const { None }; 16],
             edges: [const { None }; 16],
             pages: [const { None }; 16],
+            edge_pc_ovf: [const { None }; 16],
+            edge_tgt_ovf: [const { None }; 16],
         }
     }
 }
@@ -902,6 +1015,9 @@ struct Table {
     nodes: SlabPool<Node, 9>,
     edges: SlabPool<Edge, 10>,
     pages: SlabPool<PageNode, 10>,
+    edge_pc_ovf: SlabPool<usize, 10>,
+    edge_tgt_ovf: SlabPool<u64, 10>,
+    high_page_overflow: bool,
     low: u64,
     high: u128,
     budget: usize,
@@ -920,6 +1036,9 @@ static CACHE: Lock<Table> = Lock::new(Table {
     nodes: SlabPool::new(),
     edges: SlabPool::new(),
     pages: SlabPool::new(),
+    edge_pc_ovf: SlabPool::new(),
+    edge_tgt_ovf: SlabPool::new(),
+    high_page_overflow: false,
     low: u64::MAX,
     high: 0,
     budget: 64 * SLAB,
@@ -1082,7 +1201,8 @@ fn bucket(rip: u64) -> usize {
 impl Node {
     // The revocable NOP is only on the indirect path for v2.
     fn direct(&self) -> usize {
-        self.direct_pc
+        self.host_start
+            .wrapping_add_signed((self.direct_delta_w as isize) * 4)
     }
     fn stop_deferred(&self, slab_base: Option<usize>, batch: &mut FlushBatch) {
         let word_for = |pc: usize| -> u32 {
@@ -1142,8 +1262,9 @@ impl Table {
         {
             return;
         }
+        let va_base = VA_BASE.load(Ordering::Acquire);
         let mut batch = FlushBatch::new();
-        if size != 0 && size <= 64 * 1024 {
+        if size != 0 && size <= 64 * 1024 && !self.high_page_overflow {
             let first_page = addr >> 12;
             let last_page = addr.saturating_add((size - 1) as u64) >> 12;
             let overlaps = |&(ip, len): &(u64, usize)| {
@@ -1155,9 +1276,10 @@ impl Table {
                 let mut cur_pn = self.page_heads[pb];
                 while cur_pn != NONE {
                     let pn = *self.pages.get(cur_pn);
-                    if pn.page != page {
+                    let pn_next = pn.next_idx();
+                    if pn.page() != page {
                         prev_pn = cur_pn;
-                        cur_pn = pn.next;
+                        cur_pn = pn_next;
                         continue;
                     }
                     let rip = pn.guest_rip;
@@ -1188,12 +1310,13 @@ impl Table {
                             let mut ei = self.incoming[key];
                             while ei != NONE {
                                 let site = self.edges.get(ei);
-                                if site.target == e.guest_rip
-                                    && let Some((pc, _)) = site.patch_deferred(None)
+                                if site.target(&self.edge_tgt_ovf) == e.guest_rip
+                                    && let Some((pc, _)) =
+                                        site.patch_deferred(None, va_base, &self.edge_pc_ovf)
                                 {
                                     batch.push(pc);
                                 }
-                                ei = site.next;
+                                ei = site.next_idx();
                             }
                             if prev_n == NONE {
                                 self.heads[key] = n_next;
@@ -1211,15 +1334,15 @@ impl Table {
                     }
                     if remove_page_node {
                         if prev_pn == NONE {
-                            self.page_heads[pb] = pn.next;
+                            self.page_heads[pb] = pn_next;
                         } else {
-                            self.pages.get_mut(prev_pn).next = pn.next;
+                            self.pages.get_mut(prev_pn).set_next(pn_next);
                         }
-                        self.pages.free_slot(cur_pn, |p, nxt| p.next = nxt);
-                        cur_pn = pn.next;
+                        self.pages.free_slot(cur_pn, |p, nxt| p.set_next(nxt));
+                        cur_pn = pn_next;
                     } else {
                         prev_pn = cur_pn;
-                        cur_pn = pn.next;
+                        cur_pn = pn_next;
                     }
                 }
             }
@@ -1233,6 +1356,7 @@ impl Table {
         if size == 0 {
             self.page_heads.fill(NONE);
             self.pages.reset_all();
+            self.high_page_overflow = false;
             for h in &PUBLISHED_HINT {
                 if h.load(Ordering::Relaxed) != 0 {
                     h.store(0, Ordering::Relaxed);
@@ -1266,12 +1390,13 @@ impl Table {
                     let mut ei = self.incoming[key];
                     while ei != NONE {
                         let site = self.edges.get(ei);
-                        if site.target == e.guest_rip
-                            && let Some((pc, _)) = site.patch_deferred(None)
+                        if site.target(&self.edge_tgt_ovf) == e.guest_rip
+                            && let Some((pc, _)) =
+                                site.patch_deferred(None, va_base, &self.edge_pc_ovf)
                         {
                             batch.push(pc);
                         }
-                        ei = site.next;
+                        ei = site.next_idx();
                     }
                     if prev_n == NONE {
                         self.heads[key] = n_next;
@@ -1304,9 +1429,14 @@ impl Table {
         self.incoming.fill(NONE);
         self.edges.reset_all();
         self.nodes.reset_all();
+        self.edge_pc_ovf.reset_all();
+        self.edge_tgt_ovf.reset_all();
+        self.high_page_overflow = false;
         self.nodes.drain_excess(&mut removed.nodes);
         self.edges.drain_excess(&mut removed.edges);
         self.pages.drain_excess(&mut removed.pages);
+        self.edge_pc_ovf.drain_excess(&mut removed.edge_pc_ovf);
+        self.edge_tgt_ovf.drain_excess(&mut removed.edge_tgt_ovf);
         let old = self.stats.epoch;
         self.retired = self.slabs.take();
         self.stats.live_code_bytes = 0;
@@ -1654,19 +1784,23 @@ fn try_emit_split_inner(
                     Box::new(Slab {
                         base,
                         cap,
-                        used: cap,
-                        hot_used: 0,
-                        cold_used: 0,
+                        open_chunks: 0,
+                        chunk_hot: [0; CHUNKS_PER_SLAB],
+                        chunk_cold: [0; CHUNKS_PER_SLAB],
                         epoch: guard.epoch(),
                         next: None,
                     })
                 } else {
+                    let mut chunk_hot = [0u16; CHUNKS_PER_SLAB];
+                    let mut chunk_cold = [0u16; CHUNKS_PER_SLAB];
+                    chunk_hot[0] = (SLAB_REVOKE_BYTES + hot_size) as u16;
+                    chunk_cold[0] = (CHUNK - cold_size) as u16;
                     Box::new(Slab {
                         base,
                         cap,
-                        used: 0,
-                        hot_used: SLAB_REVOKE_BYTES + hot_size,
-                        cold_used: CHUNK - cold_size,
+                        open_chunks: 1,
+                        chunk_hot,
+                        chunk_cold,
                         epoch: guard.epoch(),
                         next: None,
                     })
@@ -2105,9 +2239,25 @@ unsafe fn publish_inner(
     );
     let alt_specs = &alt_specs_stack[..alt_specs_len];
     let primary_direct = entry.host_start + usize::from(persistent && gated) * 4;
+    let va_base = VA_BASE.load(Ordering::Acquire);
+    let va_end = VA_END.load(Ordering::Acquire);
     let need_nodes = 1 + alt_specs.len();
     let need_edges = edge_specs.len();
     let need_pages = unique_pages.len() * (1 + alt_specs.len());
+    let need_pc_ovf = edge_specs
+        .iter()
+        .filter(|&&(_, pc, _)| {
+            !(va_base != 0
+                && pc >= va_base
+                && pc < va_end
+                && ((pc - va_base) & 3) == 0
+                && ((pc - va_base) >> 2) < (1 << 24))
+        })
+        .count();
+    let need_tgt_ovf = edge_specs
+        .iter()
+        .filter(|&&(target, _, _)| !is_canonical48(target))
+        .count();
     let mut removed = Removed::default();
 
     enum PublishStep {
@@ -2116,6 +2266,8 @@ unsafe fn publish_inner(
             nodes: bool,
             edges: bool,
             pages: bool,
+            pc_ovf: bool,
+            tgt_ovf: bool,
         },
     }
 
@@ -2123,6 +2275,7 @@ unsafe fn publish_inner(
         let step = CACHE.with(|t| {
             if ticket != GENERATION.load(Ordering::Relaxed)
                 || entry.guest_len == 0
+                || entry.guest_len > u16::MAX as usize
                 || entry.host_len == 0
                 || RETIRING.load(Ordering::SeqCst) != 0
             {
@@ -2131,10 +2284,14 @@ unsafe fn publish_inner(
             let short_n = t.nodes.avail() < need_nodes;
             let short_e = t.edges.avail() < need_edges;
             let short_p = t.pages.avail() < need_pages;
-            if short_n || short_e || short_p {
+            let short_po = t.edge_pc_ovf.avail() < need_pc_ovf;
+            let short_to = t.edge_tgt_ovf.avail() < need_tgt_ovf;
+            if short_n || short_e || short_p || short_po || short_to {
                 if (short_n && t.nodes.num_chunks >= POOL_MAX_CHUNKS)
                     || (short_e && t.edges.num_chunks >= POOL_MAX_CHUNKS)
                     || (short_p && t.pages.num_chunks >= POOL_MAX_CHUNKS)
+                    || (short_po && t.edge_pc_ovf.num_chunks >= POOL_MAX_CHUNKS)
+                    || (short_to && t.edge_tgt_ovf.num_chunks >= POOL_MAX_CHUNKS)
                 {
                     return PublishStep::Done(false);
                 }
@@ -2142,6 +2299,8 @@ unsafe fn publish_inner(
                     nodes: short_n,
                     edges: short_e,
                     pages: short_p,
+                    pc_ovf: short_po,
+                    tgt_ovf: short_to,
                 };
             }
             for &(ip, len) in primary_ranges.as_slice() {
@@ -2242,14 +2401,14 @@ unsafe fn publish_inner(
                 t.heads[alt_key] = nidx;
                 t.stats.live_entries += 1;
                 for &page in unique_pages {
-                    let pidx = t.pages.alloc_slot(|p| p.next);
+                    if page > PAGE_MASK {
+                        t.high_page_overflow = true;
+                        continue;
+                    }
+                    let pidx = t.pages.alloc_slot(|p| p.next_idx());
                     let pb = page_bucket(page);
                     let phead = t.page_heads[pb];
-                    *t.pages.get_mut(pidx) = PageNode {
-                        page,
-                        guest_rip: alt_rip,
-                        next: phead,
-                    };
+                    *t.pages.get_mut(pidx) = PageNode::new(page, alt_rip, phead);
                     t.page_heads[pb] = pidx;
                 }
                 inserted_alts[inserted_alt_len] = (alt_rip, alt_key, alt_direct);
@@ -2270,17 +2429,22 @@ unsafe fn publish_inner(
                     }
                     ncur = n.next;
                 }
-                let eidx = t.edges.alloc_slot(|e| e.next);
+                let eidx = t.edges.alloc_slot(|e| e.next_idx());
                 let ehead = t.incoming[ekey];
-                let eslot = t.edges.get_mut(eidx);
-                *eslot = Edge {
+                let edge_val = Edge::make(
                     target,
                     pc,
                     original,
-                    next: ehead,
-                };
+                    ehead,
+                    va_base,
+                    va_end,
+                    &mut t.edge_pc_ovf,
+                    &mut t.edge_tgt_ovf,
+                );
+                *t.edges.get_mut(eidx) = edge_val;
                 if let Some(d) = found_direct
-                    && let Some((patched_pc, patched)) = eslot.patch_deferred(Some(d))
+                    && let Some((patched_pc, patched)) =
+                        edge_val.patch_deferred(Some(d), va_base, &t.edge_pc_ovf)
                 {
                     t.stats.chains_patched += patched;
                     if !defer_outgoing_flush {
@@ -2296,39 +2460,41 @@ unsafe fn publish_inner(
             }
             hint_set(entry.guest_rip);
             for &page in unique_pages {
-                let pidx = t.pages.alloc_slot(|p| p.next);
+                if page > PAGE_MASK {
+                    t.high_page_overflow = true;
+                    continue;
+                }
+                let pidx = t.pages.alloc_slot(|p| p.next_idx());
                 let pb = page_bucket(page);
                 let phead = t.page_heads[pb];
-                *t.pages.get_mut(pidx) = PageNode {
-                    page,
-                    guest_rip: entry.guest_rip,
-                    next: phead,
-                };
+                *t.pages.get_mut(pidx) = PageNode::new(page, entry.guest_rip, phead);
                 t.page_heads[pb] = pidx;
             }
             let mut ei = t.incoming[key];
             while ei != NONE {
                 let e = t.edges.get(ei);
-                if e.target == entry.guest_rip
-                    && let Some((pc, patched)) = e.patch_deferred(Some(primary_direct))
+                if e.target(&t.edge_tgt_ovf) == entry.guest_rip
+                    && let Some((pc, patched)) =
+                        e.patch_deferred(Some(primary_direct), va_base, &t.edge_pc_ovf)
                 {
                     t.stats.chains_patched += patched;
                     batch.push(pc);
                 }
-                ei = e.next;
+                ei = e.next_idx();
             }
             for &(alt_rip, alt_key, alt_direct) in &inserted_alts[..inserted_alt_len] {
                 hint_set(alt_rip);
                 let mut inc = t.incoming[alt_key];
                 while inc != NONE {
                     let e = t.edges.get(inc);
-                    if e.target == alt_rip
-                        && let Some((pc, patched)) = e.patch_deferred(Some(alt_direct))
+                    if e.target(&t.edge_tgt_ovf) == alt_rip
+                        && let Some((pc, patched)) =
+                            e.patch_deferred(Some(alt_direct), va_base, &t.edge_pc_ovf)
                     {
                         t.stats.chains_patched += patched;
                         batch.push(pc);
                     }
-                    inc = e.next;
+                    inc = e.next_idx();
                 }
             }
             if batch.len != 0 {
@@ -2344,6 +2510,8 @@ unsafe fn publish_inner(
                 nodes,
                 edges,
                 pages,
+                pc_ovf,
+                tgt_ovf,
             } => {
                 // Allocate pool chunks strictly OUTSIDE the CACHE lock!
                 let mut n_chunk = nodes.then(|| {
@@ -2357,6 +2525,12 @@ unsafe fn publish_inner(
                 let mut p_chunk = pages.then(|| {
                     vec![PageNode::empty(); SlabPool::<PageNode, 10>::CHUNK_LEN].into_boxed_slice()
                 });
+                let mut po_chunk = pc_ovf.then(|| {
+                    vec![0usize; SlabPool::<usize, 10>::CHUNK_LEN].into_boxed_slice()
+                });
+                let mut to_chunk = tgt_ovf.then(|| {
+                    vec![0u64; SlabPool::<u64, 10>::CHUNK_LEN].into_boxed_slice()
+                });
                 CACHE.with(|t| {
                     if let Some(c) = n_chunk.take() {
                         n_chunk = t.nodes.push_chunk(c);
@@ -2367,8 +2541,14 @@ unsafe fn publish_inner(
                     if let Some(c) = p_chunk.take() {
                         p_chunk = t.pages.push_chunk(c);
                     }
+                    if let Some(c) = po_chunk.take() {
+                        po_chunk = t.edge_pc_ovf.push_chunk(c);
+                    }
+                    if let Some(c) = to_chunk.take() {
+                        to_chunk = t.edge_tgt_ovf.push_chunk(c);
+                    }
                 });
-                drop((n_chunk, e_chunk, p_chunk));
+                drop((n_chunk, e_chunk, p_chunk, po_chunk, to_chunk));
             }
         }
     }

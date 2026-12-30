@@ -16,7 +16,11 @@ start:
     jz fail
     xor ecx, ecx
     xgetbv
+#ifdef V2
+    cmp eax, 7
+#else
     cmp eax, 3
+#endif
     jne fail
 
     movdqu xmm6, [rip+pattern]

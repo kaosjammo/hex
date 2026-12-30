@@ -303,7 +303,7 @@ fn leaf_touches_rsp(i: &I) -> bool {
 /// always supports, avoiding full Tier-0 `probe.lift(&i)` codegen during `decode_region`.
 /// Returns `Some(ends_block)` if definitely supported, or `None` to fall back to `probe.lift(&i)`.
 #[inline(always)]
-fn fast_preflight(i: &I) -> Option<bool> {
+fn fast_preflight(i: &I, has_crypto: bool) -> Option<bool> {
     use iced_x86::{OpKind, Register as R};
     if i.is_invalid()
         || i.has_lock_prefix()
@@ -384,7 +384,7 @@ fn fast_preflight(i: &I) -> Option<bool> {
             return Some(false);
         }
         _ => {
-            if crate::v2::supports_ext(i) {
+            if crate::v2::supports_ext(i, has_crypto) {
                 return Some(false);
             }
         }
@@ -413,6 +413,7 @@ fn leaf_rsp_adjust(i: &I) -> Option<i64> {
 fn try_decode_leaf(
     callee_ip: u64,
     allow_mem_write: bool,
+    has_crypto: bool,
     probe: &mut Asm,
     read: &mut impl FnMut(u64, &mut [u8]) -> usize,
 ) -> Option<(Vec<I>, bool, bool, Option<usize>)> {
@@ -452,7 +453,7 @@ fn try_decode_leaf(
             if i.is_invalid() || i.has_lock_prefix() {
                 return None;
             }
-            if fast_preflight(&i).is_none() {
+            if fast_preflight(&i, has_crypto).is_none() {
                 probe.code.clear();
                 if probe.lift(&i).is_err() {
                     return None;
@@ -495,7 +496,7 @@ fn try_decode_leaf(
                             if ei.is_invalid() || ei.has_lock_prefix() {
                                 break;
                             }
-                            if fast_preflight(&ei).is_none() {
+                            if fast_preflight(&ei, has_crypto).is_none() {
                                 probe.code.clear();
                                 if probe.lift(&ei).is_err() {
                                     break;
@@ -668,6 +669,7 @@ fn try_decode_leaf(
 /// returns `None` if the post-EC epilogue is not a tiny straight-line `RET`.
 fn try_decode_pre_ec_wrapper(
     callee_ip: u64,
+    has_crypto: bool,
     probe: &mut Asm,
     read: &mut impl FnMut(u64, &mut [u8]) -> usize,
     is_readonly: &mut impl FnMut(u64) -> bool,
@@ -688,7 +690,7 @@ fn try_decode_pre_ec_wrapper(
         if i.is_invalid() || i.has_lock_prefix() {
             return None;
         }
-        if fast_preflight(&i).is_none() {
+        if fast_preflight(&i, has_crypto).is_none() {
             probe.code.clear();
             if probe.lift(&i).is_err() {
                 return None;
@@ -790,7 +792,7 @@ fn try_decode_pre_ec_wrapper(
         if i.is_invalid() || i.has_lock_prefix() {
             return None;
         }
-        if fast_preflight(&i).is_none() {
+        if fast_preflight(&i, has_crypto).is_none() {
             probe.code.clear();
             if probe.lift(&i).is_err() {
                 return None;
@@ -1066,7 +1068,7 @@ impl Trace {
                     need_pop = true;
                     continue 'win;
                 }
-                let ends_block = if let Some(eb) = fast_preflight(&i) {
+                let ends_block = if let Some(eb) = fast_preflight(&i, cfg.has_crypto) {
                     eb
                 } else {
                     probe.code.clear();
@@ -1102,7 +1104,7 @@ impl Trace {
                         if callee != start_ip
                             && !trace.labels.contains_key(&callee)
                             && let Some((leaf, needs_push, wrote_mem, fast_taken)) =
-                                try_decode_leaf(callee, false, probe, &mut read)
+                                try_decode_leaf(callee, false, cfg.has_crypto, probe, &mut read)
                         {
                             inlined_count += 1;
                             trace.blocks += usize::from(new_block);
@@ -1158,6 +1160,7 @@ impl Trace {
                             && !trace.labels.contains_key(&callee)
                             && let Some(wrapper) = try_decode_pre_ec_wrapper(
                                 callee,
+                                cfg.has_crypto,
                                 probe,
                                 &mut read,
                                 &mut is_readonly,
