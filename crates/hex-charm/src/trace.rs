@@ -1019,7 +1019,17 @@ impl Trace {
                         break;
                     }
                 }
-                if trace.insns.len() >= max_insns
+                // Allow a single straight-line basic block (e.g. unrolled crypto/SIMD loops like
+                // ChaCha20's 106-insn double-quarter-round) up to +32 insns past `max_insns` so it
+                // closes cleanly without splitting right before its backedge. Multi-block traces
+                // (like OpenTTD) stay strictly bounded by `max_insns` (zero L1i bloat!).
+                let single_blk_cap = max_insns.saturating_add(32).min(256);
+                let insn_limit = if trace.blocks == 1 && !new_block {
+                    single_blk_cap
+                } else {
+                    max_insns
+                };
+                if trace.insns.len() >= insn_limit
                     || trace.labels.contains_key(&ip)
                     || (new_block && trace.blocks > max_blocks)
                 {
