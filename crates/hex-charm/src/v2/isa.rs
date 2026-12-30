@@ -35,6 +35,7 @@ fn is_valid_mem(i: &I) -> bool {
 /// Used as the single source of truth by `trace::fast_preflight` and `v2::emit`.
 pub(crate) fn supports(i: &I, has_crypto: bool) -> bool {
     if i.is_invalid()
+        || i.encoding() == iced_x86::EncodingKind::EVEX
         || i.has_lock_prefix()
         || i.has_rep_prefix()
         || i.has_repne_prefix()

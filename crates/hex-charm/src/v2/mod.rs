@@ -1325,7 +1325,7 @@ impl MemValCache {
             self.kill_reg(hex_state::RDX as u8);
         } else if matches!(m, Cbw | Cwde | Cdqe) {
             self.kill_reg(hex_state::RAX as u8);
-        } else if matches!(m, Loop | Loope | Loopne) {
+        } else if matches!(m, Loop | Loope | Loopne | Pcmpestri | Pcmpistri) {
             self.kill_reg(hex_state::RCX as u8);
         } else if m == Mulx && i.op1_kind() == OpKind::Register && i.op1_register().is_gpr() {
             self.kill_reg(i.op1_register().full_register().number() as u8);
@@ -3077,6 +3077,10 @@ fn analyze_private_frame_loop(
                     | Pblendvb
                     | Blendvps
                     | Blendvpd
+                    | Pcmpestri
+                    | Pcmpestrm
+                    | Pcmpistri
+                    | Pcmpistrm
                     | Maskmovq
                     | Maskmovdqu
                     | Vmaskmovdqu

@@ -737,6 +737,7 @@ impl EncodedRanges {
             }
         }
         let range_words = out.as_slice().len() - 1;
+        debug_assert!(range_words <= u16::MAX as usize);
         let gate_count = pad_gates.len().min(u16::MAX as usize);
         for pair in pad_gates[..gate_count].chunks(2) {
             let lo = pair[0] as u64;
@@ -1489,6 +1490,7 @@ impl Table {
         if size == 0 {
             self.page_heads.fill(NONE);
             self.pages.reset_all();
+            self.range_arena.reset_all();
             self.high_page_overflow = false;
             for h in &PUBLISHED_HINT {
                 if h.load(Ordering::Relaxed) != 0 {
@@ -2468,7 +2470,7 @@ unsafe fn publish_inner(
                 // revoked body (causing repeated REVOKE_STUB exits on every iteration).
                 let existing_persistent = {
                     let prev = t.nodes.get(found);
-                    persistent && prev.is_persistent() && prev.guest_len > 1
+                    persistent && prev.is_persistent() && !prev.is_alt_entry()
                 };
                 if existing_persistent {
                     return PublishStep::Done(false);

@@ -1374,4 +1374,35 @@ fn v2_wave3_review_regression_guards() {
         "jrcxz tail must disqualify PrivateFrameLoop: {:x?}",
         b5c.code
     );
+
+    // Bug 6a/6b: SSE4.2 `pcmpistrm` (implicit XMM0 write) & `pcmpistri` (implicit RCX write)
+    // must disqualify PrivateFrameLoop so neither XMM0 spills nor reg_max[RCX] go stale.
+    let pfl_pcmpistrm = make_loop(&[
+        0x0f, 0x29, 0x44, 0x24, 0x20, // movaps [rsp+0x20], xmm0
+        0x0f, 0x29, 0x54, 0x24, 0x30, // movaps [rsp+0x30], xmm2
+        0x0f, 0x29, 0x5c, 0x24, 0x40, // movaps [rsp+0x40], xmm3
+        0x0f, 0x29, 0x64, 0x24, 0x50, // movaps [rsp+0x50], xmm4
+        0x66, 0x0f, 0x3a, 0x62, 0xcd, 0x08, // pcmpistrm xmm1, xmm5, 0x08 (writes XMM0!)
+    ]);
+    let b6a = v2::compile_block(0x1000, &pfl_pcmpistrm, st_cfg, false);
+    assert!(
+        count_bne(&b6a.code) <= 1,
+        "pcmpistrm implicit XMM0 write must disqualify PrivateFrameLoop: {:x?}",
+        b6a.code
+    );
+    let pfl_pcmpistri = make_loop(&[
+        0x31, 0xc9, // xor ecx, ecx (reg_max[rcx]=0)
+        0x66, 0x0f, 0x3a, 0x63, 0xcd, 0x08, // pcmpistri xmm1, xmm5, 0x08 (writes ECX!)
+        0x0f, 0x29, 0x54, 0x24, 0x20, // movaps [rsp+0x20], xmm2
+        0x0f, 0x29, 0x5c, 0x24, 0x30, // movaps [rsp+0x30], xmm3
+        0x0f, 0x29, 0x64, 0x24, 0x40, // movaps [rsp+0x40], xmm4
+        0x0f, 0x29, 0x6c, 0x24, 0x50, // movaps [rsp+0x50], xmm5
+        0x88, 0x44, 0x0c, 0x2f, // mov byte ptr [rsp+rcx+0x2f], al
+    ]);
+    let b6b = v2::compile_block(0x1000, &pfl_pcmpistri, st_cfg, false);
+    assert!(
+        count_bne(&b6b.code) <= 1,
+        "pcmpistri implicit RCX write must disqualify PrivateFrameLoop: {:x?}",
+        b6b.code
+    );
 }
