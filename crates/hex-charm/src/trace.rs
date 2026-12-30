@@ -440,6 +440,7 @@ fn try_decode_leaf(
     let mut has_may_fault_or_exit = false;
     let mut wrote_mem = false;
     let mut rsp_delta: i64 = 0;
+    let mut saw_rsp_change = false;
     let mut fast_taken_idx: Option<usize> = None;
     let max_len = if allow_mem_write { 12 } else { 22 };
     let mut step = 0usize;
@@ -484,7 +485,8 @@ fn try_decode_leaf(
                 // Multi-RET leaf epilogue (e.g. `cmp; jne L; mov [rdx+1], 0; mov rax, rdx; ret; L: ...; ret`):
                 // If an earlier Jcc jumped right after this RET to a tiny <=6-insn no-SP RET epilogue,
                 // include it so both return arms inline seamlessly with zero CALL/RET overhead!
-                if fast_taken_idx.is_none() {
+                // Require `!saw_rsp_change` so `rsp_delta == 0` at every Jcc targeting `alt_tgt`.
+                if fast_taken_idx.is_none() && !saw_rsp_change {
                     let mut alt_tgt: Option<u64> = None;
                     let mut multi = false;
                     for li in &leaf {
@@ -561,6 +563,7 @@ fn try_decode_leaf(
                     return None;
                 }
                 rsp_delta = rsp_delta.checked_add(d)?;
+                saw_rsp_change = true;
                 has_may_fault_or_exit = true;
                 leaf.push(i);
                 ip = i.next_ip();
@@ -574,6 +577,7 @@ fn try_decode_leaf(
                 && i.op0_register() != iced_x86::Register::RSP
             {
                 rsp_delta = rsp_delta.checked_add(i.stack_pointer_increment() as i64)?;
+                saw_rsp_change = true;
                 has_may_fault_or_exit = true;
                 wrote_mem = true;
                 leaf.push(i);

@@ -1596,9 +1596,10 @@ pub(crate) fn analyse_v2(
                 }
             }
         }
-        // Start optimistically with incoming NZCV-free & recipe-free entries; after Pass 2 we
+        // Start optimistically with incoming NZCV-free, recipe-free & CF-unknown entries; after Pass 2 we
         // also clear any `k` crossed by an active fault/push/exit recipe interval from `< k`.
-        clean_entry[k] = !span_pinned[k] && st.nzcv.is_none() && st.recipe.is_none();
+        clean_entry[k] =
+            !span_pinned[k] && st.nzcv.is_none() && st.recipe.is_none() && st.cf_known.is_none();
         cf_known[k] = st.cf_known;
         if t.unsupported == Some(i.ip()) {
             st = FwdState::default();

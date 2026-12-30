@@ -1896,23 +1896,44 @@ fn v2_wave5_zero_scan_leaf_inlining_and_backedge_recipes() {
     zs_code[96] = jb_disp;
 
     let b_zs_mt = v2::compile_block(0x2000, &zs_code, mt_cfg, false);
+    let b_zs_mt_nolrcpc = v2::compile_block(
+        0x2000,
+        &zs_code,
+        CharmConfig {
+            has_lrcpc: false,
+            ..mt_cfg
+        },
+        false,
+    );
     let b_zs_st = v2::compile_block(0x2000, &zs_code, st_cfg, false);
-    // Must contain `ldp x6, x7, [x26]` (0xa940_1f46) and `ldr w6, [x26]` (0xb940_0346)!
+    // ST: `ldp x6, x7, [x26]` (0xa940_1f46) + `ldr w6, [x26]` (0xb940_0346), NO DMB_LD!
+    // MT (TSO-sound): strictly aligned single-register acquire loads (`ldapr x6, [x26]` = 0xf8bf_c346,
+    // `ldapr w6, [x26]` = 0xb8bf_c346), NEVER `ldp`!
     let ldp_x6_x7_x26 = 0xa940_1f46u32;
+    let ldr_x6_x26 = 0xf940_0346u32;
     let ldr_w6_x26 = 0xb940_0346u32;
+    let ldapr_x6_x26 = 0xf8bf_c346u32;
+    let ldapr_w6_x26 = 0xb8bf_c346u32;
     assert!(
-        b_zs_mt.code.contains(&ldp_x6_x7_x26) && b_zs_mt.code.contains(&ldr_w6_x26),
-        "MT zero-scan loop must emit 16B ldp + 4B ldr wide probes: {:x?}",
+        b_zs_mt.code.contains(&ldapr_x6_x26)
+            && b_zs_mt.code.contains(&ldapr_w6_x26)
+            && !b_zs_mt.code.contains(&ldp_x6_x7_x26),
+        "MT zero-scan loop (LRCPC) must emit aligned single-reg ldapr x6/w6 and NEVER ldp: {:x?}",
         b_zs_mt.code
     );
     assert!(
-        b_zs_mt.code.contains(&hex_spell::arm64::DMB_LD),
-        "MT zero-scan wide probes must emit DMB_LD for TSO acquire ordering: {:x?}",
-        b_zs_mt.code
+        b_zs_mt_nolrcpc.code.contains(&ldr_x6_x26)
+            && b_zs_mt_nolrcpc.code.contains(&ldr_w6_x26)
+            && b_zs_mt_nolrcpc.code.contains(&hex_spell::arm64::DMB_LD)
+            && !b_zs_mt_nolrcpc.code.contains(&ldp_x6_x7_x26),
+        "MT zero-scan loop (no LRCPC) must emit aligned single-reg ldr + DMB_LD and NEVER ldp: {:x?}",
+        b_zs_mt_nolrcpc.code
     );
     assert!(
-        b_zs_st.code.contains(&ldp_x6_x7_x26) && !b_zs_st.code.contains(&hex_spell::arm64::DMB_LD),
-        "ST zero-scan wide probes must emit 16B ldp without DMB_LD: {:x?}",
+        b_zs_st.code.contains(&ldp_x6_x7_x26)
+            && b_zs_st.code.contains(&ldr_w6_x26)
+            && !b_zs_st.code.contains(&hex_spell::arm64::DMB_LD),
+        "ST zero-scan wide probes must emit 16B ldp + 4B ldr without DMB_LD: {:x?}",
         b_zs_st.code
     );
     // Case B (`[rsp+0x60]` not proved mapped before loop): offset 0 MUST start with scalar `ldaprb w6, [x26]` (0x38bf_c346),
@@ -2053,5 +2074,57 @@ fn v2_wave5_zero_scan_leaf_inlining_and_backedge_recipes() {
         !b_zp_mt.code.contains(&0x7900_001f) && !b_zp_mt.code.contains(&0xb900_041f),
         "MT 8/16-bit zero stores must keep TSO release stores: {:x?}",
         b_zp_mt.code
+    );
+}
+
+#[test]
+fn v2_wave5_review_regression_guards() {
+    let st_cfg = CharmConfig {
+        single_thread: true,
+        dead_flags: true,
+        reg_pinning: true,
+        trace_fusion: true,
+        has_lrcpc: true,
+        has_lse: true,
+        has_crc32: true,
+        has_crypto: true,
+        escape_tso: true,
+        ..Default::default()
+    };
+
+    // Bug 1: `xor eax, eax; mov ax, 0x1234; test edx, edx; setne al; ret`
+    // `mov ax, 0x1234` writes non-zero `AH = 0x12`, so `zext[RAX]` must widen `8 -> 16`
+    // and `setne al` MUST NOT emit `cset x8, ne` (0x9a9f_07e8), which would wipe `AH`!
+    let mov16_setcc = [
+        0x31, 0xc0, // xor eax, eax (zext[RAX] = 8)
+        0x66, 0xb8, 0x34, 0x12, // mov ax, 0x1234 (AH = 0x12 -> zext[RAX] must become 16!)
+        0x85, 0xd2, // test edx, edx
+        0x0f, 0x95, 0xc0, // setne al (must preserve AH via bfxil x8, x6, #0, #8!)
+        0xc3, // ret
+    ];
+    let b1 = v2::compile_block(0x1000, &mov16_setcc, st_cfg, false);
+    assert!(
+        b1.code.contains(&0xb340_1cc8) && !b1.code.contains(&0x9a9f_07e8),
+        "mov ax, 0x1234 must widen zext 8->16 so setne al preserves AH via bfxil: {:x?}",
+        b1.code
+    );
+
+    // Bug 2: `loop_hdr_cf[k]`-seeded loop header (agreeing CF=1 with st.recipe==None && st.nzcv==None)
+    // must NOT be published as an `alt_entry` (`clean_entry[k]` requires `st.cf_known.is_none()`!).
+    let cf_hdr_alt = [
+        0x39, 0xf7, // 0 (0x1000): cmp edi, esi
+        0x73, 0x40, // 2 (0x1002): jae +0x40 (external side-exit -> fallthrough CF=1!)
+        0xbf, 0x01, 0x00, 0x00, 0x00, // 4 (0x1004): mov edi, 1 (kills Cmp(EDI,ESI) recipe; keeps CF=1)
+        // hdr at offset 9 (0x1009):
+        0x11, 0xd8, // 9 (0x1009): adc eax, ebx (consumes loop_hdr_cf = Some(true)!)
+        0x39, 0xd1, // 11 (0x100b): cmp ecx, edx
+        0x72, 0xfa, // 13 (0x100d): jb 9 (9 - 15 = -6 = 0xfa; taken CF=1!)
+        0xc3, // 15 (0x100f): ret
+    ];
+    let b2 = v2::compile_block(0x1000, &cf_hdr_alt, st_cfg, false);
+    assert!(
+        !b2.alt_entries.iter().any(|&(ip, _, _)| ip == 0x1009),
+        "loop_hdr_cf-seeded loop header must not be published as alt_entry: {:?}",
+        b2.alt_entries
     );
 }

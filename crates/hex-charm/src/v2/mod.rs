@@ -723,9 +723,12 @@ fn update_zext(zext: &mut [u8; 16], i: &iced_x86::Instruction) {
                         | iced_x86::Register::CH
                         | iced_x86::Register::DH
                 )
-                && i.try_immediate(1).is_ok() =>
+                && let Ok(imm) = i.try_immediate(1) =>
             {
                 if zext[d] > 0 && zext[d] <= w0 as u8 {
+                    if w0 == 16 && zext[d] == 8 && (imm & 0xff00) != 0 {
+                        zext[d] = 16;
+                    }
                     return;
                 }
                 zext[d] = 0;
@@ -831,6 +834,29 @@ fn update_zext(zext: &mut [u8; 16], i: &iced_x86::Instruction) {
     }
     if matches!(m, Cmpxchg) {
         zext[hex_state::RAX] = 0;
+    }
+    if matches!(m, Cmpxchg8b | Cmpxchg16b) {
+        zext[hex_state::RAX] = 0;
+        zext[hex_state::RDX] = 0;
+    }
+    if matches!(m, Lahf | Xlatb) {
+        zext[hex_state::RAX] = 0;
+    }
+    if matches!(m, Loop | Loope | Loopne | Pcmpestri | Pcmpistri | Vpcmpestri | Vpcmpistri) {
+        zext[hex_state::RCX] = 0;
+    }
+    if matches!(m, Rdtsc | Rdtscp | Xgetbv) {
+        zext[hex_state::RAX] = 0;
+        zext[hex_state::RDX] = 0;
+        if m == Rdtscp {
+            zext[hex_state::RCX] = 0;
+        }
+    }
+    if matches!(m, Cpuid) {
+        zext[hex_state::RAX] = 0;
+        zext[hex_state::RBX] = 0;
+        zext[hex_state::RCX] = 0;
+        zext[hex_state::RDX] = 0;
     }
     if matches!(m, Mul | Imul | Div | Idiv) && i.op_count() == 1 {
         zext[hex_state::RAX] = 0;
@@ -3982,9 +4008,12 @@ fn analyze_byte_zero_scan_loop(
     None
 }
 
-/// Emit one guarded wide zero-probe (`W = 16` via `ldp x6,x7` or `W = 4` via `ldr w6`),
-/// returning the list of branch sites that jump to `fail` when the wide step cannot execute
-/// (remaining < W, 4 KiB page boundary, `[rsp+D]` overlap, or non-zero byte found).
+/// Emit one guarded wide zero-probe:
+/// - ST (`!order_mem`): `W = 16` via `ldp x6,x7` or `W = 4` via `ldr w6` (with same-4KiB-page check).
+/// - MT (`order_mem`): strictly naturally-aligned single-register acquire loads (`W = 8` aligned 8B
+///   or `W = 4` aligned 4B via `ldapr` when `has_lrcpc`, else aligned `ldr` + `dmb ishld`),
+///   guaranteeing single-copy atomicity (zero cache-line split), x86-TSO Load-Load ordering, and
+///   same-4KiB-page SEH precision simultaneously!
 /// When `reentry` is true, `c < lim` is already proven (for `is_jb`) and `x12` already holds
 /// `x15 + disp + 7` (when `stack_disp.is_some()`).
 #[allow(clippy::too_many_arguments)]
@@ -3997,6 +4026,7 @@ fn emit_zero_scan_probe(
     head_len: u8,
     fault_recipe: hex_state::FlagRecipe,
     order_mem: bool,
+    has_lrcpc: bool,
     order_stack: bool,
     insn_map: &mut Vec<(u32, u64, u8)>,
     flag_recipes: &mut Vec<(u32, hex_state::FlagRecipe)>,
@@ -4016,10 +4046,18 @@ fn emit_zero_scan_probe(
     a.sub_imm(31, 9, w, false, 64, true); // cmp x9, #w
     fails.push(a.branch(hex_spell::arm64::LO));
 
-    // Same 4 KiB page guard (`(p & 4095) <= 4096 - w`) for 100% SEH fault precision!
-    a.bits(10, p, 0, 12);
-    a.sub_imm(31, 10, 4096 - w, false, 64, true);
-    fails.push(a.branch(hex_spell::arm64::HI));
+    if order_mem {
+        // MT: require natural alignment (`(p & (w - 1)) == 0`), which guarantees single-copy
+        // atomicity, zero cache-line splitting, strict x86-TSO Load-Load ordering, AND same-4KiB-page!
+        debug_assert!(matches!(w, 4 | 8));
+        a.bits(10, p, 0, w.trailing_zeros());
+        fails.push(a.cbnz(10, 32));
+    } else {
+        // ST: same 4 KiB page guard (`(p & 4095) <= 4096 - w`) for 100% SEH fault precision!
+        a.bits(10, p, 0, 12);
+        a.sub_imm(31, 10, 4096 - w, false, 64, true);
+        fails.push(a.branch(hex_spell::arm64::HI));
+    }
 
     // Runtime alias guard against `[rsp + disp]` (8-byte slot) if latch writes `[rsp + disp]`:
     // Disjoint iff `(slot + 7 - p) >= w + 7` in unsigned mod-2^64 arithmetic.
@@ -4039,18 +4077,21 @@ fn emit_zero_scan_probe(
     if fault_recipe.op != FlagOp::None {
         flag_recipes.push(((load_pos * 4) as u32, fault_recipe));
     }
-    if w == 16 {
-        a.ldp_off(6, 7, p, 0);
-        if order_mem {
+    if order_mem {
+        let bits = w * 8;
+        if has_lrcpc {
+            a.ldapr(6, p, bits);
+        } else {
+            a.ldr_uimm(6, p, 0, bits);
             a.emit(DMB_LD);
         }
+        fails.push(a.cbnz(6, bits));
+    } else if w == 16 {
+        a.ldp_off(6, 7, p, 0);
         a.op(0xaa00_0000, 6, 6, 7); // orr x6, x6, x7
         fails.push(a.cbnz(6, 64));
     } else {
         a.ldr_uimm(6, p, 0, 32);
-        if order_mem {
-            a.emit(DMB_LD);
-        }
         fails.push(a.cbnz(6, 32));
     }
 
@@ -5851,7 +5892,7 @@ pub fn compile_trace_into_scratch(
     let mut cold_ibc_call = StackVec::<(usize, usize, u32), 8>::new();
     let mut cold_ras_full = StackVec::<(usize, usize), 8>::new();
     let mut cold_ras_mis = StackVec::<usize, 8>::new();
-    let mut cold_checked_ret = StackVec::<(usize, hex_state::FlagRecipe), 4>::new();
+    let mut cold_checked_ret = StackVec::<(usize, hex_state::FlagRecipe), 8>::new();
     let mut cold_fp_deopts = StackVec::<ColdFpDeopt, 8>::new();
     let mut cold_daz_exits = StackVec::<(usize, u64), 4>::new();
     let mut pfl_exit_reloads = StackVec::<(u8, i32), 16>::new();
@@ -6163,7 +6204,8 @@ pub fn compile_trace_into_scratch(
         if let Some(ref zs) = zero_scan {
             if t.fall_idx[zs.tail] == Some(k) {
                 // `wide_done` jumps directly to `offsets[k]` (with exact `cmp cnt, lim` NZCV);
-                // reset address/value caches so no latch-private cache leaks across the join.
+                // reset address/value caches and lazy_clear so no latch-private state leaks across the join.
+                lazy_clear = false;
                 ea_cache = emit::EaCache::None;
                 ea_extra = EA_EXTRA_EMPTY;
                 mem_cache.clear();
@@ -6177,15 +6219,17 @@ pub fn compile_trace_into_scratch(
                     let h_recipe = live
                         .as_ref()
                         .map_or(hex_state::FlagRecipe::NONE, |l| l.fault_recipes[k]);
+                    let wide_w = if order_this { 8 } else { 16 };
                     let fails = emit_zero_scan_probe(
                         &mut a,
                         zs,
-                        16,
+                        wide_w,
                         false,
                         i.ip(),
                         i.len() as u8,
                         h_recipe,
                         order_this,
+                        cfg.has_lrcpc,
                         order_stack,
                         insn_map,
                         flag_recipes,
@@ -6201,6 +6245,7 @@ pub fn compile_trace_into_scratch(
                         a.patch(fbr);
                     }
                     cur_nzcv = None;
+                    lazy_clear = false;
                     ea_cache = emit::EaCache::None;
                     ea_extra = EA_EXTRA_EMPTY;
                     mem_cache.clear();
@@ -8753,26 +8798,28 @@ pub fn compile_trace_into_scratch(
                 a.add_imm(12, 15, disp as u32 + 7, false, 64, false);
             }
             let wide_reentry = a.pos();
-            // Hot 16-byte steady-state zero-scan loop (with exact `cmp cnt, lim` fault recipe!).
-            let fails16 = emit_zero_scan_probe(
+            let wide_w = if zs_order_mem { 8 } else { 16 };
+            // Hot 16B (ST) or aligned 8B acquire (MT) steady-state zero-scan loop!
+            let fails_wide = emit_zero_scan_probe(
                 &mut a,
                 zs,
-                16,
+                wide_w,
                 true,
                 head_i.ip(),
                 head_i.len() as u8,
                 cmp_recipe,
                 zs_order_mem,
+                cfg.has_lrcpc,
                 order_stack,
                 insn_map,
                 flag_recipes,
             );
             a.back(cont_cc, wide_reentry);
-            let done16 = a.b_uncond();
+            let done_wide = a.b_uncond();
 
-            // Hot 4-byte tail zero-scan loop (handles remaining 4..15 bytes in 1..3 probes!).
+            // Hot 4-byte tail zero-scan loop (handles remaining 4..15B ST or aligned 4B MT!).
             let try4 = a.pos();
-            for &fbr in fails16.as_slice() {
+            for &fbr in fails_wide.as_slice() {
                 a.target(fbr, try4);
             }
             let fails4 = emit_zero_scan_probe(
@@ -8784,6 +8831,7 @@ pub fn compile_trace_into_scratch(
                 head_i.len() as u8,
                 cmp_recipe,
                 zs_order_mem,
+                cfg.has_lrcpc,
                 order_stack,
                 insn_map,
                 flag_recipes,
@@ -8796,7 +8844,7 @@ pub fn compile_trace_into_scratch(
             if let Some(at) = zs_entry_done {
                 a.target(at, wide_done);
             }
-            a.target(done16, wide_done);
+            a.target(done_wide, wide_done);
             a.target(done4, wide_done);
             let need_done_lazy = live.as_ref().map_or(true, |l| {
                 l.mem_out[zs.tail] != 0 || l.fall_recipes[zs.tail].op != FlagOp::None
