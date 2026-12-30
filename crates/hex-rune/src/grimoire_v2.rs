@@ -1198,12 +1198,10 @@ mod runtime_cache {
             *STREAM.lock() = Some(streamed);
             VIEW_CLOSING.store(false, Release);
             LAST_HIT_TICK.store(cntvct(), Relaxed);
-            // Existing cache was recorded under `mt=1` (`single_thread=false`): pre-enable
-            // multi-threaded mode at ProcessInit so warm runs hit all cached startup traces
-            // directly instead of compiling & invalidating ~12k throwaway `mt=0` traces!
-            if cnt > 0 {
-                crate::dispatch::mark_multi_threaded_from_cache();
-            }
+            // Do NOT pre-enable MULTI_THREADED at ProcessInit: doing so forces TSO barriers
+            // onto single-threaded phases (e.g., 3.2x slowdown on mem_stream_unaligned). When
+            // a 2nd thread actually starts, enter_multithreaded() invalidates ST blocks and
+            // subsequent lookups serve the warm mt=1 Grimoire v2 entries immediately.
         }
 
         let mut rec = REC.lock();

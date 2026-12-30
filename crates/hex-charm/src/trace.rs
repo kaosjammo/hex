@@ -683,6 +683,20 @@ fn try_decode_pre_ec_wrapper(
                             break;
                         }
                         let n = read(tgt, &mut bytes);
+                        if n >= 14
+                            && is_readonly(tgt)
+                            && bytes[..10]
+                                == [0x48, 0x8b, 0xc4, 0x48, 0x89, 0x58, 0x20, 0x55, 0x5d, 0xe9]
+                        {
+                            let rel = i32::from_le_bytes([
+                                bytes[10], bytes[11], bytes[12], bytes[13],
+                            ]);
+                            let ec_tgt = tgt.wrapping_add(14).wrapping_add_signed(rel as i64);
+                            if is_ec(ec_tgt) {
+                                tgt = ec_tgt;
+                                break;
+                            }
+                        }
                         if n < 2 {
                             break;
                         }

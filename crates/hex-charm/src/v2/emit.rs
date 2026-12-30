@@ -74,6 +74,7 @@ pub(super) struct EmitCtx {
     pub nan_payload_live: u16,
     pub xmm_hi64_clobber_ok: u16,
     pub xmm_hi96_clobber_ok: u16,
+    pub xmm_hi96_dead: u16,
     pub save_t0: bool,
     pub daz_active: bool,
     pub spec_fp: bool,
@@ -1550,6 +1551,45 @@ pub(super) fn try_fuse_shift_and(
     })
 }
 
+/// ALCHEMY-proven 2-instruction shift+NOT fusion:
+/// `SAR/SHR/SHL/ROR/ROL rd, #k; NOT rd` (when shift flags are dead) -> single `MVN rd, rd, <shift> #k`.
+pub(super) fn try_fuse_shift_not(a: &mut Asm, i0: &I, i1: &I) -> bool {
+    if i0.has_lock_prefix()
+        || i1.has_lock_prefix()
+        || i1.mnemonic() != Not
+        || i0.op0_kind() != OpKind::Register
+        || i1.op0_kind() != OpKind::Register
+        || i0.op0_register() != i1.op0_register()
+    {
+        return false;
+    }
+    let w = width(i0, 0);
+    if !matches!(w, 32 | 64) || width(i1, 0) != w {
+        return false;
+    }
+    let (shift_ty, is_rol) = match i0.mnemonic() {
+        Shl | Sal => (0u32, false),
+        Shr => (1u32, false),
+        Sar => (2u32, false),
+        Ror => (3u32, false),
+        Rol => (3u32, true),
+        _ => return false,
+    };
+    let Ok(raw) = i0.try_immediate(1) else {
+        return false;
+    };
+    let raw_k = (raw as u32) & (w - 1);
+    if raw_k == 0 {
+        return false;
+    }
+    let k = if is_rol { (w - raw_k) & (w - 1) } else { raw_k };
+    let d = gpr(i0.op0_register());
+    let sf = u32::from(w == 64) << 31;
+    // orn rd, xzr/wzr, rd, <shift> #k == mvn rd, rd, <shift> #k
+    a.emit(sf | 0x2a20_0000 | (shift_ty << 22) | (d << 16) | (k << 10) | (ZR << 5) | d);
+    true
+}
+
 /// 3-instruction shifted-operand ALU fusion:
 /// `MOV rd, rs; SHL/SHR/SAR/ROR rd, #k; XOR/OR/AND/ADD rd, rm` -> single ARM64 shifted-register op!
 /// Directly fuses xorshift/hash idioms (`mov ecx, esi; shr ecx, 13; xor ecx, esi` -> `eor w0, w25, w25, lsr #13`).
@@ -1647,6 +1687,52 @@ pub(super) fn try_fuse_simd_pair(
 ) -> bool {
     let m0 = i0.mnemonic();
     let m1 = i1.mnemonic();
+    // Redundant-zero elimination: `xorps/xorpd/pxor xmm_d, xmm_d` before scalar op that writes
+    // `s_d`/`d_d` (ARM64 scalar FP write already zeroes upper bits of `q_d`!).
+    if matches!(m0, Xorps | Xorpd | Pxor)
+        && i0.op0_kind() == OpKind::Register
+        && i0.op1_kind() == OpKind::Register
+        && i0.op0_register().is_xmm()
+        && i0.op0_register() == i0.op1_register()
+        && i1.op0_kind() == OpKind::Register
+        && i1.op0_register() == i0.op0_register()
+        && let Some(d) = xmm_host(i0.op0_register(), ctx1.xmm_remap)
+    {
+        let d_num = i0.op0_register().number();
+        if matches!(m1, Sqrtss | Sqrtsd)
+            && i1.op1_kind() == OpKind::Register
+            && i1.op1_register().is_xmm()
+            && i1.op1_register() != i0.op0_register()
+        {
+            let nan_live = (ctx1.nan_payload_live & (1u16 << d_num)) != 0;
+            if ctx1.spec_fp || !nan_live {
+                let is_f64 = m1 == Sqrtsd;
+                let s = if let Some(v) = xmm_host(i1.op1_register(), ctx1.xmm_remap) {
+                    v
+                } else {
+                    a.vldr_uimm(15, 17, off::xmm(i1.op1_register().number()), if is_f64 { 64 } else { 32 });
+                    15
+                };
+                let ty = u32::from(is_f64) << 22;
+                a.emit(0x1e21_c000 | ty | (s << 5) | d); // fsqrt s_d/d_d, s_s/d_s (zeroes upper bits!)
+                return true;
+            }
+        }
+        if matches!(m1, Cvtsi2ss | Cvtsi2sd)
+            && i1.op1_kind() == OpKind::Register
+            && i1.op1_register().is_gpr()
+        {
+            let iw = width(i1, 1);
+            if matches!(iw, 32 | 64) {
+                let is_f64 = m1 == Cvtsi2sd;
+                let sf = u32::from(iw == 64) << 31;
+                let ty = u32::from(is_f64) << 22;
+                let src = gpr(i1.op1_register());
+                a.emit(sf | 0x1e22_0000 | ty | (src << 5) | d); // scvtf s_d/d_d, w/x_src (zeroes upper bits!)
+                return true;
+            }
+        }
+    }
     if matches!(m0, Movd | Movq)
         && m1 == Pshufd
         && i0.op0_kind() == OpKind::Register
@@ -5143,6 +5229,20 @@ fn emit_simd_fast(
             let dst_num = i.op0_register().number();
             let dst_host = xmm_host(i.op0_register(), ctx.xmm_remap);
             let imm = i.immediate8() as u32;
+            // Scalar-lane-only fast path: ONLY when bits 32..127 of `dst` are provably DEAD
+            // (`xmm_hi96_dead`, NOT merely previously-zero!), `shufps` only needs `dst[imm8 & 3]`.
+            if m == Shufps
+                && i.op1_kind() == OpKind::Register
+                && (ctx.xmm_hi96_dead & (1u16 << dst_num)) != 0
+                && let Some(v) = dst_host
+            {
+                let idx = imm & 3;
+                if idx != 0 {
+                    let imm5 = (idx << 3) | 4;
+                    a.emit(0x5e00_0400 | (imm5 << 16) | (v << 5) | v); // mov s_v, v_v.s[idx]
+                }
+                return Outcome::keep();
+            }
             // Fast path when both `dst` and `src` are spilled (`xmm14`/`xmm15`) and `shufps` is a splat!
             if dst_host.is_none()
                 && m == Shufps
@@ -6009,18 +6109,27 @@ fn emit_simd_fast(
             }
             Outcome::keep()
         }
-        Cvttss2si | Cvttsd2si if i.op0_kind() == OpKind::Register && i.op0_register().is_gpr() => {
-            let is_f64 = m == Cvttsd2si;
+        Cvtss2si | Cvtsd2si | Cvttss2si | Cvttsd2si
+            if i.op0_kind() == OpKind::Register && i.op0_register().is_gpr() =>
+        {
+            let is_f64 = matches!(m, Cvtsd2si | Cvttsd2si);
+            let round = matches!(m, Cvtss2si | Cvtsd2si);
             let iw = width(i, 0);
             if !matches!(iw, 32 | 64) {
                 return Outcome::UNHANDLED;
             }
             let d = gpr(i.op0_register());
-            let Some(s) = load_xmm(a, i, 1, if is_f64 { 64 } else { 32 }, 15, ctx) else {
+            let Some(raw_s) = load_xmm(a, i, 1, if is_f64 { 64 } else { 32 }, 15, ctx) else {
                 return Outcome::UNHANDLED;
             };
             let sf = u32::from(iw == 64) << 31;
             let ty = u32::from(is_f64) << 22;
+            let s = if round {
+                a.emit(0x1e27_4000 | ty | (raw_s << 5) | 15); // frintx s15/d15, raw_s
+                15
+            } else {
+                raw_s
+            };
             a.emit(sf | 0x1e38_0000 | ty | (s << 5) | d);
             a.add_imm(T2, d, 1, false, iw, true);
             let br_ovf = a.branch(6);
@@ -6095,12 +6204,18 @@ fn emit_simd_fast(
             }
             Outcome::clobber()
         }
-        Cvttps2dq if !ctx.daz_active && i.op0_register().is_xmm() => {
-            // Pure 7-insn branchless NEON 4xf32 -> 4xi32 truncate (100% IEEE-754 + x86 0x80000000 indefinite exact!).
+        Cvttps2dq | Cvtps2dq if !ctx.daz_active && i.op0_register().is_xmm() => {
+            // Pure branchless NEON 4xf32 -> 4xi32 (100% IEEE-754 + x86 0x80000000 indefinite exact!).
             let dst_num = i.op0_register().number();
             let dst_host = xmm_host(i.op0_register(), ctx.xmm_remap);
-            let Some(s) = load_xmm(a, i, 1, 128, 14, ctx) else {
+            let Some(raw_s) = load_xmm(a, i, 1, 128, 14, ctx) else {
                 return Outcome::UNHANDLED;
+            };
+            let s = if m == Cvtps2dq {
+                a.emit(0x6e21_9800 | (raw_s << 5) | 14); // frintx v14.4s, raw_s.4s (raises IXC like x86!)
+                14
+            } else {
+                raw_s
             };
             let out_v = dst_host.unwrap_or(14);
             a.emit(0x4f02_65ef); // movi v15.4s, #0x4f, lsl #24 (2147483648.0f = 2^31)

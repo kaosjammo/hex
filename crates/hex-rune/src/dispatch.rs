@@ -36,11 +36,6 @@ pub fn effective_single_thread(cfg: config::Config) -> bool {
 }
 
 #[inline]
-pub fn mark_multi_threaded_from_cache() {
-    MULTI_THREADED.store(true, Ordering::SeqCst);
-}
-
-#[inline]
 pub fn effective_daz_active() -> bool {
     DAZ_ACTIVE.load(Ordering::Acquire)
 }
@@ -663,6 +658,7 @@ fn compile_v2_fast(
     } else {
         COMPILED.fetch_add(1, Relaxed);
     }
+    scratch.trim_if_oversized();
     BYTES.fetch_add(host_len as u64, Relaxed);
     GUEST.fetch_add(guest_len as u64, Relaxed);
     Some(entry)
@@ -784,12 +780,29 @@ fn compile(rip: u64, ticket: u64, epoch: u64, cfg: config::Config) -> Option<Com
     Some(entry)
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum EcExportKind {
     Other,
     ThreadCreate,
     Memcpy,
     Memset,
+    Memcmp,
+    Strcmp,
+    Strlen,
+    Floorf,
+    Ceilf,
+    Truncf,
+    Roundf,
+    Floor,
+    Ceil,
+    Trunc,
+    Round,
+    Fabsf,
+    Fabs,
+    Sqrtf,
+    Sqrt,
+    Lroundf,
+    Llround,
 }
 
 fn classify_ec_export(pc: u64) -> EcExportKind {
@@ -842,6 +855,40 @@ fn classify_ec_export(pc: u64) -> EcExportKind {
     if exp_rva == 0 {
         return EcExportKind::Other;
     }
+    let target_rva = (pc - mod_base) as u32;
+    // ARM64X PE DLLs (e.g., Hangover Wine's ucrtbase.dll / kernel32.dll) point their in-memory
+    // Export Table at `.hexpthk` fast-forward thunks, while x86-64 code calls the ARM64EC body
+    // (`#func`). Reverse-lookup `target_rva` in `IMAGE_ARM64EC_METADATA.RedirectionMetadata`
+    // to recover the `.hexpthk` export RVA so export-name matching actually succeeds!
+    let mut alt_rvas = [0u32; 8];
+    let mut alt_len = 0usize;
+    let lc_rva = read_u32_at(mod_base.wrapping_add(lfanew as u64 + 0xd8)).unwrap_or(0);
+    if lc_rva != 0 {
+        let lc = mod_base.wrapping_add(lc_rva as u64);
+        let chpe_va = read_u64_at(lc.wrapping_add(0xc8)).unwrap_or(0);
+        if chpe_va >= mod_base && chpe_va < mod_base.wrapping_add(0x2000_0000) {
+            let redir_rva = read_u32_at(chpe_va.wrapping_add(0x10)).unwrap_or(0);
+            let redir_cnt = read_u32_at(chpe_va.wrapping_add(0x34)).unwrap_or(0).min(16384);
+            if redir_rva != 0 && redir_cnt > 0 {
+                let redir_base = mod_base.wrapping_add(redir_rva as u64);
+                for ri in 0..redir_cnt {
+                    let off = redir_base.wrapping_add((ri as u64) * 8);
+                    let Some(dst) = read_u32_at(off.wrapping_add(4)) else {
+                        break;
+                    };
+                    if dst == target_rva {
+                        if let Some(src) = read_u32_at(off)
+                            && src != 0
+                            && alt_len < alt_rvas.len()
+                        {
+                            alt_rvas[alt_len] = src;
+                            alt_len += 1;
+                        }
+                    }
+                }
+            }
+        }
+    }
     let exp = mod_base.wrapping_add(exp_rva as u64);
     let num_names = read_u32_at(exp.wrapping_add(0x18)).unwrap_or(0).min(8192);
     let funcs_rva = read_u32_at(exp.wrapping_add(0x1c)).unwrap_or(0);
@@ -850,7 +897,6 @@ fn classify_ec_export(pc: u64) -> EcExportKind {
     if funcs_rva == 0 || names_rva == 0 || ords_rva == 0 {
         return EcExportKind::Other;
     }
-    let target_rva = (pc - mod_base) as u32;
     let mut name_buf = [0u8; 48];
     let has_ci = |hay: &[u8], needle: &[u8]| -> bool {
         hay.windows(needle.len())
@@ -863,27 +909,46 @@ fn classify_ec_export(pc: u64) -> EcExportKind {
         let Some(fn_rva) = read_u32_at(mod_base.wrapping_add(funcs_rva as u64 + (ord as u64) * 4)) else {
             continue;
         };
-        if fn_rva == target_rva {
+        if fn_rva == target_rva || alt_rvas[..alt_len].contains(&fn_rva) {
             let Some(name_rva) = read_u32_at(mod_base.wrapping_add(names_rva as u64 + (idx as u64) * 4)) else {
-                return EcExportKind::Other;
+                continue;
             };
             let n = read(mod_base.wrapping_add(name_rva as u64), &mut name_buf);
             let end = name_buf[..n].iter().position(|&b| b == 0).unwrap_or(n);
-            let s = &name_buf[..end];
-            if s == b"memcpy" || s == b"memmove" {
-                return EcExportKind::Memcpy;
+            let raw = &name_buf[..end];
+            let s = raw.strip_prefix(b"_o_").unwrap_or(raw);
+            let kind = match s {
+                b"memcpy" | b"memmove" => EcExportKind::Memcpy,
+                b"memset" => EcExportKind::Memset,
+                b"memcmp" => EcExportKind::Memcmp,
+                b"strcmp" => EcExportKind::Strcmp,
+                b"strlen" => EcExportKind::Strlen,
+                b"floorf" => EcExportKind::Floorf,
+                b"ceilf" => EcExportKind::Ceilf,
+                b"truncf" => EcExportKind::Truncf,
+                b"roundf" => EcExportKind::Roundf,
+                b"floor" => EcExportKind::Floor,
+                b"ceil" => EcExportKind::Ceil,
+                b"trunc" => EcExportKind::Trunc,
+                b"round" => EcExportKind::Round,
+                b"fabsf" => EcExportKind::Fabsf,
+                b"fabs" => EcExportKind::Fabs,
+                b"sqrtf" => EcExportKind::Sqrtf,
+                b"sqrt" => EcExportKind::Sqrt,
+                b"lroundf" => EcExportKind::Lroundf,
+                b"llround" => EcExportKind::Llround,
+                _ if has_ci(raw, b"thread")
+                    || has_ci(raw, b"workitem")
+                    || has_ci(raw, b"tpalloc")
+                    || has_ci(raw, b"fiber") =>
+                {
+                    EcExportKind::ThreadCreate
+                }
+                _ => EcExportKind::Other,
+            };
+            if kind != EcExportKind::Other {
+                return kind;
             }
-            if s == b"memset" {
-                return EcExportKind::Memset;
-            }
-            if has_ci(s, b"thread")
-                || has_ci(s, b"workitem")
-                || has_ci(s, b"tpalloc")
-                || has_ci(s, b"fiber")
-            {
-                return EcExportKind::ThreadCreate;
-            }
-            return EcExportKind::Other;
         }
     }
     EcExportKind::Other
@@ -910,10 +975,56 @@ fn compile_ec_stub_entry(
         return None;
     }
     let order_mem = !effective_single_thread(cfg) && !cfg.charm.v2_diag_no_barriers;
-    let code = match kind {
-        EcExportKind::Memcpy => hex_charm::v2::compile_inline_memcpy_stub(order_mem),
-        EcExportKind::Memset => hex_charm::v2::compile_inline_memset_stub(order_mem),
-        _ => hex_charm::v2::compile_ec_stub(f, entry_thunk),
+    let fp_ok = cfg.crt_intrinsics && !effective_daz_active();
+    let code = if cfg.crt_intrinsics {
+        match kind {
+            EcExportKind::Memcpy => hex_charm::v2::compile_inline_memcpy_stub(order_mem),
+            EcExportKind::Memset => hex_charm::v2::compile_inline_memset_stub(order_mem),
+            EcExportKind::Memcmp => hex_charm::v2::compile_inline_memcmp_stub(order_mem),
+            EcExportKind::Strcmp => hex_charm::v2::compile_inline_strcmp_stub(order_mem),
+            EcExportKind::Strlen => hex_charm::v2::compile_inline_strlen_stub(order_mem),
+            EcExportKind::Fabsf => hex_charm::v2::compile_inline_fabs_stub(false),
+            EcExportKind::Fabs => hex_charm::v2::compile_inline_fabs_stub(true),
+            EcExportKind::Floorf if fp_ok => {
+                hex_charm::v2::compile_inline_fp_round_stub(0x1e25_4000, false, f, entry_thunk)
+            }
+            EcExportKind::Ceilf if fp_ok => {
+                hex_charm::v2::compile_inline_fp_round_stub(0x1e24_c000, false, f, entry_thunk)
+            }
+            EcExportKind::Truncf if fp_ok => {
+                hex_charm::v2::compile_inline_fp_round_stub(0x1e25_c000, false, f, entry_thunk)
+            }
+            EcExportKind::Roundf if fp_ok => {
+                hex_charm::v2::compile_inline_fp_round_stub(0x1e26_4000, false, f, entry_thunk)
+            }
+            EcExportKind::Floor if fp_ok => {
+                hex_charm::v2::compile_inline_fp_round_stub(0x1e65_4000, true, f, entry_thunk)
+            }
+            EcExportKind::Ceil if fp_ok => {
+                hex_charm::v2::compile_inline_fp_round_stub(0x1e64_c000, true, f, entry_thunk)
+            }
+            EcExportKind::Trunc if fp_ok => {
+                hex_charm::v2::compile_inline_fp_round_stub(0x1e65_c000, true, f, entry_thunk)
+            }
+            EcExportKind::Round if fp_ok => {
+                hex_charm::v2::compile_inline_fp_round_stub(0x1e66_4000, true, f, entry_thunk)
+            }
+            EcExportKind::Sqrtf if fp_ok => {
+                hex_charm::v2::compile_inline_sqrt_stub(false, f, entry_thunk)
+            }
+            EcExportKind::Sqrt if fp_ok => {
+                hex_charm::v2::compile_inline_sqrt_stub(true, f, entry_thunk)
+            }
+            EcExportKind::Lroundf if fp_ok => {
+                hex_charm::v2::compile_inline_lroundf_stub(f, entry_thunk)
+            }
+            EcExportKind::Llround if fp_ok => {
+                hex_charm::v2::compile_inline_llround_stub(f, entry_thunk)
+            }
+            _ => hex_charm::v2::compile_ec_stub(f, entry_thunk),
+        }
+    } else {
+        hex_charm::v2::compile_ec_stub(f, entry_thunk)
     };
     let host_start = match hex_ward::try_emit(&code) {
         Ok(addr) => addr,

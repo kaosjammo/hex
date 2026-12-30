@@ -16,6 +16,8 @@ pub struct Config {
     #[allow(dead_code)]
     pub strict_tso: bool,
     pub strict_fp_nan: bool,
+    #[cfg_attr(not(target_arch = "arm64ec"), allow(dead_code))]
+    pub crt_intrinsics: bool,
     pub host_arm64_features: crate::cpu::HostArm64Features,
     pub charm: hex_charm::CharmConfig,
     pub mb: usize,
@@ -40,6 +42,7 @@ impl Config {
             profile: false,
             strict_tso: false,
             strict_fp_nan: false,
+            crt_intrinsics: true,
             host_arm64_features,
             charm: Default::default(),
             mb: 64,
@@ -178,6 +181,10 @@ pub fn init() {
                     cfg.strict_fp_nan = flag;
                 }
                 "HEX_SINGLE_THREAD" => v2.single_thread = flag,
+                "HEX_CRT_INTRINSICS" => {
+                    v2.crt_intrinsics = flag;
+                    cfg.crt_intrinsics = flag;
+                }
                 "HEX_V2_DIAG_UNSAFE_NO_BARRIERS" => v2.charm.v2_diag_no_barriers = flag,
                 "HEX_V2_CHAIN" => v2.chain = flag,
                 "HEX_V2_INLINE_IBC" => v2.ibc = flag,

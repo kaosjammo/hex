@@ -740,6 +740,8 @@ pub(crate) struct V2Live {
     /// Fall-through lazy-flag recipe to emit after a backward loop-continue `Jcc` when the taken
     /// target kills flags (e.g. `ucomiss; ja loop_head` rejecting pixels before shading).
     pub fall_recipes: SmallArr<hex_state::FlagRecipe, 64>,
+    /// True if instruction `k` may fault (false for RO loads and proven-mapped bracketed stack spans).
+    pub may_fault: SmallArr<bool, 64>,
     /// True at instruction `k` iff incoming `st.nzcv` and `st.recipe` are both `None`
     /// (safe to expose `k` as an independent canonical entry point in WARD).
     pub clean_entry: SmallArr<bool, 64>,
@@ -899,6 +901,10 @@ pub(crate) fn analyse_v2(
     let linear = t.is_linear;
     // Fast-path: if no instruction in the trace writes arithmetic flags, skip Pass 1 and Pass 2!
     if !t.has_flag_writer {
+        let mut mf_fast = SmallArr::filled(false, n);
+        for (k, i) in t.insns.iter().enumerate() {
+            mf_fast[k] = may_fault(i) && !ro_safe.get(k).copied().unwrap_or(false);
+        }
         return V2Live {
             writes: SmallArr::filled(0, n),
             mem_out: SmallArr::filled(ALL, n),
@@ -911,6 +917,7 @@ pub(crate) fn analyse_v2(
             save_t0: SmallArr::filled(false, n),
             exit_recipes: SmallArr::filled(hex_state::FlagRecipe::NONE, n),
             fall_recipes: SmallArr::filled(hex_state::FlagRecipe::NONE, n),
+            may_fault: mf_fast,
             clean_entry: SmallArr::filled(true, n),
             join_nzcv: SmallArr::filled(None, if linear { 0 } else { n }),
         };
@@ -2105,6 +2112,7 @@ pub(crate) fn analyse_v2(
         save_t0,
         exit_recipes,
         fall_recipes,
+        may_fault: faults_arr,
         clean_entry,
         join_nzcv,
     }

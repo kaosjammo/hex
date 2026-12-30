@@ -142,10 +142,7 @@ fn exit(
 /// Emit a fast inline ARM64EC launch stub for a validated native EC function `target_f`
 /// and its entry thunk `entry_thunk`. Caller enters at offset 0 (via IBC) or +4 (direct).
 /// Saves caller's RAS LR and outer `(ras_base_sp, ras_top_sp)` on emulator `sp` so
-/// `RetToEntryThunk` jumps straight back to the caller's landing pad with zero IBC lookup.
-pub fn compile_ec_stub(target_f: u64, entry_thunk: u64) -> Vec<u32> {
-    let mut a = Asm::default();
-    a.emit(0xd503201f); // revocable NOP gate (offset 0)
+fn emit_ec_stub_body(a: &mut Asm, target_f: u64, entry_thunk: u64) {
     a.ldr_post(12, 15, 8, 64); // ldr x12, [x15], #8 (pop guest return RIP; fault-safe before sp push!)
     a.str_pre(30, 31, -16, 64); // push saved_lr on emulator sp (outer ras_base/top saved by nested hex_v2_enter!)
     a.mov(30, 12); // x30 = guest return RIP (ARM64EC LR)
@@ -167,6 +164,13 @@ pub fn compile_ec_stub(target_f: u64, entry_thunk: u64) -> Vec<u32> {
     a.emit((target_f >> 32) as u32);
     a.emit(entry_thunk as u32);
     a.emit((entry_thunk >> 32) as u32);
+}
+
+/// `RetToEntryThunk` jumps straight back to the caller's landing pad with zero IBC lookup.
+pub fn compile_ec_stub(target_f: u64, entry_thunk: u64) -> Vec<u32> {
+    let mut a = Asm::default();
+    a.emit(0xd503201f); // revocable NOP gate (offset 0)
+    emit_ec_stub_body(&mut a, target_f, entry_thunk);
     a.code
 }
 
@@ -235,16 +239,27 @@ pub fn compile_inline_memcpy_stub(order_memory: bool) -> Vec<u32> {
     a.cmp(9, 2);
     let bwd = a.branch(hex_spell::arm64::LO);
 
-    // Forward 32-byte NEON loop + overlap-safe binary-decomposition tail (16, 8, 4, 2, 1).
+    // Forward 64-byte unrolled NEON loop + 32-byte + binary-decomposition tail (16, 8, 4, 2, 1).
     a.mov(6, 0);
     a.mov(7, 1);
     a.mov(12, 2);
-    let fwd_loop = a.pos();
+    a.sub_imm(ZR, 12, 64, false, 64, true);
+    let lt64 = a.branch(hex_spell::arm64::LO);
+    let fwd64 = a.pos();
+    a.emit(0xacc1_3cee); // ldp q14, q15, [x7], #32
+    a.emit(0xac81_3cce); // stp q14, q15, [x6], #32
+    a.emit(0xacc1_3cee); // ldp q14, q15, [x7], #32
+    a.emit(0xac81_3cce); // stp q14, q15, [x6], #32
+    a.sub_imm(12, 12, 64, false, 64, false);
+    a.sub_imm(ZR, 12, 64, false, 64, true);
+    a.back(hex_spell::arm64::HS, fwd64);
+    a.patch(lt64);
+    a.sub_imm(ZR, 12, 32, false, 64, true);
+    let lt32_tail = a.branch(hex_spell::arm64::LO);
     a.emit(0xacc1_3cee); // ldp q14, q15, [x7], #32
     a.emit(0xac81_3cce); // stp q14, q15, [x6], #32
     a.sub_imm(12, 12, 32, false, 64, false);
-    a.sub_imm(ZR, 12, 32, false, 64, true);
-    a.back(hex_spell::arm64::HS, fwd_loop);
+    a.patch(lt32_tail);
 
     let done_fwd0 = a.cbz(12, 64);
     let no16 = a.tbz(12, 4);
@@ -357,11 +372,20 @@ pub fn compile_inline_memset_stub(order_memory: bool) -> Vec<u32> {
     a.patch(gt32);
     a.mov(6, 0);
     a.mov(12, 2);
-    let loop32 = a.pos();
+    a.sub_imm(ZR, 12, 64, false, 64, true);
+    let ms_lt64 = a.branch(hex_spell::arm64::LO);
+    let loop64 = a.pos();
+    a.emit(0xac81_38ce); // stp q14, q14, [x6], #32
+    a.emit(0xac81_38ce); // stp q14, q14, [x6], #32
+    a.sub_imm(12, 12, 64, false, 64, false);
+    a.sub_imm(ZR, 12, 64, false, 64, true);
+    a.back(hex_spell::arm64::HS, loop64);
+    a.patch(ms_lt64);
+    a.sub_imm(ZR, 12, 32, false, 64, true);
+    let ms_lt32 = a.branch(hex_spell::arm64::LO);
     a.emit(0xac81_38ce); // stp q14, q14, [x6], #32
     a.sub_imm(12, 12, 32, false, 64, false);
-    a.sub_imm(ZR, 12, 32, false, 64, true);
-    a.back(hex_spell::arm64::HS, loop32);
+    a.patch(ms_lt32);
     let done_loop0 = a.cbz(12, 64);
     a.sub_imm(12, 2, 32, false, 64, false);
     a.add(6, 0, 12);
@@ -376,6 +400,220 @@ pub fn compile_inline_memset_stub(order_memory: bool) -> Vec<u32> {
     a.patch(done_zero);
     a.ldr_post(6, 15, 8, 64); // pop guest return RIP
     a.emit(0xd65f_03c0); // hardware RAS ret
+    a.code
+}
+
+/// Fast inline `memcmp(rcx=a, rdx=b, r8=len) -> eax (-1, 0, +1)` directly in JIT context.
+pub fn compile_inline_memcmp_stub(order_memory: bool) -> Vec<u32> {
+    let mut a = Asm::default();
+    a.emit(0xd503_201f); // revocable NOP gate
+    a.mov(8, ZR); // RAX = 0
+    a.stur(ZR, 16, hex_state::lazy_flags::OP_OFF, 64);
+    let done_zero = a.cbz(2, 64);
+    a.mov(6, 0);
+    a.mov(7, 1);
+    a.mov(12, 2);
+    a.sub_imm(ZR, 12, 8, false, 64, true);
+    let lt8 = a.branch(hex_spell::arm64::LO);
+    let loop8 = a.pos();
+    a.ldr_post(9, 6, 8, 64);
+    a.ldr_post(10, 7, 8, 64);
+    a.cmp(9, 10);
+    let diff8 = a.branch(hex_spell::arm64::NE);
+    a.sub_imm(12, 12, 8, false, 64, false);
+    a.sub_imm(ZR, 12, 8, false, 64, true);
+    a.back(hex_spell::arm64::HS, loop8);
+
+    a.patch(lt8);
+    let done_eq = a.cbz(12, 64);
+    let loop1 = a.pos();
+    a.ldr_post(9, 6, 1, 8);
+    a.ldr_post(10, 7, 1, 8);
+    a.op(0x6b00_0000, ZR, 9, 10); // cmp w9, w10
+    let diff1 = a.branch(hex_spell::arm64::NE);
+    a.sub_imm(12, 12, 1, false, 64, true);
+    a.back(hex_spell::arm64::NE, loop1);
+    let done_eq2 = a.b_uncond();
+
+    a.patch(diff8);
+    a.emit(0xdac0_0d29); // rev x9, x9
+    a.emit(0xdac0_0d4a); // rev x10, x10
+    a.cmp(9, 10);
+    a.patch(diff1);
+    // HI (8) -> w8 = 1; LO -> w8 = -1 (0xffff_ffff)
+    a.emit(0x1a9f_97e8); // cset w8, hi (csinc w8, wzr, wzr, ls)
+    a.emit(0x5a9f_2108); // csinv w8, w8, wzr, hs (if hs -> w8=1, else ~0 = -1)
+
+    for p in [done_eq, done_eq2] {
+        a.patch(p);
+    }
+    if order_memory {
+        a.emit(DMB_LD);
+    }
+    a.patch(done_zero);
+    a.ldr_post(6, 15, 8, 64);
+    a.emit(0xd65f_03c0);
+    a.code
+}
+
+/// Fast inline `strcmp(rcx=a, rdx=b) -> eax (-1, 0, +1)` directly in JIT context.
+pub fn compile_inline_strcmp_stub(order_memory: bool) -> Vec<u32> {
+    let mut a = Asm::default();
+    a.emit(0xd503_201f); // revocable NOP gate
+    a.stur(ZR, 16, hex_state::lazy_flags::OP_OFF, 64);
+    a.mov(6, 0);
+    a.mov(7, 1);
+    let loop1 = a.pos();
+    a.ldr_post(9, 6, 1, 8);
+    a.ldr_post(10, 7, 1, 8);
+    a.op(0x6b00_0000, ZR, 9, 10); // cmp w9, w10
+    let diff = a.branch(hex_spell::arm64::NE);
+    let done_z = a.cbz(9, 32);
+    let back = a.b_uncond();
+    a.target(back, loop1);
+    a.patch(done_z);
+    a.mov(8, ZR);
+    let done_eq = a.b_uncond();
+    a.patch(diff);
+    a.emit(0x1a9f_97e8); // cset w8, hi
+    a.emit(0x5a9f_2108); // csinv w8, w8, wzr, hs
+    a.patch(done_eq);
+    if order_memory {
+        a.emit(DMB_LD);
+    }
+    a.ldr_post(6, 15, 8, 64);
+    a.emit(0xd65f_03c0);
+    a.code
+}
+
+/// Fast page-fault-safe inline `strlen(rcx=s) -> rax` using aligned 8-byte SWAR scan.
+pub fn compile_inline_strlen_stub(order_memory: bool) -> Vec<u32> {
+    let mut a = Asm::default();
+    a.emit(0xd503_201f); // revocable NOP gate
+    a.stur(ZR, 16, hex_state::lazy_flags::OP_OFF, 64);
+    a.mov(6, 0);
+    let align_loop = a.pos();
+    let enc7 = hex_spell::arm64::encode_logical_imm(7, 64).unwrap();
+    a.emit(0xf200_0000 | enc7 | (6 << 5) | ZR); // tst x6, #7
+    let aligned = a.branch(hex_spell::arm64::EQ);
+    a.ldr_post(9, 6, 1, 8);
+    let found_head = a.cbz(9, 32);
+    let back_align = a.b_uncond();
+    a.target(back_align, align_loop);
+
+    a.patch(aligned);
+    let enc01 = hex_spell::arm64::encode_logical_imm(0x0101_0101_0101_0101u64, 64).unwrap();
+    let enc80 = hex_spell::arm64::encode_logical_imm(0x8080_8080_8080_8080u64, 64).unwrap();
+    a.emit(0xb200_0000 | enc01 | (ZR << 5) | 10); // mov x10, #0x0101...
+    a.emit(0xb200_0000 | enc80 | (ZR << 5) | 12); // mov x12, #0x8080...
+    let swar = a.pos();
+    a.ldr_post(9, 6, 8, 64);
+    a.sub(11, 9, 10); // sub x11, x9, x10
+    a.op(0x8a20_0000, 11, 11, 9); // bic x11, x11, x9
+    a.op(0xea00_0000, ZR, 11, 12); // tst x11, x12
+    a.back(hex_spell::arm64::EQ, swar);
+
+    a.op(0x8a00_0000, 11, 11, 12); // and x11, x11, x12
+    a.emit(0xdac0_016b); // rbit x11, x11
+    a.emit(0xdac0_116b); // clz x11, x11
+    a.sub_imm(6, 6, 8, false, 64, false);
+    a.emit(0x8b4b_0ccc); // add x12, x6, x11, lsr #3
+    a.sub(8, 12, 0);
+    let done_swar = a.b_uncond();
+
+    a.patch(found_head);
+    a.sub_imm(6, 6, 1, false, 64, false);
+    a.sub(8, 6, 0);
+    a.patch(done_swar);
+    if order_memory {
+        a.emit(DMB_LD);
+    }
+    a.ldr_post(6, 15, 8, 64);
+    a.emit(0xd65f_03c0);
+    a.code
+}
+
+/// Fast inline `fabsf(xmm0) -> xmm0` / `fabs(xmm0) -> xmm0` (exact for all IEEE-754 values incl. NaN).
+pub fn compile_inline_fabs_stub(is_f64: bool) -> Vec<u32> {
+    let mut a = Asm::default();
+    a.emit(0xd503_201f); // revocable NOP gate
+    a.emit(if is_f64 { 0x1e60_c000 } else { 0x1e20_c000 }); // fabs d0/s0, d0/s0
+    a.ldr_post(6, 15, 8, 64);
+    a.emit(0xd65f_03c0);
+    a.code
+}
+
+/// Fast inline IEEE-754 rounding (`floorf`/`ceilf`/`truncf`/`roundf`/`floor`/`ceil`/`trunc`/`round`).
+/// Falls back to the real ARM64EC CRT export on NaN so NaN payload semantics match 100%.
+pub fn compile_inline_fp_round_stub(
+    frint_insn: u32,
+    is_f64: bool,
+    target_f: u64,
+    entry_thunk: u64,
+) -> Vec<u32> {
+    let mut a = Asm::default();
+    a.emit(0xd503_201f); // revocable NOP gate
+    a.stur(ZR, 16, hex_state::lazy_flags::OP_OFF, 64);
+    a.emit(if is_f64 { 0x1e60_2000 } else { 0x1e20_2000 }); // fcmp d0/s0, d0/s0
+    let nan = a.branch(6); // b.vs fallback
+    a.emit(frint_insn); // frint{m,p,z,a} d0/s0, d0/s0
+    a.ldr_post(6, 15, 8, 64);
+    a.emit(0xd65f_03c0);
+    a.patch(nan);
+    emit_ec_stub_body(&mut a, target_f, entry_thunk);
+    a.code
+}
+
+/// Fast inline IEEE-754 `sqrtf(xmm0)` / `sqrt(xmm0)` with exact EC fallback on `x < 0` (EDOM) or NaN.
+pub fn compile_inline_sqrt_stub(is_f64: bool, target_f: u64, entry_thunk: u64) -> Vec<u32> {
+    let mut a = Asm::default();
+    a.emit(0xd503_201f); // revocable NOP gate
+    a.stur(ZR, 16, hex_state::lazy_flags::OP_OFF, 64);
+    a.emit(if is_f64 { 0x1e60_2008 } else { 0x1e20_2008 }); // fcmp d0/s0, #0.0
+    let slow = a.branch(11); // b.lt fallback (true iff x < 0.0 || NaN)
+    a.emit(if is_f64 { 0x1e61_c000 } else { 0x1e21_c000 }); // fsqrt d0/s0, d0/s0
+    a.ldr_post(6, 15, 8, 64);
+    a.emit(0xd65f_03c0);
+    a.patch(slow);
+    emit_ec_stub_body(&mut a, target_f, entry_thunk);
+    a.code
+}
+
+/// Fast inline `lroundf(xmm0) -> eax` matching Win64 ucrtbase.dll (32-bit `long`, EC fallback on ERANGE/NaN).
+pub fn compile_inline_lroundf_stub(target_f: u64, entry_thunk: u64) -> Vec<u32> {
+    let mut a = Asm::default();
+    a.emit(0xd503_201f); // revocable NOP gate
+    a.stur(ZR, 16, hex_state::lazy_flags::OP_OFF, 64);
+    a.emit(0x1e26_400e); // frinta s14, s0
+    a.emit(0x1e38_01c8); // fcvtzs w8, s14 (guest EAX = w8)
+    a.emit(0x1e22_010f); // scvtf s15, w8
+    a.emit(0x1e2f_21c0); // fcmp s14, s15
+    let slow = a.branch(hex_spell::arm64::NE);
+    a.ldr_post(6, 15, 8, 64);
+    a.emit(0xd65f_03c0);
+    a.patch(slow);
+    emit_ec_stub_body(&mut a, target_f, entry_thunk);
+    a.code
+}
+
+/// Fast inline `llround(xmm0) -> rax` matching Win64 ucrtbase.dll (64-bit `long long`, EC fallback on ERANGE/NaN).
+pub fn compile_inline_llround_stub(target_f: u64, entry_thunk: u64) -> Vec<u32> {
+    let mut a = Asm::default();
+    a.emit(0xd503_201f); // revocable NOP gate
+    a.stur(ZR, 16, hex_state::lazy_flags::OP_OFF, 64);
+    a.emit(0x1e66_400e); // frinta d14, d0
+    a.emit(0x9e78_01c8); // fcvtzs x8, d14 (guest RAX = x8)
+    a.emit(0xca88_fd09); // eor x9, x8, x8, asr #63 (0x7fff... iff i64::MIN or i64::MAX)
+    a.add_imm(ZR, 9, 1, false, 64, true); // adds xzr, x9, #1 (V=1 iff saturated/NaN/Inf/2^63)
+    let slow1 = a.branch(6); // b.vs fallback
+    a.emit(0x9e62_010f); // scvtf d15, x8
+    a.emit(0x1e6f_21c0); // fcmp d14, d15
+    let slow2 = a.branch(hex_spell::arm64::NE);
+    a.ldr_post(6, 15, 8, 64);
+    a.emit(0xd65f_03c0);
+    a.patch(slow1);
+    a.patch(slow2);
+    emit_ec_stub_body(&mut a, target_f, entry_thunk);
     a.code
 }
 
@@ -1169,6 +1407,33 @@ pub struct V2Scratch {
     out_nzcv: Vec<Option<emit::Nzcv>>,
 }
 
+impl V2Scratch {
+    /// Trim abnormally grown temporary buffers after compiling a large trace so per-thread
+    /// scratch arenas do not retain peak spike memory permanently.
+    pub fn trim_if_oversized(&mut self) {
+        if self.code.capacity() > 4096 {
+            self.code.clear();
+            self.code.shrink_to(2048);
+        }
+        if self.v.code.capacity() > 1024 {
+            self.v.code.clear();
+            self.v.code.shrink_to(256);
+        }
+        if self.probe.code.capacity() > 1024 {
+            self.probe.code.clear();
+            self.probe.code.shrink_to(256);
+        }
+        if self.insn_map.capacity() > 512 {
+            self.insn_map.clear();
+            self.insn_map.shrink_to(256);
+        }
+        if self.flag_recipes.capacity() > 256 {
+            self.flag_recipes.clear();
+            self.flag_recipes.shrink_to(64);
+        }
+    }
+}
+
 impl Default for V2Scratch {
     fn default() -> Self {
         Self {
@@ -1632,6 +1897,7 @@ where
 fn analyse_xmm_liveness<F, E, R>(
     t: &Trace,
     ro_safe: &[bool],
+    may_fault: Option<&[bool]>,
     has_back_edge: bool,
     read: &mut F,
     is_ec: &mut E,
@@ -1828,7 +2094,8 @@ where
             h64_out[k] = o64;
             h96_out[k] = o96;
 
-            let faults_k = (can_fault(i) && !ro_safe[k])
+            let mf_k = may_fault.map_or(can_fault(i) && !ro_safe[k], |mf| mf[k]);
+            let faults_k = mf_k
                 || t.leaf_entry_push[k].is_some()
                 || t.unsupported == Some(i.ip())
                 || matches!(m, Call | Ret | Fxsave | Fxsave64 | Fxrstor | Fxrstor64 | Xsave | Xsave64 | Xrstor | Xrstor64 | Cpuid | Syscall | Int | Int3 | Ud2)
@@ -2157,6 +2424,344 @@ struct SpecFpEnd {
     deopt_recipe: hex_state::FlagRecipe,
 }
 
+/// Detect a single-block counted AES-CTR inner loop `[h..=j]` anywhere in trace `t`.
+struct AesCtrLoop {
+    head: usize,
+    tail_jcc: usize,
+    v_tmp: u32,
+    v_state: u32,
+    v_nonce: u32,
+    keys: [u32; 16],
+    key_cnt: usize,
+    k_final: u32,
+    c_reg: u32,
+    p_reg: u32,
+    limit: u64,
+    need_exit_flags: bool,
+}
+
+fn find_aes_ctr_2x_loop(t: &Trace, live: Option<&liveness::V2Live>, publish_alt: &[bool]) -> Option<AesCtrLoop> {
+    let n = t.insns.len();
+    for j in 0..n {
+        let last = &t.insns[j];
+        if last.mnemonic() != Jne {
+            continue;
+        }
+        let Some(h) = t.target_idx[j] else {
+            continue;
+        };
+        if h >= j {
+            continue;
+        }
+        let len = j - h + 1;
+        if !(10..=32).contains(&len) {
+            continue;
+        }
+        // Single-block loop: every insn in h..j falls straight to k+1, no internal branches/alt-entries inside (h+1..=j).
+        let mut ok = true;
+        for k in h..j {
+            if t.fall_idx[k] != Some(k + 1)
+                || t.target_idx[k].is_some()
+                || t.leaf_entry_push[k].is_some()
+                || t.inlined_ret[k].is_some()
+                || (k > h && publish_alt[k])
+            {
+                ok = false;
+                break;
+            }
+        }
+        if !ok || publish_alt[j] || t.leaf_entry_push[j].is_some() || t.inlined_ret[j].is_some() {
+            continue;
+        }
+        // h+0: movq c_gpr, tmp_xmm
+        let i0 = &t.insns[h];
+        if i0.mnemonic() != Movq
+            || i0.op0_kind() != OpKind::Register
+            || !i0.op0_register().is_xmm()
+            || i0.op1_kind() != OpKind::Register
+            || !i0.op1_register().is_gpr64()
+        {
+            continue;
+        }
+        let tmp_xmm = i0.op0_register();
+        let c_gpr = i0.op1_register();
+        let v_tmp = tmp_xmm.number() as u32;
+        if v_tmp >= 14 || c_gpr == iced_x86::Register::RSP {
+            continue;
+        }
+        // h+1: movdqa/movaps/... nonce_xmm, state_xmm
+        let i1 = &t.insns[h + 1];
+        if !matches!(i1.mnemonic(), Movdqa | Movaps | Movdqu | Movups | Movapd | Movupd)
+            || i1.op0_kind() != OpKind::Register
+            || !i1.op0_register().is_xmm()
+            || i1.op1_kind() != OpKind::Register
+            || !i1.op1_register().is_xmm()
+        {
+            continue;
+        }
+        let state_xmm = i1.op0_register();
+        let nonce_xmm = i1.op1_register();
+        let v_state = state_xmm.number() as u32;
+        let v_nonce = nonce_xmm.number() as u32;
+        if v_state >= 14 || v_nonce >= 14 || v_state == v_nonce || v_state == v_tmp || v_nonce == v_tmp {
+            continue;
+        }
+        // h+2: punpcklqdq tmp_xmm, state_xmm
+        let i2 = &t.insns[h + 2];
+        if !matches!(i2.mnemonic(), Punpcklqdq | Unpcklpd)
+            || i2.op0_kind() != OpKind::Register
+            || i2.op1_kind() != OpKind::Register
+            || i2.op0_register() != state_xmm
+            || i2.op1_register() != tmp_xmm
+        {
+            continue;
+        }
+        // h+3: pxor/xorps/xorpd k0, state_xmm
+        let i3 = &t.insns[h + 3];
+        if !matches!(i3.mnemonic(), Pxor | Xorps | Xorpd)
+            || i3.op0_kind() != OpKind::Register
+            || i3.op1_kind() != OpKind::Register
+            || i3.op0_register() != state_xmm
+            || !i3.op1_register().is_xmm()
+        {
+            continue;
+        }
+        let mut keys = [0u32; 16];
+        let mut key_cnt = 0usize;
+        let k0 = i3.op1_register().number() as u32;
+        if k0 >= 14 || k0 == v_state || k0 == v_tmp {
+            continue;
+        }
+        keys[key_cnt] = k0;
+        key_cnt += 1;
+        // h+4..: Aesenc* + Aesenclast
+        let mut cur = h + 4;
+        while cur < j && t.insns[cur].mnemonic() == Aesenc {
+            let ji = &t.insns[cur];
+            if ji.op0_kind() != OpKind::Register
+                || ji.op0_register() != state_xmm
+                || ji.op1_kind() != OpKind::Register
+                || !ji.op1_register().is_xmm()
+            {
+                ok = false;
+                break;
+            }
+            let kr = ji.op1_register().number() as u32;
+            if kr >= 14 || kr == v_state || kr == v_tmp || key_cnt >= 15 {
+                ok = false;
+                break;
+            }
+            keys[key_cnt] = kr;
+            key_cnt += 1;
+            cur += 1;
+        }
+        if !ok || cur >= j || key_cnt < 2 || t.insns[cur].mnemonic() != Aesenclast {
+            continue;
+        }
+        let jlast = &t.insns[cur];
+        if jlast.op0_kind() != OpKind::Register
+            || jlast.op0_register() != state_xmm
+            || jlast.op1_kind() != OpKind::Register
+            || !jlast.op1_register().is_xmm()
+        {
+            continue;
+        }
+        let k_final = jlast.op1_register().number() as u32;
+        if k_final >= 14 || k_final == v_state || k_final == v_tmp {
+            continue;
+        }
+        cur += 1;
+        // Tail: exactly 6 instructions before `jne` (`movdqu [p]->tmp`, `pxor`, `movdqu tmp->[p]`, `inc c`, `add p, 16`, `cmp c, limit`).
+        if j - cur != 6 {
+            continue;
+        }
+        let cmp_i = &t.insns[j - 1];
+        if cmp_i.mnemonic() != Cmp
+            || cmp_i.op0_kind() != OpKind::Register
+            || cmp_i.op0_register() != c_gpr
+        {
+            continue;
+        }
+        let Ok(limit) = cmp_i.try_immediate(1) else {
+            continue;
+        };
+        if limit < 2 {
+            continue;
+        }
+        let mut p_gpr = None;
+        let mut saw_load = false;
+        let mut saw_xor = false;
+        let mut saw_store = false;
+        let mut saw_inc = false;
+        let mut saw_addp = false;
+        for idx in cur..j - 1 {
+            let ti = &t.insns[idx];
+            match ti.mnemonic() {
+                Movdqu | Movups | Movupd
+                    if ti.op0_kind() == OpKind::Register
+                        && ti.op0_register() == tmp_xmm
+                        && ti.op1_kind() == OpKind::Memory
+                        && ti.segment_prefix() == iced_x86::Register::None
+                        && ti.memory_base().is_gpr64()
+                        && ti.memory_index() == iced_x86::Register::None
+                        && ti.memory_displacement64() == 0
+                        && !saw_load
+                        && !saw_xor
+                        && !saw_store
+                        && !saw_addp =>
+                {
+                    let b = ti.memory_base();
+                    if b == c_gpr || b == iced_x86::Register::RSP {
+                        ok = false;
+                        break;
+                    }
+                    if let Some(prev) = p_gpr && prev != b {
+                        ok = false;
+                        break;
+                    }
+                    p_gpr = Some(b);
+                    saw_load = true;
+                }
+                Pxor | Xorps | Xorpd
+                    if ti.op0_kind() == OpKind::Register
+                        && ti.op0_register() == tmp_xmm
+                        && ti.op1_kind() == OpKind::Register
+                        && ti.op1_register() == state_xmm
+                        && saw_load
+                        && !saw_xor
+                        && !saw_store =>
+                {
+                    saw_xor = true;
+                }
+                Movdqu | Movups | Movupd
+                    if ti.op0_kind() == OpKind::Memory
+                        && ti.op1_kind() == OpKind::Register
+                        && ti.op1_register() == tmp_xmm
+                        && ti.segment_prefix() == iced_x86::Register::None
+                        && ti.memory_base().is_gpr64()
+                        && ti.memory_index() == iced_x86::Register::None
+                        && ti.memory_displacement64() == 0
+                        && saw_xor
+                        && !saw_store
+                        && !saw_addp =>
+                {
+                    if p_gpr != Some(ti.memory_base()) {
+                        ok = false;
+                        break;
+                    }
+                    saw_store = true;
+                }
+                Inc if ti.op0_kind() == OpKind::Register && ti.op0_register() == c_gpr && !saw_inc => {
+                    saw_inc = true;
+                }
+                Add if ti.op0_kind() == OpKind::Register
+                    && ti.op0_register() == c_gpr
+                    && matches!(ti.try_immediate(1), Ok(1))
+                    && !saw_inc =>
+                {
+                    saw_inc = true;
+                }
+                Add if ti.op0_kind() == OpKind::Register
+                    && p_gpr == Some(ti.op0_register())
+                    && matches!(ti.try_immediate(1), Ok(16))
+                    && saw_store
+                    && !saw_addp =>
+                {
+                    saw_addp = true;
+                }
+                _ => {
+                    ok = false;
+                    break;
+                }
+            }
+        }
+        if !ok || !(saw_load && saw_xor && saw_store && saw_inc && saw_addp) {
+            continue;
+        }
+        let p_reg = emit::gpr(p_gpr?);
+        let c_reg = emit::gpr(c_gpr);
+        let need_exit_flags = live.map_or(true, |l| (l.mem_out[j - 1] & liveness::ALL) != 0);
+        return Some(AesCtrLoop {
+            head: h,
+            tail_jcc: j,
+            v_tmp,
+            v_state,
+            v_nonce,
+            keys,
+            key_cnt,
+            k_final,
+            c_reg,
+            p_reg,
+            limit,
+            need_exit_flags,
+        });
+    }
+    None
+}
+
+fn emit_aes_ctr_2x_prologue(
+    a: &mut Asm,
+    lp: &AesCtrLoop,
+    head_insn: &iced_x86::Instruction,
+    insn_map: &mut Vec<(u32, u64, u8)>,
+) -> usize {
+    let start_pos = a.pos();
+    insn_map.push(((start_pos * 4) as u32, head_insn.ip(), head_insn.len() as u8));
+    a.imm(10, lp.limit); // x10 = hoisted loop limit
+    a.cmp(lp.c_reg, 10);
+    let to_scalar1 = a.branch(hex_spell::arm64::HS); // c >= limit -> scalar
+    a.sub(9, 10, lp.c_reg); // x9 = limit - c (> 0)
+    a.sub_imm(ZR, 9, 2, false, 64, true);
+    let to_scalar2 = a.branch(hex_spell::arm64::LO); // < 2 blocks -> scalar
+
+    let loop2x = a.pos();
+    // Load BOTH 16-byte plaintext blocks FIRST, advancing `p_reg` and `c_reg` immediately after
+    // so Cortex-X1's OoO engine can overlap the next iteration's loads & AES rounds in parallel!
+    a.emit(0xad40_0000 | (15 << 10) | (lp.p_reg << 5) | 14); // ldp q14, q15, [p_reg] (fault-safe first!)
+    a.add_imm(6, lp.c_reg, 1, false, 64, false); // x6 = c + 1
+    a.emit(0x4ea0_1c00 | (lp.v_nonce << 16) | (lp.v_nonce << 5) | lp.v_tmp);
+    a.emit(0x4ea0_1c00 | (lp.v_nonce << 16) | (lp.v_nonce << 5) | lp.v_state);
+    a.emit(0x4e18_1c00 | (lp.c_reg << 5) | lp.v_tmp);
+    a.emit(0x4e18_1c00 | (6 << 5) | lp.v_state);
+    a.add_imm(lp.c_reg, lp.c_reg, 2, false, 64, false); // early counter update breaks OoO loop-carried dep!
+    a.add_imm(lp.p_reg, lp.p_reg, 32, false, 64, false); // early ptr update breaks OoO next-iter load stall!
+    for r in 0..lp.key_cnt - 1 {
+        let kr = lp.keys[r];
+        // Keep each `AESE + AESMC` pair adjacent to preserve Cortex-X1/A78/A55 hardware macro-fusion
+        // while interleaving independent blocks across both crypto pipes!
+        a.emit(0x4e28_4800 | (kr << 5) | lp.v_tmp); // aese v_tmp, kr
+        a.emit(0x4e28_6800 | (lp.v_tmp << 5) | lp.v_tmp); // aesmc v_tmp, v_tmp (fused!)
+        a.emit(0x4e28_4800 | (kr << 5) | lp.v_state); // aese v_state, kr
+        a.emit(0x4e28_6800 | (lp.v_state << 5) | lp.v_state); // aesmc v_state, v_state (fused!)
+    }
+    let k_penult = lp.keys[lp.key_cnt - 1];
+    a.emit(0x4e28_4800 | (k_penult << 5) | lp.v_tmp);
+    a.emit(0x4e28_4800 | (k_penult << 5) | lp.v_state);
+    a.emit(0x6e20_1c00 | (lp.k_final << 16) | (lp.v_tmp << 5) | lp.v_tmp);
+    a.emit(0x6e20_1c00 | (lp.k_final << 16) | (lp.v_state << 5) | lp.v_state);
+    a.emit(0x6e20_1c00 | (lp.v_tmp << 16) | (14 << 5) | 14);
+    a.emit(0x6e20_1c00 | (lp.v_state << 16) | (15 << 5) | lp.v_tmp);
+    // stp q14, q_tmp, [p_reg, #-32] (signed imm7 = -2 -> 0x7e)
+    a.emit(0xad00_0000 | (0x7e << 15) | (lp.v_tmp << 10) | (lp.p_reg << 5) | 14);
+    a.sub(9, 10, lp.c_reg);
+    a.sub_imm(ZR, 9, 2, false, 64, true);
+    a.back(hex_spell::arm64::HS, loop2x);
+
+    let to_scalar3 = a.cbnz(9, 64);
+    if lp.need_exit_flags {
+        a.op(0xeb00_0000, ZR, lp.c_reg, 10);
+        a.stur(lp.c_reg, 16, hex_state::lazy_flags::LHS_OFF, 64);
+        a.stur(10, 16, hex_state::lazy_flags::RHS_OFF, 64);
+        a.imm(6, hex_state::lazy_flags::KIND_SUB | (64u64 << 8));
+        a.stur(6, 16, hex_state::lazy_flags::OP_OFF, 64);
+    }
+    let done_br = a.b_uncond();
+    a.patch(to_scalar1);
+    a.patch(to_scalar2);
+    a.patch(to_scalar3);
+    done_br
+}
+
 #[inline]
 fn is_spec_fp_arith(i: &iced_x86::Instruction) -> Option<u8> {
     // Returns: 1 = scalar f32, 2 = scalar f64, 3 = packed 4xf32, 4 = packed 2xf64.
@@ -2173,14 +2778,19 @@ fn is_spec_fp_arith(i: &iced_x86::Instruction) -> Option<u8> {
 }
 
 #[inline]
-fn is_spec_fp_transparent(i: &iced_x86::Instruction, ro_safe: bool, daz_active: bool) -> bool {
+fn is_spec_fp_transparent(
+    i: &iced_x86::Instruction,
+    ro_safe: bool,
+    single_thread: bool,
+    daz_active: bool,
+) -> bool {
     if i.has_lock_prefix() || i.op0_kind() != OpKind::Register || !i.op0_register().is_xmm() {
         return false;
     }
     let m = i.mnemonic();
     let dst_num = i.op0_register().number();
     if i.op1_kind() == OpKind::Memory {
-        if !ro_safe {
+        if !ro_safe && !single_thread {
             return false;
         }
         if matches!(m, Movaps | Movapd | Movdqa)
@@ -2681,9 +3291,12 @@ fn compute_spec_fp_windows(
                 break;
             }
             let pi = &t.insns[p];
-            if pi.op1_kind() != OpKind::Memory
+            let mem_ok = pi.op1_kind() != OpKind::Memory
+                || ((ro_safe[p] || cfg.single_thread)
+                    && matches!(pi.mnemonic(), Movss | Movsd | Movups | Movupd | Movdqu));
+            if mem_ok
                 && is_full128_overwrite_no_self_read(pi).is_some()
-                && is_spec_fp_transparent(pi, ro_safe[p], cfg.daz_active)
+                && is_spec_fp_transparent(pi, ro_safe[p], cfg.single_thread, cfg.daz_active)
             {
                 start = p;
             } else {
@@ -2841,7 +3454,7 @@ fn compute_spec_fp_windows(
                 break;
             }
             let ci = &t.insns[cur];
-            if !is_spec_fp_transparent(ci, ro_safe[cur], cfg.daz_active) {
+            if !is_spec_fp_transparent(ci, ro_safe[cur], cfg.single_thread, cfg.daz_active) {
                 break;
             }
             let all_tainted = t_s32 | t_s64 | t_p4s | t_p2d;
@@ -3483,6 +4096,7 @@ pub fn compile_trace_into_scratch(
     let (xmm_nan_live, xmm_hi64_live, xmm_hi96_live) = analyse_xmm_liveness(
         t,
         &ro_safe,
+        live.as_ref().map(|l| &l.may_fault[..]),
         has_back_edge,
         &mut read,
         &mut is_ec,
@@ -3598,6 +4212,17 @@ pub fn compile_trace_into_scratch(
             out_zext.resize(n_insns, [0u8; 16]);
             out_nzcv.resize(n_insns, None);
         }
+        let aes_2x_loop = if cfg.has_crypto
+            && no_tso
+            && has_back_edge
+            && !has_xmm_remap
+            && t.unsupported.is_none()
+        {
+            find_aes_ctr_2x_loop(t, live.as_ref(), &publish_alt)
+        } else {
+            None
+        };
+        let mut aes_2x_done: Option<usize> = None;
         let mut k = 0;
         while k < t.insns.len() {
         let i = &t.insns[k];
@@ -3665,6 +4290,25 @@ pub fn compile_trace_into_scratch(
             }
         }
         let prev_t0_mem = t0_mem.take();
+        if let Some(ref lp) = aes_2x_loop
+            && k == lp.head
+        {
+            aes_2x_done = Some(emit_aes_ctr_2x_prologue(&mut a, lp, i, insn_map));
+            cur_nzcv = None;
+            ea_cache = emit::EaCache::None;
+            mem_cache.clear();
+        }
+        if let Some(ref lp) = aes_2x_loop
+            && k == lp.tail_jcc + 1
+            && let Some(done_br) = aes_2x_done.take()
+        {
+            a.patch(done_br);
+            cur_nzcv = None;
+            ea_cache = emit::EaCache::None;
+            mem_cache.clear();
+            zext = [0u8; 16];
+            aligned16_mask = 0;
+        }
         offsets[k] = a.pos();
         let is_ro_load = ro_load[k];
         let is_priv_stack = !rsp_escaped[k] && is_rsp_private_mem(i);
@@ -3811,6 +4455,7 @@ pub fn compile_trace_into_scratch(
             nan_payload_live: xmm_nan_live[k],
             xmm_hi64_clobber_ok: xmm_hi64_zero | !xmm_hi64_live[k],
             xmm_hi96_clobber_ok: xmm_hi96_zero | !xmm_hi96_live[k],
+            xmm_hi96_dead: !xmm_hi96_live[k],
             save_t0: live.as_ref().is_some_and(|l| l.save_t0[k]),
             daz_active: cfg.daz_active,
             spec_fp: spec_fp_in_win[k],
@@ -3953,37 +4598,62 @@ pub fn compile_trace_into_scratch(
             if er.op != FlagOp::None {
                 emit::emit_recipe_to_lazy(&mut a, er);
             }
-            // Chase read-only `jmp [rip+disp]` IAT thunks (e.g. `call memcpy_thunk`) directly!
+            // Chase read-only `jmp [rip+disp]` IAT thunks AND ARM64X `.hexpthk` fast-forward
+            // sequences (`48 8b c4 48 89 58 20 55 5d e9 rel32`) directly to the `#ec` body!
             let mut target_rip = i.near_branch_target();
-            if is_readonly(target_rip) && !is_ec(target_rip) {
-                let mut jmp_buf = [0u8; 15];
+            let mut jmp_buf = [0u8; 15];
+            for _ in 0..3 {
+                if is_ec(target_rip) || !is_readonly(target_rip) {
+                    break;
+                }
                 let n = read(target_rip, &mut jmp_buf);
-                if n >= 6 {
-                    let ji = iced_x86::Decoder::with_ip(
-                        64,
-                        &jmp_buf[..n],
-                        target_rip,
-                        iced_x86::DecoderOptions::NONE,
-                    )
-                    .decode();
-                    if ji.mnemonic() == Jmp
-                        && ji.op0_kind() == OpKind::Memory
-                        && ji.is_ip_rel_memory_operand()
-                        && hex_spell::width(&ji, 0) == 64
-                    {
-                        let iat2 = ji.memory_displacement64();
-                        let mut ptr_bytes = [0u8; 8];
-                        if is_readonly(iat2) && read(iat2, &mut ptr_bytes) == 8 {
-                            let next_rip = u64::from_le_bytes(ptr_bytes);
-                            if next_rip != 0 {
-                                has_ext_iat = true;
-                                guest_ranges.push((target_rip, ji.len()));
-                                guest_ranges.push((iat2, 8));
-                                target_rip = next_rip;
-                            }
-                        }
+                if n >= 14
+                    && jmp_buf[..10] == [0x48, 0x8b, 0xc4, 0x48, 0x89, 0x58, 0x20, 0x55, 0x5d, 0xe9]
+                {
+                    let rel = i32::from_le_bytes([jmp_buf[10], jmp_buf[11], jmp_buf[12], jmp_buf[13]]);
+                    let ec_tgt = target_rip.wrapping_add(14).wrapping_add_signed(rel as i64);
+                    if is_ec(ec_tgt) {
+                        has_ext_iat = true;
+                        guest_ranges.push((target_rip, 14));
+                        target_rip = ec_tgt;
+                        break;
                     }
                 }
+                if n < 6 {
+                    break;
+                }
+                let ji = iced_x86::Decoder::with_ip(
+                    64,
+                    &jmp_buf[..n],
+                    target_rip,
+                    iced_x86::DecoderOptions::NONE,
+                )
+                .decode();
+                if ji.mnemonic() == Jmp
+                    && ji.op0_kind() == OpKind::Memory
+                    && ji.is_ip_rel_memory_operand()
+                    && hex_spell::width(&ji, 0) == 64
+                {
+                    let iat2 = ji.memory_displacement64();
+                    let mut ptr_bytes = [0u8; 8];
+                    if is_readonly(iat2) && read(iat2, &mut ptr_bytes) == 8 {
+                        let next_rip = u64::from_le_bytes(ptr_bytes);
+                        if next_rip != 0 {
+                            has_ext_iat = true;
+                            guest_ranges.push((target_rip, ji.len()));
+                            guest_ranges.push((iat2, 8));
+                            target_rip = next_rip;
+                            continue;
+                        }
+                    }
+                } else if ji.is_jmp_short_or_near() {
+                    let next_rip = ji.near_branch_target();
+                    has_ext_iat = true;
+                    guest_ranges.push((target_rip, ji.len()));
+                    target_rip = next_rip;
+                    continue;
+                }
+                break;
             }
             if let emit::EaCache::Const(prev) = ea_cache
                 && er.op == FlagOp::None
@@ -4072,6 +4742,24 @@ pub fn compile_trace_into_scratch(
                             break;
                         }
                         let n = read(target_rip, &mut jmp_buf);
+                        if n >= 14
+                            && is_readonly(target_rip)
+                            && jmp_buf[..10]
+                                == [0x48, 0x8b, 0xc4, 0x48, 0x89, 0x58, 0x20, 0x55, 0x5d, 0xe9]
+                        {
+                            let rel = i32::from_le_bytes([
+                                jmp_buf[10],
+                                jmp_buf[11],
+                                jmp_buf[12],
+                                jmp_buf[13],
+                            ]);
+                            let ec_tgt = target_rip.wrapping_add(14).wrapping_add_signed(rel as i64);
+                            if is_ec(ec_tgt) {
+                                guest_ranges.push((target_rip, 14));
+                                target_rip = ec_tgt;
+                                break;
+                            }
+                        }
                         if n < 2 {
                             break;
                         }
@@ -4623,13 +5311,14 @@ pub fn compile_trace_into_scratch(
         } else if k + 1 < t.insns.len()
             && matches!(
                 i.mnemonic(),
-                Movd | Movq | Movdqa | Movdqu | Movaps | Movapd | Movups | Movupd
+                Movd | Movq | Movdqa | Movdqu | Movaps | Movapd | Movups | Movupd | Xorps | Xorpd | Pxor
             )
             && i.op0_kind() == OpKind::Register
             && i.op1_kind() == OpKind::Register
             && t.fall_idx[k] == Some(k + 1)
             && (linear || !joins[k + 1])
             && !publish_alt[k + 1]
+            && spec_fp_end[k].is_none()
             && spec_fp_start[k + 1].is_none()
             && t.leaf_entry_push[k + 1].is_none()
             && t.inlined_ret[k + 1].is_none()
@@ -4647,6 +5336,7 @@ pub fn compile_trace_into_scratch(
                     nan_payload_live: xmm_nan_live[k + 1],
                     xmm_hi64_clobber_ok: h64_after_i0 | !xmm_hi64_live[k + 1],
                     xmm_hi96_clobber_ok: h96_after_i0 | !xmm_hi96_live[k + 1],
+                    xmm_hi96_dead: !xmm_hi96_live[k + 1],
                     spec_fp: spec_fp_in_win[k + 1],
                     ..emit_ctx
                 };
@@ -4666,9 +5356,12 @@ pub fn compile_trace_into_scratch(
             update_xmm_hi_zero(next, &mut xmm_hi64_zero, &mut xmm_hi96_zero);
             if next.op0_kind() == OpKind::Register && next.op0_register().is_xmm() {
                 let db = 1u16 << next.op0_register().number();
-                if matches!(next.mnemonic(), Addsd | Subsd | Mulsd | Divsd) {
+                if matches!(next.mnemonic(), Addsd | Subsd | Mulsd | Divsd | Sqrtsd | Cvtsi2sd) {
                     xmm_hi64_zero |= db;
-                } else if matches!(next.mnemonic(), Addss | Subss | Mulss | Divss) {
+                } else if matches!(
+                    next.mnemonic(),
+                    Addss | Subss | Mulss | Divss | Sqrtss | Cvtsi2ss
+                ) {
                     xmm_hi64_zero |= db;
                     xmm_hi96_zero |= db;
                 }
@@ -4677,6 +5370,46 @@ pub fn compile_trace_into_scratch(
                 &mut ea_cache,
                 next,
                 !no_tso && !ro_load[k + 1] && !(!rsp_escaped[k + 1] && is_rsp_private_mem(next)),
+                use_lrcpc,
+                cfg.img_anchor,
+                &a.code[start..],
+            );
+            k += 1;
+            offsets[k] = a.pos();
+            guest_len += next.len();
+            match guest_ranges.last_mut() {
+                Some((ip, n)) if ip.wrapping_add(*n as u64) == next.ip() => *n += next.len(),
+                _ => guest_ranges.push((next.ip(), next.len())),
+            }
+            fall = Some(next.next_ip());
+        } else if k + 1 < t.insns.len()
+            && matches!(i.mnemonic(), Shl | Sal | Shr | Sar | Ror | Rol)
+            && t.insns[k + 1].mnemonic() == Not
+            && t.fall_idx[k] == Some(k + 1)
+            && (linear || !joins[k + 1])
+            && !publish_alt[k + 1]
+            && t.leaf_entry_push[k + 1].is_none()
+            && t.inlined_ret[k + 1].is_none()
+            && t.unsupported != Some(t.insns[k + 1].ip())
+            && mask == 0
+            && !need_nzcv
+            && emit::try_fuse_shift_not(&mut a, i, &t.insns[k + 1])
+        {
+            if a.pos() != start {
+                insn_map.push(((start * 4) as u32, i.ip(), i.len() as u8));
+                if recipe.op != FlagOp::None && can_fault(i) {
+                    flag_recipes.push(((start * 4) as u32, recipe));
+                }
+            }
+            emitted_map = true;
+            let next = &t.insns[k + 1];
+            update_zext(&mut zext, next);
+            mem_cache.update(i, false, false, false, &zext);
+            mem_cache.update(next, false, false, false, &zext);
+            update_ea_cache(
+                &mut ea_cache,
+                next,
+                false,
                 use_lrcpc,
                 cfg.img_anchor,
                 &a.code[start..],
@@ -5009,6 +5742,12 @@ pub fn compile_trace_into_scratch(
                 if let Some(j) = t.fall_idx[k] {
                     branches.push((a.b_uncond(), j));
                 } else {
+                    if let Some(ref lp) = aes_2x_loop
+                        && k == lp.tail_jcc
+                        && let Some(done_br) = aes_2x_done.take()
+                    {
+                        a.patch(done_br);
+                    }
                     if has_xmm_remap {
                         emit_xmm_remap_exit(&mut a, xmm_remap);
                     }

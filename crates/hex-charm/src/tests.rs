@@ -480,3 +480,86 @@ fn v2_lrcpc2_and_hot_peepholes() {
     assert!(b3.code.contains(&(0x4e04_0c00 | (8 << 5) | 0)), "expected dup v0.4s, w8 in {:x?}", b3.code);
     assert!(b3.code.contains(&(0x6e20_1c00 | (1 << 16) | (0 << 5) | 6)), "expected 3-addr eor in {:x?}", b3.code);
 }
+
+#[test]
+fn v2_alchemy_shift_not_mvn_and_crt_stubs() {
+    let cfg = CharmConfig {
+        has_crypto: true,
+        single_thread: true,
+        ..Default::default()
+    };
+    // ALCHEMY-proven `sarq $5, %rax; notq %rax; xorl %ecx, %ecx; ret` -> `mvn x8, x8, asr #5`
+    let shift_not = [0x48, 0xc1, 0xf8, 0x05, 0x48, 0xf7, 0xd0, 0x31, 0xc9, 0xc3];
+    let b = v2::compile_block(0x1000, &shift_not, cfg, false);
+    assert_eq!(b.unimplemented_rip, None);
+    let expected_mvn = 0xaa20_0000 | (2 << 22) | (8 << 16) | (5 << 10) | (31 << 5) | 8;
+    assert!(b.code.contains(&expected_mvn), "expected mvn x8, x8, asr #5 in {:x?}", b.code);
+
+    // Verify all inline CRT stubs start with revocable NOP gate and contain RAS ret.
+    let stubs = [
+        v2::compile_inline_memcpy_stub(false),
+        v2::compile_inline_memcpy_stub(true),
+        v2::compile_inline_memset_stub(false),
+        v2::compile_inline_memcmp_stub(false),
+        v2::compile_inline_strcmp_stub(false),
+        v2::compile_inline_strlen_stub(false),
+        v2::compile_inline_fabs_stub(false),
+        v2::compile_inline_fabs_stub(true),
+        v2::compile_inline_fp_round_stub(0x1e25_4000, false, 0x180010000, 0x180020000),
+        v2::compile_inline_sqrt_stub(false, 0x180010000, 0x180020000),
+        v2::compile_inline_sqrt_stub(true, 0x180010000, 0x180020000),
+        v2::compile_inline_lroundf_stub(0x180010000, 0x180020000),
+        v2::compile_inline_llround_stub(0x180010000, 0x180020000),
+    ];
+    for (idx, code) in stubs.iter().enumerate() {
+        assert_eq!(code[0], 0xd503_201f, "stub {idx} missing revocable NOP gate");
+        assert!(code.contains(&0xd65f_03c0), "stub {idx} missing RAS ret");
+    }
+
+    // Verify 2x interleaved AES-CTR loop optimizer emits LDP Q + adjacent AESE+AESMC pairs + STP Q.
+    let aes_loop = [
+        0x66, 0x4c, 0x0f, 0x6e, 0xe0,             // movq %rax, %xmm12
+        0x66, 0x45, 0x0f, 0x6f, 0xeb,             // movdqa %xmm11, %xmm13
+        0x66, 0x45, 0x0f, 0x6c, 0xec,             // punpcklqdq %xmm12, %xmm13
+        0x66, 0x44, 0x0f, 0xef, 0xe8,             // pxor %xmm0, %xmm13
+        0x66, 0x44, 0x0f, 0x38, 0xdc, 0xe9,       // aesenc %xmm1, %xmm13
+        0x66, 0x44, 0x0f, 0x38, 0xdc, 0xea,       // aesenc %xmm2, %xmm13
+        0x66, 0x44, 0x0f, 0x38, 0xdd, 0xeb,       // aesenclast %xmm3, %xmm13
+        0xf3, 0x44, 0x0f, 0x6f, 0x21,             // movdqu (%rcx), %xmm12
+        0x48, 0xff, 0xc0,                         // incq %rax
+        0x66, 0x45, 0x0f, 0xef, 0xe5,             // pxor %xmm13, %xmm12
+        0xf3, 0x44, 0x0f, 0x7f, 0x21,             // movdqu %xmm12, (%rcx)
+        0x48, 0x83, 0xc1, 0x10,                   // addq $0x10, %rcx
+        0x48, 0x3d, 0x01, 0x00, 0x08, 0x00,       // cmpq $0x80001, %rax
+        0x75, 0xbc,                               // jne 0x1000 (-68 bytes)
+    ];
+    let mut scratch = v2::V2Scratch::default();
+    let meta = v2::compile_trace_into_scratch(
+        &mut scratch,
+        0x1000,
+        cfg,
+        true,
+        |ip, dst| {
+            let off = ip.wrapping_sub(0x1000) as usize;
+            if off < aes_loop.len() {
+                let n = dst.len().min(aes_loop.len() - off);
+                dst[..n].copy_from_slice(&aes_loop[off..off + n]);
+                n
+            } else {
+                0
+            }
+        },
+        |_| false,
+        |_| true,
+        |_| false,
+        |_| false,
+    );
+    assert!(meta.guest_len > 0);
+    // Check LDP q14, q15, [x0] and adjacent AESE+AESMC pair for v12 (0x4e28480c, 0x4e28698c).
+    assert!(scratch.code.contains(&(0xad40_0000 | (15 << 10) | 14)), "missing ldp q14, q15 in {:x?}", scratch.code);
+    assert!(
+        scratch.code.windows(2).any(|w| w[0] == 0x4e28_480c && w[1] == 0x4e28_698c),
+        "missing adjacent fused AESE+AESMC pair in {:x?}",
+        scratch.code
+    );
+}
