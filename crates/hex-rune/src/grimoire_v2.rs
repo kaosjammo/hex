@@ -25,7 +25,7 @@ use hex_state::{FlagOp, FlagRecipe};
 pub const MAGIC: [u8; 8] = *b"HEXGRIM2";
 pub const FORMAT_VERSION: u32 = 1;
 /// Bump whenever RUNE v2 codegen, register mapping, or ABI layout changes.
-pub const CODEGEN_REV: u32 = 18;
+pub const CODEGEN_REV: u32 = 19;
 pub const HEADER_SIZE: usize = 88;
 pub const DIR_ENTRY_SIZE: usize = 16;
 pub const TRACE_HDR_SIZE: usize = 24;
@@ -1198,10 +1198,14 @@ mod runtime_cache {
             *STREAM.lock() = Some(streamed);
             VIEW_CLOSING.store(false, Release);
             LAST_HIT_TICK.store(cntvct(), Relaxed);
-            // Do NOT pre-enable MULTI_THREADED at ProcessInit: doing so forces TSO barriers
-            // onto single-threaded phases (e.g., 3.2x slowdown on mem_stream_unaligned). When
-            // a 2nd thread actually starts, enter_multithreaded() invalidates ST blocks and
-            // subsequent lookups serve the warm mt=1 Grimoire v2 entries immediately.
+            // Pre-enable MULTI_THREADED only for large multithreaded applications
+            // (>= 1,000 cached MT traces, e.g. OpenTTD) so warm launches hit Grimoire v2
+            // from trace #1 instead of compiling and flushing thousands of ST traces
+            // before the first CreateThread, while keeping small ST/mixed test binaries
+            // barrier-free on their single-threaded phases.
+            if cnt >= 1000 {
+                crate::dispatch::mark_multi_threaded_from_cache();
+            }
         }
 
         let mut rec = REC.lock();

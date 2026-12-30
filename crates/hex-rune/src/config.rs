@@ -88,8 +88,8 @@ pub(crate) fn apply_engine<'a>(
             v2.charm.strict_fp_nan = cfg.strict_fp_nan;
             v2.charm.gs_is_x18 = gs_is_x18;
             v2.charm.escape_tso = true;
-            v2.charm.max_trace_blocks = 16;
-            v2.charm.max_trace_insns = 256;
+            v2.charm.max_trace_blocks = 8;
+            v2.charm.max_trace_insns = 96;
             v2.charm.img_anchor = if img_base >= 0x1_0000 {
                 img_base.wrapping_add(0x00a0_0000) & !0xfff
             } else {
@@ -251,8 +251,8 @@ mod tests {
         assert!(cfg.v2);
         assert!(cfg.cache);
         assert!(cfg.charm.escape_tso);
-        assert_eq!(cfg.charm.max_trace_blocks, 16);
-        assert_eq!(cfg.charm.max_trace_insns, 256);
+        assert_eq!(cfg.charm.max_trace_blocks, 8);
+        assert_eq!(cfg.charm.max_trace_insns, 96);
         assert_eq!(cfg.mb, 64);
         assert!(clear_pack);
     }

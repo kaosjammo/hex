@@ -100,6 +100,15 @@ pub fn enter_multithreaded() {
     }
 }
 
+/// Called during `ProcessInit` when a large multithreaded Grimoire v2 cache
+/// (`>= 1000` cached MT traces) is loaded for the current image. Avoids compiling
+/// and immediately discarding thousands of single-threaded startup traces before
+/// the application's first `CreateThread`, without forcing MT barriers on small
+/// single-threaded or mixed test binaries.
+pub fn mark_multi_threaded_from_cache() {
+    MULTI_THREADED.store(true, Ordering::Release);
+}
+
 pub fn on_thread_init() {
     let prev_threads = THREADS.fetch_add(1, Ordering::SeqCst);
     let live = LIVE_THREADS.fetch_add(1, Relaxed) + 1;
@@ -1169,7 +1178,13 @@ unsafe extern "C" fn hex_rune_dispatch(raw: *mut GuestState, source: u64) -> ! {
                 Err(ticket) => {
                     if (cfg.v2 || cfg.ibc) && ec(rip) {
                         if cfg.v2 {
-                            let ec_kind = classify_ec_export(rip);
+                            let need_classify =
+                                effective_single_thread(cfg) || (cfg.ibc && !cfg.profile);
+                            let ec_kind = if need_classify {
+                                classify_ec_export(rip)
+                            } else {
+                                EcExportKind::Other
+                            };
                             if effective_single_thread(cfg) && ec_kind == EcExportKind::ThreadCreate {
                                 t.leave();
                                 enter_multithreaded();
