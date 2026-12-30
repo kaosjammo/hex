@@ -23,10 +23,8 @@ pub struct CurseStats {
     pub reclaimed_blocks: usize,
 }
 
-const POINTS_SHIFT: usize = 16;
-const POINTS_CHUNK: usize = 1 << POINTS_SHIFT; // 64 KiB
-const RECIPES_SHIFT: usize = 14;
-const RECIPES_CHUNK: usize = 1 << RECIPES_SHIFT; // 16 KiB
+const UNWIND_SHIFT: usize = 16;
+const UNWIND_CHUNK: usize = 1 << UNWIND_SHIFT; // 64 KiB
 const ARENA_MAX_CHUNKS: usize = 2048;
 
 /// Lock-free append-only byte chunk arena.
@@ -96,15 +94,15 @@ impl<const SHIFT: usize> ByteChunkArena<SHIFT> {
     }
 
     #[inline]
-    fn get_slice(&self, loc: u32, len: usize) -> &[u8] {
-        if len == 0 {
-            return &[];
-        }
+    fn get_tail(&self, loc: u32) -> &[u8] {
         let chunk = (loc >> SHIFT) as usize;
         let off = (loc & Self::OFF_MASK) as usize;
         let ptr = self.chunks[chunk].load(Acquire);
-        // SAFETY: writer published chunk with Release before exposing `(loc, len)` in a bank.
-        unsafe { core::slice::from_raw_parts(ptr.add(off), len) }
+        if ptr.is_null() {
+            return &[];
+        }
+        // SAFETY: writer published chunk with Release before exposing `loc` in a bank.
+        unsafe { core::slice::from_raw_parts(ptr.add(off), Self::CHUNK_LEN - off) }
     }
 
     /// # Safety
@@ -126,8 +124,7 @@ impl<const SHIFT: usize> ByteChunkArena<SHIFT> {
     }
 }
 
-static POINTS_ARENA: ByteChunkArena<POINTS_SHIFT> = ByteChunkArena::new();
-static RECIPES_ARENA: ByteChunkArena<RECIPES_SHIFT> = ByteChunkArena::new();
+static UNWIND_ARENA: ByteChunkArena<UNWIND_SHIFT> = ByteChunkArena::new();
 
 #[derive(Clone, Copy, Eq, PartialEq)]
 struct StartOff(u32);
@@ -152,20 +149,20 @@ impl PartialOrd for StartOff {
 
 const FLAG_V2_PINS: u16 = 0x8000;
 const FLAG_XMM_REMAP: u16 = 0x4000;
-const LEN_MASK: u16 = 0x3fff;
+const FLAG_HAS_RECIPES: u16 = 0x2000;
+const POINT_COUNT_MASK: u16 = 0x1fff;
 
-/// Compact 24-byte block metadata (down from 40 bytes; 40% less RAM across both RCU banks!).
+/// Compact 16-byte block metadata across both RCU banks; self-delimiting blobs live in `UNWIND_ARENA`.
 #[derive(Clone, Copy)]
 struct BlockMeta {
     start_off: StartOff,
     host_len: u32,
-    pts_loc: u32,
-    rec_loc: u32,
-    pts_len_flags: u16,
-    rec_len: u16,
-    point_count: u16,
+    blob_loc: u32,
     epoch_delta: u16,
+    count_flags: u16,
 }
+
+const _: () = assert!(core::mem::size_of::<BlockMeta>() == 16);
 
 impl BlockMeta {
     #[inline]
@@ -182,15 +179,40 @@ impl BlockMeta {
     }
     #[inline]
     fn is_v2(&self) -> bool {
-        (self.pts_len_flags & FLAG_V2_PINS) != 0
+        (self.count_flags & FLAG_V2_PINS) != 0
     }
     #[inline]
     fn has_xmm_remap(&self) -> bool {
-        (self.pts_len_flags & FLAG_XMM_REMAP) != 0
+        (self.count_flags & FLAG_XMM_REMAP) != 0
     }
     #[inline]
-    fn pts_bytes(&self) -> usize {
-        (self.pts_len_flags & LEN_MASK) as usize
+    fn has_recipes(&self) -> bool {
+        (self.count_flags & FLAG_HAS_RECIPES) != 0
+    }
+    #[inline]
+    fn point_count(&self) -> usize {
+        (self.count_flags & POINT_COUNT_MASK) as usize
+    }
+}
+
+#[inline]
+fn push_varlen<const N: usize>(out: &mut SmallBytes<N>, len: usize) {
+    if len < 0x80 {
+        out.push(len as u8);
+    } else {
+        out.push(((len & 0x7f) as u8) | 0x80);
+        out.push((len >> 7) as u8);
+    }
+}
+
+#[inline]
+fn read_varlen(s: &[u8]) -> Option<(usize, usize)> {
+    let b0 = *s.first()? as usize;
+    if (b0 & 0x80) == 0 {
+        Some((b0, 1))
+    } else {
+        let b1 = *s.get(1)? as usize;
+        Some(((b0 & 0x7f) | (b1 << 7), 2))
     }
 }
 
@@ -826,11 +848,21 @@ fn commit_encoded(
     let Some(end) = host.checked_add(len) else {
         return false;
     };
-    if pts_bytes.len() > LEN_MASK as usize
-        || pts_bytes.len() > POINTS_CHUNK
-        || rec_bytes.len() > u16::MAX as usize
-        || rec_bytes.len() > RECIPES_CHUNK
+    if point_count > POINT_COUNT_MASK
+        || pts_bytes.len() > 0x7fff
+        || rec_bytes.len() > 0x7fff
     {
+        return false;
+    }
+    let has_recipes = !rec_bytes.is_empty();
+    let mut blob = SmallBytes::<384>::new();
+    push_varlen(&mut blob, pts_bytes.len());
+    blob.extend_from_slice(pts_bytes);
+    if has_recipes {
+        push_varlen(&mut blob, rec_bytes.len());
+        blob.extend_from_slice(rec_bytes);
+    }
+    if blob.as_slice().len() > UNWIND_CHUNK {
         return false;
     }
     let writer = Writer::acquire();
@@ -844,24 +876,19 @@ fn commit_encoded(
     if epoch < floor || overlap {
         return false;
     }
-    let Some(pts_loc) = (unsafe { POINTS_ARENA.append(pts_bytes) }) else {
+    let Some(blob_loc) = (unsafe { UNWIND_ARENA.append(blob.as_slice()) }) else {
         return false;
     };
-    let Some(rec_loc) = (unsafe { RECIPES_ARENA.append(rec_bytes) }) else {
-        return false;
-    };
-    let pts_len_flags = (pts_bytes.len() as u16)
+    let count_flags = point_count
         | if is_v2 { FLAG_V2_PINS } else { 0 }
-        | if has_xmm_remap { FLAG_XMM_REMAP } else { 0 };
+        | if has_xmm_remap { FLAG_XMM_REMAP } else { 0 }
+        | if has_recipes { FLAG_HAS_RECIPES } else { 0 };
     let meta = BlockMeta {
         start_off: StartOff((host & SLAB_MASK) as u32),
         host_len: host_len_u32,
-        pts_loc,
-        rec_loc,
-        pts_len_flags,
-        rec_len: rec_bytes.len() as u16,
-        point_count,
+        blob_loc,
         epoch_delta: 0,
+        count_flags,
     };
     writer.update(|index| {
         if index.insert_block(host, meta, epoch) {
@@ -983,7 +1010,7 @@ pub fn reclaim_before_epoch(min_live_epoch: u64) {
                     return true;
                 }
                 index.stats.live_blocks -= 1;
-                index.stats.live_points -= b.point_count as usize;
+                index.stats.live_points -= b.point_count();
                 index.stats.reclaimed_blocks += 1;
                 false
             });
@@ -995,8 +1022,7 @@ pub fn reclaim_before_epoch(min_live_epoch: u64) {
     });
     if read(|index| index.stats.live_blocks == 0) {
         unsafe {
-            POINTS_ARENA.reset_cursors();
-            RECIPES_ARENA.reset_cursors();
+            UNWIND_ARENA.reset_cursors();
         }
     }
 }
@@ -1025,7 +1051,12 @@ pub fn lookup_fault_with_recipe_xmm(
             return None;
         }
         let offset = host_pc - block.start(sid);
-        let raw = POINTS_ARENA.get_slice(block.pts_loc, block.pts_bytes());
+        let tail = UNWIND_ARENA.get_tail(block.blob_loc);
+        let (pts_len, hdr) = read_varlen(tail)?;
+        if hdr + pts_len > tail.len() {
+            return None;
+        }
+        let raw = &tail[hdr..hdr + pts_len];
         let (pins, xmm_remap, pts_data) = if block.is_v2() {
             if block.has_xmm_remap() {
                 if raw.len() < 2 {
@@ -1044,12 +1075,18 @@ pub fn lookup_fault_with_recipe_xmm(
             (p, [0xff, 0xff], &raw[16..])
         };
         let (point_host, point_guest, point_len) =
-            decode_point_at(pts_data, block.point_count as usize, offset)?;
-        let recipe = if block.rec_len == 0 {
+            decode_point_at(pts_data, block.point_count(), offset)?;
+        let recipe = if !block.has_recipes() {
             hex_state::FlagRecipe::NONE
         } else {
-            let rec_data = RECIPES_ARENA.get_slice(block.rec_loc, block.rec_len as usize);
-            decode_recipe_at(rec_data, point_host)
+            let rec_tail = &tail[hdr + pts_len..];
+            if let Some((rec_len, rhdr)) = read_varlen(rec_tail)
+                && rhdr + rec_len <= rec_tail.len()
+            {
+                decode_recipe_at(&rec_tail[rhdr..rhdr + rec_len], point_host)
+            } else {
+                hex_state::FlagRecipe::NONE
+            }
         };
         Some((point_guest, point_len, pins, recipe, xmm_remap))
     })

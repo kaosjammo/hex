@@ -1318,7 +1318,7 @@ unsafe extern "C" fn hex_rune_dispatch(raw: *mut GuestState, source: u64) -> ! {
                 if state.gpr[RCX] as u32 != 0 {
                     fail_at("invalid XCR", state.rip.wrapping_sub(3), 3)
                 }
-                state.gpr[RAX] = 3;
+                state.gpr[RAX] = if cfg.v2 { 7 } else { 3 };
                 state.gpr[RDX] = 0;
             }
             k if k == ExitKind::Unimplemented as u32 => {

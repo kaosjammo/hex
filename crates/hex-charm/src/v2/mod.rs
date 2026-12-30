@@ -8,6 +8,7 @@ use alloc::{boxed::Box, vec, vec::Vec};
 use hex_spell::arm64::{Asm, DMB, DMB_LD, DMB_ST, ZR};
 use hex_state::{ExitKind, FlagOp, V2_GPRS};
 use iced_x86::{Mnemonic::*, OpKind};
+mod avx_ext;
 mod emit;
 mod isa;
 mod lower;
@@ -1412,7 +1413,49 @@ fn update_ea_cache(
     );
     if (may_call_flush && (emitted.contains(&0xf858_0209) || emitted.contains(&0xd63f0140)))
         || i.has_lock_prefix()
-        || matches!(m, Div | Idiv | Xchg | Ucomiss | Ucomisd | Comiss | Comisd)
+        || matches!(
+            m,
+            Div | Idiv
+                | Xchg
+                | Ucomiss
+                | Ucomisd
+                | Comiss
+                | Comisd
+                | Vucomiss
+                | Vucomisd
+                | Vcomiss
+                | Vcomisd
+                | Stmxcsr
+                | Vstmxcsr
+                | Fxsave
+                | Fxsave64
+                | Fxrstor
+                | Fxrstor64
+                | Xsave
+                | Xsave64
+                | Xsaveopt
+                | Xsaveopt64
+                | Xsavec
+                | Xsavec64
+                | Xrstor
+                | Xrstor64
+                | Vmovntdq
+                | Vmovntdqa
+                | Vmovntps
+                | Vmovntpd
+                | Vmaskmovps
+                | Vmaskmovpd
+                | Vpmaskmovd
+                | Vpmaskmovq
+                | Vpgatherdd
+                | Vpgatherdq
+                | Vpgatherqd
+                | Vpgatherqq
+                | Vgatherdps
+                | Vgatherdpd
+                | Vgatherqps
+                | Vgatherqpd
+        )
         || i.is_string_instruction()
     {
         *ea = emit::EaCache::None;
@@ -2097,6 +2140,10 @@ where
                     | Fxrstor64
                     | Xsave
                     | Xsave64
+                    | Xsaveopt
+                    | Xsaveopt64
+                    | Xsavec
+                    | Xsavec64
                     | Xrstor
                     | Xrstor64
                     | Cpuid
@@ -2372,7 +2419,7 @@ where
             let faults_k = mf_k
                 || t.leaf_entry_push[k].is_some()
                 || t.unsupported == Some(i.ip())
-                || matches!(m, Call | Ret | Fxsave | Fxsave64 | Fxrstor | Fxrstor64 | Xsave | Xsave64 | Xrstor | Xrstor64 | Cpuid | Syscall | Int | Int3 | Ud2)
+                || matches!(m, Call | Ret | Fxsave | Fxsave64 | Fxrstor | Fxrstor64 | Xsave | Xsave64 | Xsaveopt | Xsaveopt64 | Xsavec | Xsavec64 | Xrstor | Xrstor64 | Cpuid | Syscall | Int | Int3 | Ud2)
                 || matches!(
                     t.inlined_ret[k],
                     Some(crate::trace::InlinedRet::Checked { .. })
@@ -2404,6 +2451,25 @@ where
 /// interleaves independent instructions between `movaps dst, src` and `shufps dst, src, imm8`.
 fn update_xmm_alias(i: &iced_x86::Instruction, alias: &mut [u8; 16]) {
     use iced_x86::Mnemonic::*;
+    if matches!(
+        i.mnemonic(),
+        Fxrstor
+            | Fxrstor64
+            | Xrstor
+            | Xrstor64
+            | Vzeroall
+            | Vpgatherdd
+            | Vpgatherdq
+            | Vpgatherqd
+            | Vpgatherqq
+            | Vgatherdps
+            | Vgatherdpd
+            | Vgatherqps
+            | Vgatherqpd
+    ) {
+        *alias = [0xffu8; 16];
+        return;
+    }
     if i.op0_kind() == OpKind::Register && (i.op0_register().is_xmm() || i.op0_register().is_ymm()) {
         let d = i.op0_register().number();
         if d < 16 {
@@ -2439,6 +2505,14 @@ fn update_xmm_hi_zero(i: &iced_x86::Instruction, h64_zero: &mut u16, h96_zero: &
             | Xrstor64
             | Vzeroupper
             | Vzeroall
+            | Vpgatherdd
+            | Vpgatherdq
+            | Vpgatherqd
+            | Vpgatherqq
+            | Vgatherdps
+            | Vgatherdpd
+            | Vgatherqps
+            | Vgatherqpd
     ) || (m == Jmp && !i.is_jmp_short_or_near())
     {
         *h64_zero = 0;
@@ -2528,6 +2602,10 @@ fn is_xmm_remap_safe_insn(i: &iced_x86::Instruction, daz_active: bool) -> bool {
             | Fxrstor64
             | Xsave
             | Xsave64
+            | Xsaveopt
+            | Xsaveopt64
+            | Xsavec
+            | Xsavec64
             | Xrstor
             | Xrstor64
             | Ldmxcsr
@@ -2536,6 +2614,14 @@ fn is_xmm_remap_safe_insn(i: &iced_x86::Instruction, daz_active: bool) -> bool {
             | Vstmxcsr
             | Vzeroupper
             | Vzeroall
+            | Vpgatherdd
+            | Vpgatherdq
+            | Vpgatherqd
+            | Vpgatherqq
+            | Vgatherdps
+            | Vgatherdpd
+            | Vgatherqps
+            | Vgatherqpd
             | Loop
             | Loope
             | Loopne
@@ -6325,6 +6411,14 @@ pub fn compile_trace_into_scratch(
                 cold_fp_daz,
             );
             if out.handled {
+                if matches!(
+                    i.mnemonic(),
+                    Ldmxcsr | Vldmxcsr | Fxrstor | Fxrstor64 | Xrstor | Xrstor64
+                ) && !cfg.daz_active
+                {
+                    a.ldr_uimm(9, 17, hex_state::offsets::MXCSR, 32);
+                    cold_daz_exits.push((a.tbnz(9, 6), i.next_ip()));
+                }
                 update_zext(&mut zext, i);
                 update_xmm_hi_zero(i, &mut xmm_hi64_zero, &mut xmm_hi96_zero);
                 update_xmm_alias(i, &mut xmm_alias);
@@ -6395,7 +6489,7 @@ pub fn compile_trace_into_scratch(
                 if flushed {
                     emit::emit_flush_lazy(&mut a);
                 }
-                if matches!(i.mnemonic(), Stmxcsr | Vstmxcsr | Fxsave | Fxsave64 | Xsave | Xsave64) {
+                if matches!(i.mnemonic(), Stmxcsr | Vstmxcsr | Fxsave | Fxsave64 | Xsave | Xsave64 | Xsaveopt | Xsaveopt64 | Xsavec | Xsavec64) {
                     emit::emit_sync_fpsr_to_mxcsr(&mut a);
                 }
                 let end = v.lift(i).expect("preflighted");
@@ -6657,24 +6751,8 @@ pub fn compile_trace_into_scratch(
         emit::emit_const_anchor(&mut a, 6, next_ip, cfg.img_anchor);
         cold_exit_cont_branches.push(a.b_uncond());
     }
-    if !cold_exit_cont_branches.is_empty() {
-        let pos = a.pos();
-        for &at in cold_exit_cont_branches.as_slice() {
-            a.target(at, pos);
-        }
-        a.imm(7, ExitKind::Continue as u64);
-        a.imm(9, 0);
-        emit_exit_br(&mut a);
-    }
-    if !cold_exit_call_branches.is_empty() {
-        let pos = a.pos();
-        for &at in cold_exit_call_branches.as_slice() {
-            a.target(at, pos);
-        }
-        a.imm(7, ExitKind::Call as u64);
-        a.imm(9, 0);
-        emit_exit_br(&mut a);
-    }
+    let mut cold_exit_ret_branches = StackVec::<usize, 8>::new();
+    let mut cold_exit_ijmp_branches = StackVec::<usize, 8>::new();
     for &at in cold_checked_ret.as_slice() {
         a.patch(at);
         if ibc {
@@ -6693,8 +6771,57 @@ pub fn compile_trace_into_scratch(
         if treg != 6 {
             a.mov(6, treg);
         }
-        a.imm(7, kind as u64);
-        a.imm(9, aux);
+        if aux == 0 {
+            match kind {
+                ExitKind::Call => cold_exit_call_branches.push(a.b_uncond()),
+                ExitKind::Ret => cold_exit_ret_branches.push(a.b_uncond()),
+                ExitKind::IndirectJump => cold_exit_ijmp_branches.push(a.b_uncond()),
+                _ => {
+                    a.imm(7, kind as u64);
+                    a.imm(9, 0);
+                    emit_exit_br(&mut a);
+                }
+            }
+        } else {
+            a.imm(7, kind as u64);
+            a.imm(9, aux);
+            emit_exit_br(&mut a);
+        }
+    }
+    if !cold_exit_cont_branches.is_empty() {
+        let pos = a.pos();
+        for &at in cold_exit_cont_branches.as_slice() {
+            a.target(at, pos);
+        }
+        a.imm(7, ExitKind::Continue as u64);
+        a.imm(9, 0);
+        emit_exit_br(&mut a);
+    }
+    if !cold_exit_call_branches.is_empty() {
+        let pos = a.pos();
+        for &at in cold_exit_call_branches.as_slice() {
+            a.target(at, pos);
+        }
+        a.imm(7, ExitKind::Call as u64);
+        a.imm(9, 0);
+        emit_exit_br(&mut a);
+    }
+    if !cold_exit_ret_branches.is_empty() {
+        let pos = a.pos();
+        for &at in cold_exit_ret_branches.as_slice() {
+            a.target(at, pos);
+        }
+        a.imm(7, ExitKind::Ret as u64);
+        a.imm(9, 0);
+        emit_exit_br(&mut a);
+    }
+    if !cold_exit_ijmp_branches.is_empty() {
+        let pos = a.pos();
+        for &at in cold_exit_ijmp_branches.as_slice() {
+            a.target(at, pos);
+        }
+        a.imm(7, ExitKind::IndirectJump as u64);
+        a.imm(9, 0);
         emit_exit_br(&mut a);
     }
     for &d in cold_divs.iter() {
@@ -6729,12 +6856,30 @@ pub fn compile_trace_into_scratch(
         emit::emit_const_anchor(&mut a, 9, guest_rip, cfg.img_anchor);
         emit_exit_br(&mut a);
     }
-    for &(at, ip) in cold_traps.iter() {
+    if cold_traps.len() == 1 {
+        let (at, ip) = cold_traps[0];
         a.patch(at);
         if has_xmm_remap {
             emit_xmm_remap_exit(&mut a, xmm_remap);
         }
-        a.imm(6, ip);
+        emit::emit_const_anchor(&mut a, 6, ip, cfg.img_anchor);
+        a.imm(7, ExitKind::Trap as u64);
+        a.imm(9, 0);
+        emit_exit_br(&mut a);
+    } else if !cold_traps.is_empty() {
+        let mut trap_tail_branches = alloc::vec::Vec::with_capacity(cold_traps.len());
+        for &(at, ip) in cold_traps.iter() {
+            a.patch(at);
+            emit::emit_const_anchor(&mut a, 6, ip, cfg.img_anchor);
+            trap_tail_branches.push(a.b_uncond());
+        }
+        let trap_pos = a.pos();
+        for at in trap_tail_branches {
+            a.target(at, trap_pos);
+        }
+        if has_xmm_remap {
+            emit_xmm_remap_exit(&mut a, xmm_remap);
+        }
         a.imm(7, ExitKind::Trap as u64);
         a.imm(9, 0);
         emit_exit_br(&mut a);

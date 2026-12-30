@@ -3200,7 +3200,7 @@ pub(super) fn emit_insn(
             a.emit(hex_spell::arm64::DMB);
             Outcome::keep()
         }
-        Stmxcsr => {
+        Stmxcsr | Vstmxcsr => {
             // Merge live hardware FPSR sticky bits into GuestState.mxcsr, then store to [mem].
             a.emit(0xd53b_4429); // mrs x9, fpsr
             a.ldr_uimm(T0, 17, off::MXCSR, 32);
@@ -3222,7 +3222,7 @@ pub(super) fn emit_insn(
             emit_store(a, T0, addr, 32, is_ordered_mem(i, ctx), ctx);
             Outcome::keep()
         }
-        Ldmxcsr => {
+        Ldmxcsr | Vldmxcsr => {
             let addr = mem_addr(a, i, 32, ctx);
             emit_load(a, T0, addr, 32, is_ordered_mem(i, ctx), ctx);
             a.lsr_imm(T2, T0, 16, 32);
@@ -5596,8 +5596,8 @@ fn emit_simd_fast(
 ) -> Outcome {
     let m = i.mnemonic();
     match m {
-        Ucomiss | Ucomisd | Comiss | Comisd => {
-            let w = if matches!(m, Ucomiss | Comiss) { 32 } else { 64 };
+        Ucomiss | Ucomisd | Comiss | Comisd | Vucomiss | Vucomisd | Vcomiss | Vcomisd => {
+            let w = if matches!(m, Ucomiss | Comiss | Vucomiss | Vcomiss) { 32 } else { 64 };
             // Load spilled XMM registers as 128-bit `q` to avoid 16B->4B/8B STLF stalls on Cortex-X1.
             let wa = if i.op0_kind() == OpKind::Register { 128 } else { w };
             let wb = if i.op1_kind() == OpKind::Register { 128 } else { w };
@@ -5607,7 +5607,7 @@ fn emit_simd_fast(
             let Some(vb) = load_xmm(a, i, 1, wb, 15, ctx) else {
                 return Outcome::UNHANDLED;
             };
-            let signaling = matches!(m, Comiss | Comisd);
+            let signaling = matches!(m, Comiss | Comisd | Vcomiss | Vcomisd);
             let fcmp = (if w == 64 { 0x1e602000 } else { 0x1e202000 }) | if signaling { 0x10 } else { 0 };
             a.emit(fcmp | (vb << 16) | (va << 5));
             if mask != 0 {

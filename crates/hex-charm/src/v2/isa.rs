@@ -339,11 +339,10 @@ pub(crate) fn supports(i: &I) -> bool {
                 && i.try_immediate(3).is_ok()
         }
         Vpshufd | Vpshuflw | Vpshufhw | Vpsllw | Vpslld | Vpsllq | Vpsrlw | Vpsrld | Vpsrlq
-        | Vpsraw | Vpsrad => {
+        | Vpsraw | Vpsrad if i.try_immediate(2).is_ok() => {
             i.op_count() == 3
                 && i.op0_kind() == OpKind::Register
                 && (i.op0_register().is_xmm() || i.op0_register().is_ymm())
-                && i.try_immediate(2).is_ok()
                 && (if matches!(m, Vpshufd | Vpshuflw | Vpshufhw) {
                     (i.op1_kind() == OpKind::Register
                         && (i.op1_register().is_xmm() || i.op1_register().is_ymm()))
@@ -472,7 +471,7 @@ pub(crate) fn supports(i: &I) -> bool {
                 && (i.op_count() == 0
                     || (i.op0_kind() == OpKind::Register && i.op0_register().is_st()))
         }
-        _ => false,
+        _ => super::avx_ext::supports(i),
     }
 }
 
@@ -511,7 +510,13 @@ pub(super) fn emit_ext(
         | Fdivp | Fdivr | Fdivrp | Fsqrt | Fchs | Fabs | Fldz | Fld1 | Fxch => {
             emit_x87(a, i, ctx)
         }
-        _ => emit_avx(a, i, ctx, cold_traps),
+        _ => {
+            if super::avx_ext::supports(i) {
+                super::avx_ext::emit(a, i, mask, ctx, cold_traps)
+            } else {
+                emit_avx(a, i, ctx, cold_traps)
+            }
+        }
     }
 }
 
@@ -909,7 +914,7 @@ fn emit_crc32(a: &mut Asm, i: &I, ctx: EmitCtx) -> Outcome {
     Outcome::clobber()
 }
 
-fn load_xmm_any(a: &mut Asm, i: &I, op: u32, w: u32, scratch: u32, ctx: EmitCtx) -> u32 {
+pub(super) fn load_xmm_any(a: &mut Asm, i: &I, op: u32, w: u32, scratch: u32, ctx: EmitCtx) -> u32 {
     if i.op_kind(op) == OpKind::Register {
         let r = i.op_register(op);
         if let Some(h) = xmm_host(r) {
@@ -1338,17 +1343,17 @@ fn emit_sse4(a: &mut Asm, i: &I, mask: u32, ctx: EmitCtx) -> Outcome {
 }
 
 #[inline]
-fn vec_reg_num(r: Reg) -> usize {
+pub(super) fn vec_reg_num(r: Reg) -> usize {
     r.number()
 }
 
 #[inline]
-fn zero_ymm_hi(a: &mut Asm, r_num: usize) {
+pub(super) fn zero_ymm_hi(a: &mut Asm, r_num: usize) {
     a.emit(0x4f00_e400 | 15); // movi v15.16b, #0
     a.vstr_uimm(15, 17, off::ymm_hi(r_num), 128);
 }
 
-fn load_avx_lane(a: &mut Asm, i: &I, op: u32, hi: bool, scratch: u32, ctx: EmitCtx) -> u32 {
+pub(super) fn load_avx_lane(a: &mut Asm, i: &I, op: u32, hi: bool, scratch: u32, ctx: EmitCtx) -> u32 {
     if i.op_kind(op) == OpKind::Register {
         let r = i.op_register(op);
         let num = vec_reg_num(r);
@@ -1418,7 +1423,7 @@ fn load_avx_lane(a: &mut Asm, i: &I, op: u32, hi: bool, scratch: u32, ctx: EmitC
     }
 }
 
-fn store_avx_lane(a: &mut Asm, dst_num: usize, hi: bool, src_v: u32) {
+pub(super) fn store_avx_lane(a: &mut Asm, dst_num: usize, hi: bool, src_v: u32) {
     if !hi && dst_num < 14 {
         if dst_num as u32 != src_v {
             a.emit(0x4ea0_1c00 | (src_v << 16) | (src_v << 5) | (dst_num as u32));
