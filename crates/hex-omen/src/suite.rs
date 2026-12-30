@@ -1857,4 +1857,126 @@ fn v2_isa_extensions(o: &mut Oracle) {
         seq.extend_from_slice(zero_buf);
         o.check(&t, &seq);
     }
+
+    // XRSTOR with RFBM = 4 (AVX only): must still restore MXCSR and YMM_HI while leaving XMM0..15 intact.
+    {
+        let mut t = xs.clone();
+        t.state.gpr[RAX] = 7;
+        t.mem[512..516].copy_from_slice(&0x5f80u32.to_le_bytes());
+        let mut seq = Vec::new();
+        seq.extend_from_slice(&[0x0f, 0xae, 0x27]); // xsave [rdi] (mask=7)
+        seq.extend_from_slice(&[0xc5, 0xfc, 0x77]); // vzeroall
+        seq.extend_from_slice(&[0xc5, 0xf8, 0xae, 0x16]); // vldmxcsr [rsi] (0x5f80)
+        seq.extend_from_slice(&[0xb8, 4, 0, 0, 0]); // mov eax, 4 (RFBM = bit 2 only!)
+        seq.extend_from_slice(&[0x0f, 0xae, 0x2f]); // xrstor [rdi]
+        seq.extend_from_slice(zero_buf);
+        o.check(&t, &seq);
+    }
+
+    // Wave 2 Review Regression Suite: XMM13/YMM13 & XMM12/YMM12 aliasing across ALL avx_ext helpers!
+    let mut r13_fp = fp_case.clone();
+    r13_fp.state.xmm[13] = r13_fp.state.xmm[1];
+    r13_fp.state.ymm_hi[13] = r13_fp.state.ymm_hi[1];
+    r13_fp.state.xmm[12] = r13_fp.state.xmm[2];
+    r13_fp.state.ymm_hi[12] = r13_fp.state.ymm_hi[2];
+    let mut r13_f64 = f64_case.clone();
+    r13_f64.state.xmm[13] = r13_f64.state.xmm[1];
+    r13_f64.state.ymm_hi[13] = r13_f64.state.ymm_hi[1];
+    // 1. VPMASKMOV / VMASKMOV with mask == xmm13/ymm13 (and dst == ymm13)
+    let mut r13_mask = mcase.clone();
+    r13_mask.state.xmm[13] = mcase.state.xmm[1];
+    r13_mask.state.ymm_hi[13] = mcase.state.ymm_hi[1];
+    for l in [0u8, 4] {
+        o.check(&r13_mask, &[0xc4, 0xe2, 0x11 | l, 0x8c, 0x06]); // vpmaskmovd x/ymm0, x/ymm13, [rsi]
+        o.check(&r13_mask, &[0xc4, 0x62, 0x11 | l, 0x8c, 0x2e]); // vpmaskmovd x/ymm13, x/ymm13, [rsi]
+        o.check(&r13_mask, &[0xc4, 0xe2, 0x11 | l, 0x2c, 0x06]); // vmaskmovps x/ymm0, x/ymm13, [rsi]
+        o.check(&r13_mask, &[0xc4, 0xe2, 0x91 | l, 0x8c, 0x06]); // vpmaskmovq x/ymm0, x/ymm13, [rsi]
+    }
+    // 2. VROUNDPS/PD/SS/SD with dst == x/ymm13 and/or src1 == xmm13 (report_pe=1, imm=0..3)
+    for mode in [0u8, 1, 2, 3] {
+        o.check(&r13_fp, &[0xc4, 0x63, 0x79, 0x08, 0xe9, mode]); // vroundps xmm13, xmm1, mode
+        o.check(&r13_fp, &[0xc4, 0x63, 0x7d, 0x08, 0xe9, mode]); // vroundps ymm13, ymm1, mode
+        o.check(&r13_fp, &[0xc4, 0x43, 0x7d, 0x08, 0xed, mode]); // vroundps ymm13, ymm13, mode
+        o.check(&r13_f64, &[0xc4, 0x63, 0x7d, 0x09, 0xe9, mode]); // vroundpd ymm13, ymm1, mode
+        o.check(&r13_fp, &[0xc4, 0xe3, 0x11, 0x0a, 0xc2, mode]); // vroundss xmm0, xmm13, xmm2, mode
+        o.check(&r13_fp, &[0xc4, 0x63, 0x11, 0x0a, 0xea, mode]); // vroundss xmm13, xmm13, xmm2, mode
+        o.check(&r13_f64, &[0xc4, 0xe3, 0x11, 0x0b, 0xc2, mode]); // vroundsd xmm0, xmm13, xmm2, mode
+    }
+    // 3. VPERMD / VPERMPS with dst == ymm13, op1 == ymm13
+    o.check(&base, &[0xc4, 0x62, 0x15, 0x36, 0xea]); // vpermd ymm13, ymm13, ymm2
+    o.check(&r13_fp, &[0xc4, 0x62, 0x15, 0x16, 0x2e]); // vpermps ymm13, ymm13, [rsi]
+    // 4. VPBLENDVB / VBLENDVPS / VBLENDVPD with dst == x/ymm13, mask == x/ymm13
+    for l in [0u8, 4] {
+        o.check(&base, &[0xc4, 0x63, 0x71 | l, 0x4c, 0xea, 0xd0]); // vpblendvb x/ymm13, x/ymm1, x/ymm2, x/ymm13
+        o.check(&r13_fp, &[0xc4, 0x63, 0x71 | l, 0x4a, 0xea, 0xd0]); // vblendvps x/ymm13, x/ymm1, x/ymm2, x/ymm13
+        o.check(&r13_f64, &[0xc4, 0x63, 0x71 | l, 0x4b, 0xea, 0xd0]); // vblendvpd x/ymm13, x/ymm1, x/ymm2, x/ymm13
+    }
+    // 5. VAES* and VPCLMULQDQ with s1/s2/dst == xmm13
+    for op in [0xdcu8, 0xdd, 0xde, 0xdf] {
+        o.check(&base, &[0xc4, 0xc2, 0x71, op, 0xc5]); // vaes* xmm0, xmm1, xmm13
+        o.check(&base, &[0xc4, 0x42, 0x11, op, 0xed]); // vaes* xmm13, xmm13, xmm13
+    }
+    for imm in [0x00u8, 0x01, 0x10, 0x11] {
+        o.check(&base, &[0xc4, 0xc3, 0x71, 0x44, 0xc5, imm]); // vpclmulqdq xmm0, xmm1, xmm13, imm
+        o.check(&base, &[0xc4, 0xe3, 0x11, 0x44, 0xc2, imm]); // vpclmulqdq xmm0, xmm13, xmm2, imm
+        o.check(&base, &[0xc4, 0x43, 0x11, 0x44, 0xed, imm]); // vpclmulqdq xmm13, xmm13, xmm13, imm
+    }
+    // 6. VPTEST / VTESTPS / VTESTPD with op0 == x/ymm13 or op1 == x/ymm13
+    for l in [0u8, 4] {
+        for op in [0x17u8, 0x0e, 0x0f] {
+            o.check(&base, &[0xc4, 0x62, 0x79 | l, op, 0xe9]); // v*test x/ymm13, x/ymm1
+            o.check(&base, &[0xc4, 0xc2, 0x79 | l, op, 0xc5]); // v*test x/ymm0, x/ymm13
+        }
+    }
+    // 7. Packed ext (vpackusdw, vpmulh*, vpmulhrsw, vpmuldq, vpmaddubsw, vpsign*, vphaddsw, vphsub*, vhsub*, vaddsub*, vfmaddsub*)
+    //    with s1 == x/ymm13, s2 == x/ymm13, and dst == x/ymm13!
+    let mut r13_int = edge_int.clone();
+    r13_int.state.xmm[13] = edge_int.state.xmm[2];
+    r13_int.state.ymm_hi[13] = edge_int.state.ymm_hi[2];
+    for l in [0u8, 4] {
+        // 0F38 opcodes (s1=13,s2=2 -> 0xc4,0xe2,0x11|l,op,0xc2; s1=1,s2=13 -> 0xc4,0xc2,0x71|l,op,0xc5)
+        for op in [0x2bu8, 0x0b, 0x28, 0x04, 0x08, 0x09, 0x0a, 0x03, 0x05, 0x06, 0x07] {
+            o.check(&r13_int, &[0xc4, 0xe2, 0x11 | l, op, 0xc2]); // dst=0, s1=13, s2=2
+            o.check(&r13_int, &[0xc4, 0xc2, 0x71 | l, op, 0xc5]); // dst=0, s1=1, s2=13
+            o.check(&r13_int, &[0xc4, 0x42, 0x11 | l, op, 0xed]); // dst=13, s1=13, s2=13
+        }
+        // 0F opcodes: vpmulhw (0xe5), vpmulhuw (0xe4), vhsubpd (66 7d), vhsubps (F2 7d), vaddsubpd (66 d0), vaddsubps (F2 d0)
+        for op in [0xe5u8, 0xe4] {
+            o.check(&r13_int, &[0xc4, 0xe1, 0x11 | l, op, 0xc2]); // dst=0, s1=13, s2=2
+            o.check(&r13_int, &[0xc4, 0xc1, 0x71 | l, op, 0xc5]); // dst=0, s1=1, s2=13
+        }
+        for op in [0x7du8, 0xd0] {
+            o.check(&r13_fp, &[0xc4, 0xe1, 0x13 | l, op, 0xc2]);  // vhsubps/vaddsubps dst=0, s1=13, s2=2
+            o.check(&r13_fp, &[0xc4, 0xc1, 0x73 | l, op, 0xc5]);  // vhsubps/vaddsubps dst=0, s1=1, s2=13
+            o.check(&r13_f64, &[0xc4, 0xe1, 0x11 | l, op, 0xc2]); // vhsubpd/vaddsubpd dst=0, s1=13, s2=2
+            o.check(&r13_f64, &[0xc4, 0xc1, 0x71 | l, op, 0xc5]); // vhsubpd/vaddsubpd dst=0, s1=1, s2=13
+        }
+        // vfmaddsub231ps with dst=13, s1=13, s2=13
+        o.check(&r13_fp, &[0xc4, 0x42, 0x11 | l, 0xb6, 0xed]);
+        // vdpps with s1=13 / s2=13
+        o.check(&r13_fp, &[0xc4, 0xe3, 0x11 | l, 0x40, 0xc2, 0xf3]);
+        o.check(&r13_fp, &[0xc4, 0xc3, 0x71 | l, 0x40, 0xc5, 0xf3]);
+        // vcvttps2dq / vcvtps2dq with dst=13, src=13
+        o.check(&r13_fp, &[0xc4, 0x41, 0x7a | l, 0x5b, 0xed]);
+        o.check(&r13_fp, &[0xc4, 0x41, 0x79 | l, 0x5b, 0xed]);
+    }
+    // 8. Contract trap checks: unaligned VMOVNT* & XRSTOR with non-zero reserved header bytes
+    {
+        let mut unal16 = base.clone();
+        unal16.state.gpr[RSI] += 16; // 16-byte aligned, NOT 32-byte aligned!
+        let mut want_trap = unal16.state.clone();
+        want_trap.exit_kind = ExitKind::Trap as u32;
+        o.contract(&unal16, &[0xc4, 0xe2, 0x7d, 0x2a, 0x06], want_trap.clone()); // vmovntdqa ymm0, [rsi]
+        o.contract(&unal16, &[0xc5, 0xfd, 0xe7, 0x0e], want_trap); // vmovntdq [rsi], ymm1
+        let mut unal8 = base.clone();
+        unal8.state.gpr[RSI] += 8; // 8-byte aligned, NOT 16-byte aligned!
+        let mut want_trap8 = unal8.state.clone();
+        want_trap8.exit_kind = ExitKind::Trap as u32;
+        o.contract(&unal8, &[0xc5, 0xf9, 0xe7, 0x0e], want_trap8); // vmovntdq [rsi], xmm1
+        let mut bad_xrstor = xs.clone();
+        bad_xrstor.mem[1536 + 0x218] = 1; // non-zero reserved header byte!
+        let mut want_xtrap = bad_xrstor.state.clone();
+        want_xtrap.exit_kind = ExitKind::Trap as u32;
+        o.contract(&bad_xrstor, &[0x0f, 0xae, 0x2f], want_xtrap); // xrstor [rdi]
+    }
 }

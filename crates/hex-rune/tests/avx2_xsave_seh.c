@@ -398,12 +398,227 @@ static void test_seh_ymm_preservation(void) {
     }
 }
 
+// Page-crossing 256-bit #PF SEH precision + dead-flags VPTEST #PF + XRSTOR RFBM=4 tests.
+static volatile uintptr_t g_expect_fault_rip = 0;
+static volatile uintptr_t g_resume_fault_rip = 0;
+static volatile int g_precise_hits = 0;
+static volatile int g_precise_ok = 0;
+static uint64_t g_pre_xmm[16][2];
+static uint64_t g_pre_ymm_hi[16][2];
+
+static LONG CALLBACK veh_precise_handler(EXCEPTION_POINTERS *ep) {
+    if (ep->ExceptionRecord->ExceptionCode != EXCEPTION_ACCESS_VIOLATION) {
+        return EXCEPTION_CONTINUE_SEARCH;
+    }
+    if ((uintptr_t)ep->ContextRecord->Rip != g_expect_fault_rip) {
+        return EXCEPTION_CONTINUE_SEARCH;
+    }
+    g_precise_hits++;
+
+    // Verify YMM6 (dst), XMM12, and XMM13 are 100% unmodified in SEH context on page-crossing #PF!
+    int ok = 1;
+    uint64_t (*xmms)[2] = (uint64_t (*)[2])&ep->ContextRecord->Xmm0;
+    for (int idx = 0; idx < 3; idx++) {
+        int r = (idx == 0) ? 6 : (idx == 1 ? 12 : 13);
+        if (xmms[r][0] != g_pre_xmm[r][0] || xmms[r][1] != g_pre_xmm[r][1]) {
+            fprintf(stderr, "Precise #PF XMM%d corrupted: got=(%llx,%llx) want=(%llx,%llx)\n",
+                    r, (unsigned long long)xmms[r][0], (unsigned long long)xmms[r][1],
+                    (unsigned long long)g_pre_xmm[r][0], (unsigned long long)g_pre_xmm[r][1]);
+            ok = 0;
+        }
+    }
+    HMODULE k32 = GetModuleHandleA("kernel32.dll");
+    PFN_GetXStateFeaturesMask pGetMask =
+        (PFN_GetXStateFeaturesMask)GetProcAddress(k32, "GetXStateFeaturesMask");
+    PFN_LocateXStateFeature pLocate =
+        (PFN_LocateXStateFeature)GetProcAddress(k32, "LocateXStateFeature");
+    if (pGetMask && pLocate) {
+        DWORD64 mask = 0;
+        DWORD len = 0;
+        if (pGetMask(ep->ContextRecord, &mask) && (mask & 4ull)) {
+            uint64_t (*ymm_hi)[2] = (uint64_t (*)[2])pLocate(ep->ContextRecord, 2, &len);
+            if (ymm_hi && len >= 256) {
+                for (int idx = 0; idx < 3; idx++) {
+                    int r = (idx == 0) ? 6 : (idx == 1 ? 12 : 13);
+                    if (ymm_hi[r][0] != g_pre_ymm_hi[r][0] || ymm_hi[r][1] != g_pre_ymm_hi[r][1]) {
+                        fprintf(stderr, "Precise #PF YMM_HI%d corrupted!\n", r);
+                        ok = 0;
+                    }
+                }
+            }
+        }
+    }
+    if (ok) g_precise_ok++;
+    ep->ContextRecord->Rip = (DWORD64)g_resume_fault_rip;
+    return EXCEPTION_CONTINUE_EXECUTION;
+}
+
+extern char pf_vaddsub_insn[];
+extern char pf_vaddsub_done[];
+extern char pf_vround_insn[];
+extern char pf_vround_done[];
+extern char pf_vcvtpd_insn[];
+extern char pf_vcvtpd_done[];
+extern char pf_vmaskmov_insn[];
+extern char pf_vmaskmov_done[];
+extern char pf_vptest_dead_insn[];
+extern char pf_vptest_dead_done[];
+
+static void test_page_crossing_seh_and_xrstor_rfbm4(void) {
+    uint8_t *pages = (uint8_t *)VirtualAlloc(NULL, 8192, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
+    if (!pages) fail("VirtualAlloc 2 pages", 0, 1);
+    DWORD oldp = 0;
+    if (!VirtualProtect(pages + 4096, 4096, PAGE_NOACCESS, &oldp)) fail("VirtualProtect NOACCESS", 0, 1);
+    uint8_t *cross = pages + 4096 - 16; // [cross+0..16] valid, [cross+16..32] NOACCESS!
+    memset(cross, 0x3f, 16);
+
+    __attribute__((aligned(32))) uint64_t init[16][4];
+    for (int r = 0; r < 16; r++) {
+        for (int k = 0; k < 4; k++) {
+            init[r][k] = 0xc300000000000001ull * (uint64_t)(r + 1)
+                       ^ (0x0f0e0d0c0b0a0908ull * (uint64_t)(k + 1));
+        }
+        g_pre_xmm[r][0] = init[r][0];
+        g_pre_xmm[r][1] = init[r][1];
+        g_pre_ymm_hi[r][0] = init[r][2];
+        g_pre_ymm_hi[r][1] = init[r][3];
+    }
+    // Set sign bits in ymm13 so vpmaskmovd accesses both low and high halves!
+    init[13][0] = 0x8000000080000000ull;
+    init[13][1] = 0x8000000080000000ull;
+    init[13][2] = 0x8000000080000000ull;
+    init[13][3] = 0x8000000080000000ull;
+    g_pre_xmm[13][0] = init[13][0];
+    g_pre_xmm[13][1] = init[13][1];
+    g_pre_ymm_hi[13][0] = init[13][2];
+    g_pre_ymm_hi[13][1] = init[13][3];
+
+    PVOID h = AddVectoredExceptionHandler(1, veh_precise_handler);
+    if (!h) fail("AddVectoredExceptionHandler precise", 0, 1);
+
+    // 1. 256-bit vaddsubps ymm6, ymm1, [cross]
+    g_expect_fault_rip = (uintptr_t)pf_vaddsub_insn;
+    g_resume_fault_rip = (uintptr_t)pf_vaddsub_done;
+    __asm__ __volatile__(
+        "vmovdqu 0x0c0(%[in]), %%ymm6\n\t"
+        "vmovdqu 0x180(%[in]), %%ymm12\n\t"
+        "vmovdqu 0x1a0(%[in]), %%ymm13\n\t"
+        ".global pf_vaddsub_insn\n\t"
+        "pf_vaddsub_insn:\n\t"
+        "vaddsubps (%[p]), %%ymm1, %%ymm6\n\t"
+        ".global pf_vaddsub_done\n\t"
+        "pf_vaddsub_done:\n\t"
+        "vzeroupper\n\t"
+        : : [in]"r"(&init[0][0]), [p]"r"(cross)
+        : "memory", "ymm1", "ymm6", "ymm12", "ymm13"
+    );
+
+    // 2. 256-bit vroundps ymm6, [cross], 1 (report_pe=1)
+    g_expect_fault_rip = (uintptr_t)pf_vround_insn;
+    g_resume_fault_rip = (uintptr_t)pf_vround_done;
+    __asm__ __volatile__(
+        "vmovdqu 0x0c0(%[in]), %%ymm6\n\t"
+        "vmovdqu 0x180(%[in]), %%ymm12\n\t"
+        "vmovdqu 0x1a0(%[in]), %%ymm13\n\t"
+        ".global pf_vround_insn\n\t"
+        "pf_vround_insn:\n\t"
+        "vroundps $1, (%[p]), %%ymm6\n\t"
+        ".global pf_vround_done\n\t"
+        "pf_vround_done:\n\t"
+        "vzeroupper\n\t"
+        : : [in]"r"(&init[0][0]), [p]"r"(cross)
+        : "memory", "ymm6", "ymm12", "ymm13"
+    );
+
+    // 3. 256-bit vcvttpd2dq xmm6, ymmword ptr [cross]
+    g_expect_fault_rip = (uintptr_t)pf_vcvtpd_insn;
+    g_resume_fault_rip = (uintptr_t)pf_vcvtpd_done;
+    __asm__ __volatile__(
+        "vmovdqu 0x0c0(%[in]), %%ymm6\n\t"
+        "vmovdqu 0x180(%[in]), %%ymm12\n\t"
+        "vmovdqu 0x1a0(%[in]), %%ymm13\n\t"
+        ".global pf_vcvtpd_insn\n\t"
+        "pf_vcvtpd_insn:\n\t"
+        "vcvttpd2dqy (%[p]), %%xmm6\n\t"
+        ".global pf_vcvtpd_done\n\t"
+        "pf_vcvtpd_done:\n\t"
+        "vzeroupper\n\t"
+        : : [in]"r"(&init[0][0]), [p]"r"(cross)
+        : "memory", "ymm6", "ymm12", "ymm13"
+    );
+
+    // 4. 256-bit vpmaskmovd ymm6, ymm13, [cross] (active lanes in both halves!)
+    g_expect_fault_rip = (uintptr_t)pf_vmaskmov_insn;
+    g_resume_fault_rip = (uintptr_t)pf_vmaskmov_done;
+    __asm__ __volatile__(
+        "vmovdqu 0x0c0(%[in]), %%ymm6\n\t"
+        "vmovdqu 0x180(%[in]), %%ymm12\n\t"
+        "vmovdqu 0x1a0(%[in]), %%ymm13\n\t"
+        ".global pf_vmaskmov_insn\n\t"
+        "pf_vmaskmov_insn:\n\t"
+        "vpmaskmovd (%[p]), %%ymm13, %%ymm6\n\t"
+        ".global pf_vmaskmov_done\n\t"
+        "pf_vmaskmov_done:\n\t"
+        "vzeroupper\n\t"
+        : : [in]"r"(&init[0][0]), [p]"r"(cross)
+        : "memory", "ymm6", "ymm12", "ymm13"
+    );
+
+    // 5. Dead-flags VPTEST ymm6, [cross] followed immediately by `xor eax, eax` (must STILL #PF!)
+    g_expect_fault_rip = (uintptr_t)pf_vptest_dead_insn;
+    g_resume_fault_rip = (uintptr_t)pf_vptest_dead_done;
+    __asm__ __volatile__(
+        "vmovdqu 0x0c0(%[in]), %%ymm6\n\t"
+        "vmovdqu 0x180(%[in]), %%ymm12\n\t"
+        "vmovdqu 0x1a0(%[in]), %%ymm13\n\t"
+        ".global pf_vptest_dead_insn\n\t"
+        "pf_vptest_dead_insn:\n\t"
+        "vptest (%[p]), %%ymm6\n\t"
+        "xor %%eax, %%eax\n\t"
+        ".global pf_vptest_dead_done\n\t"
+        "pf_vptest_dead_done:\n\t"
+        "vzeroupper\n\t"
+        : : [in]"r"(&init[0][0]), [p]"r"(cross)
+        : "rax", "cc", "memory", "ymm6", "ymm12", "ymm13"
+    );
+
+    RemoveVectoredExceptionHandler(h);
+    VirtualFree(pages, 0, MEM_RELEASE);
+
+    if (g_precise_hits != 5) fail("precise_pf_hits", g_precise_hits, 5);
+    if (g_precise_ok != 5) fail("precise_pf_ok", g_precise_ok, 5);
+
+    // 6. Verify XRSTOR with RFBM=4 restores MXCSR even when RFBM[1]==0!
+    __attribute__((aligned(64))) uint8_t area[1024];
+    memset(area, 0, sizeof(area));
+    uint32_t saved_mx = 0x3f80; // round-down
+    uint32_t clobber_mx = 0x5f80; // round-up
+    uint32_t got_mx = 0;
+    uint64_t xbv = 4; // AVX component present
+    memcpy(area + 0x18, &saved_mx, 4);
+    memcpy(area + 0x200, &xbv, 8);
+    __asm__ __volatile__(
+        "vldmxcsr %[clob]\n\t"
+        "mov $4, %%eax\n\t"
+        "xor %%edx, %%edx\n\t"
+        "xrstor (%[a])\n\t"
+        "vstmxcsr %[out]\n\t"
+        "vldmxcsr %[def]\n\t"
+        "vzeroupper\n\t"
+        : [out]"=m"(got_mx)
+        : [clob]"m"(clobber_mx), [a]"r"(area), [def]"m"((uint32_t){0x1f80})
+        : "rax", "rdx", "memory"
+    );
+    if (got_mx != saved_mx) fail("xrstor RFBM=4 MXCSR", got_mx, saved_mx);
+}
+
 int main(void) {
     test_cpuid_and_xgetbv();
     test_xsave_roundtrip();
     test_fault_suppressed_maskmov_gather();
     test_avx2_fma3_kernel();
     test_seh_ymm_preservation();
+    test_page_crossing_seh_and_xrstor_rfbm4();
     printf("PASS_AVX2_XSAVE_SEH\n");
     return 0;
 }

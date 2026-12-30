@@ -428,7 +428,7 @@ impl Slab {
         for c in (scan_start..open).rev() {
             let h = self.chunk_hot[c] as usize;
             let cd = self.chunk_cold[c] as usize;
-            if h + hot_size <= cd.saturating_sub(cold_size) {
+            if h + hot_size + cold_size <= cd {
                 let chunk_base = self.base + c * CHUNK;
                 let hot_addr = chunk_base + h;
                 self.chunk_hot[c] = (h + hot_size) as u16;

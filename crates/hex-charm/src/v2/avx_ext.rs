@@ -77,7 +77,15 @@ fn emit_ldp_q(a: &mut Asm, q1: u32, q2: u32, base: u32, off_bytes: usize) {
     a.emit(0xad40_0000 | (imm7 << 15) | (q2 << 10) | (base << 5) | q1);
 }
 
-pub(super) fn supports(i: &I) -> bool {
+#[inline]
+fn probe_256_mem_read(a: &mut Asm, i: &I, op: u32, is_256: bool, ctx: EmitCtx) {
+    if is_256 && i.op_kind(op) == OpKind::Memory {
+        load_avx_lane(a, i, op, true, 14, ctx);
+        load_avx_lane(a, i, op, false, 15, ctx);
+    }
+}
+
+pub(super) fn supports(i: &I, has_crypto: bool) -> bool {
     let m = i.mnemonic();
     match m {
         Fxsave | Fxsave64 | Fxrstor | Fxrstor64 | Xsave | Xsave64 | Xsaveopt | Xsaveopt64
@@ -359,7 +367,8 @@ pub(super) fn supports(i: &I) -> bool {
 
         // VEX AES-NI & PCLMULQDQ (128-bit)
         Vaesenc | Vaesenclast | Vaesdec | Vaesdeclast => {
-            i.op_count() == 3
+            has_crypto
+                && i.op_count() == 3
                 && i.op0_kind() == OpKind::Register
                 && i.op0_register().is_xmm()
                 && i.op1_kind() == OpKind::Register
@@ -368,14 +377,16 @@ pub(super) fn supports(i: &I) -> bool {
                     || i.op2_kind() == OpKind::Memory)
         }
         Vaesimc => {
-            i.op_count() == 2
+            has_crypto
+                && i.op_count() == 2
                 && i.op0_kind() == OpKind::Register
                 && i.op0_register().is_xmm()
                 && ((i.op1_kind() == OpKind::Register && i.op1_register().is_xmm())
                     || i.op1_kind() == OpKind::Memory)
         }
         Vaeskeygenassist => {
-            i.op_count() == 3
+            has_crypto
+                && i.op_count() == 3
                 && i.op0_kind() == OpKind::Register
                 && i.op0_register().is_xmm()
                 && ((i.op1_kind() == OpKind::Register && i.op1_register().is_xmm())
@@ -383,7 +394,8 @@ pub(super) fn supports(i: &I) -> bool {
                 && i.try_immediate(2).is_ok()
         }
         Vpclmulqdq => {
-            i.op_count() == 4
+            has_crypto
+                && i.op_count() == 4
                 && i.op0_kind() == OpKind::Register
                 && i.op0_register().is_xmm()
                 && i.op1_kind() == OpKind::Register
@@ -410,7 +422,8 @@ pub(super) fn supports(i: &I) -> bool {
         // AVX2 Gathers (VSIB)
         Vpgatherdd | Vpgatherdq | Vpgatherqd | Vpgatherqq | Vgatherdps | Vgatherdpd
         | Vgatherqps | Vgatherqpd => {
-            i.op_count() == 3
+            i.segment_prefix() == Reg::None
+                && i.op_count() == 3
                 && i.op0_kind() == OpKind::Register
                 && (i.op0_register().is_xmm() || i.op0_register().is_ymm())
                 && i.op1_kind() == OpKind::Memory
@@ -537,7 +550,7 @@ pub(super) fn emit(
         return emit_vextr_insr(a, i, ctx);
     }
     if matches!(m, Vmovntdq | Vmovntdqa | Vmovntps | Vmovntpd) {
-        return emit_vmovnt(a, i, ctx);
+        return emit_vmovnt(a, i, ctx, cold_traps);
     }
     if matches!(m, Vcvttps2dq | Vcvtps2dq | Vcvttpd2dq | Vcvtpd2dq) {
         return emit_vcvt_fp2int(a, i, ctx);
@@ -676,6 +689,13 @@ fn emit_xsave_xrstor(
     // FXRSTOR / XRSTOR
     if is_x {
         a.emit(0x1200_0800 | (rax << 5) | T1); // T1 (x7) = RFBM & 7
+        // Intel SDM: reserved XSAVE header bytes [0x210..0x23f] must all be zero (#GP(0)).
+        a.ldr_uimm(T0, EA, 0x210, 64);
+        for o in [0x218usize, 0x220, 0x228, 0x230, 0x238] {
+            a.ldr_uimm(T2, EA, o, 64);
+            a.op(0xaa00_0000, T0, T0, T2);
+        }
+        cold_traps.push((a.cbnz(T0, 64), i.ip()));
         a.ldr_uimm(T2, EA, 0x200, 64); // T2 (x9) = XSTATE_BV
         a.ldr_uimm(T3, EA, 0x208, 64); // T3 (x10) = XCOMP_BV
         // Standard format: XSTATE_BV must not set bits outside XCR0 (0x7).
@@ -699,17 +719,27 @@ fn emit_xsave_xrstor(
         a.imm(T2, 3);
     }
 
-    // Validate MXCSR reserved high 16 bits BEFORE mutating any guest state!
+    // Validate MXCSR reserved high 16 bits BEFORE mutating any guest state.
+    // Per Intel SDM, XRSTOR checks/restores MXCSR whenever RFBM[1] | RFBM[2] is set,
+    // except compacted format when XSTATE_BV[1] == 0 && XSTATE_BV[2] == 0 (resets to 0x1f80).
     let skip_mxcsr_check = if is_x {
-        Some(a.emit_tbz_placeholder(T1, 1))
+        a.imm(T0, 6);
+        a.emit(0xea00_0000 | (T0 << 16) | (T1 << 5) | ZR); // tst T1, #6
+        let br_no_rfbm = a.branch(EQ);
+        let br_std = a.emit_tbz_placeholder(T3, 63);
+        a.emit(0xea00_0000 | (T0 << 16) | (T2 << 5) | ZR); // tst T2, #6
+        let br_comp_init = a.branch(EQ);
+        a.patch(br_std);
+        Some((br_no_rfbm, br_comp_init))
     } else {
         None
     };
     a.ldr_uimm(T0, EA, 0x18, 32);
     a.lsr_imm(T0, T0, 16, 32);
     cold_traps.push((a.cbnz(T0, 32), i.ip()));
-    if let Some(p) = skip_mxcsr_check {
-        a.patch(p);
+    if let Some((p1, p2)) = skip_mxcsr_check {
+        a.patch(p1);
+        a.patch(p2);
     }
 
     // Bit 0: restore or init x87
@@ -767,19 +797,45 @@ fn emit_xsave_xrstor(
         a.patch(p);
     }
 
-    // Bit 1: restore or init SSE (MXCSR + XMM0..15)
-    let skip_sse = if is_x {
-        Some(a.emit_tbz_placeholder(T1, 1))
+    // MXCSR restore: whenever RFBM[1] | RFBM[2] is set (or FXRSTOR).
+    let skip_mxcsr_restore = if is_x {
+        a.imm(T0, 6);
+        a.emit(0xea00_0000 | (T0 << 16) | (T1 << 5) | ZR); // tst T1, #6
+        Some(a.branch(EQ))
     } else {
         None
     };
-    a.ldr_uimm(T0, EA, 0x18, 32);
+    if is_x {
+        a.ldr_uimm(T3, EA, 0x208, 64); // reload XCOMP_BV (clobbered by x87 FTW expand)
+        let br_std = a.emit_tbz_placeholder(T3, 63);
+        a.imm(T0, 6);
+        a.emit(0xea00_0000 | (T0 << 16) | (T2 << 5) | ZR);
+        let br_load = a.branch(NE);
+        a.imm(T0, 0x1f80);
+        let br_store = a.b_uncond();
+        a.patch(br_std);
+        a.patch(br_load);
+        a.ldr_uimm(T0, EA, 0x18, 32);
+        a.patch(br_store);
+    } else {
+        a.ldr_uimm(T0, EA, 0x18, 32);
+    }
     a.str_uimm(T0, 17, off::MXCSR, 32);
     // Sync MXCSR -> FPCR/FPSR; reload XSTATE_BV from [EA, #0x200] since emit_sync_mxcsr_to_fpcr clobbers T2.
     emit_sync_mxcsr_to_fpcr(a);
     if is_x {
         a.ldr_uimm(T2, EA, 0x200, 64);
     }
+    if let Some(p) = skip_mxcsr_restore {
+        a.patch(p);
+    }
+
+    // Bit 1: restore or init SSE XMM0..15
+    let skip_sse = if is_x {
+        Some(a.emit_tbz_placeholder(T1, 1))
+    } else {
+        None
+    };
     let init_sse = if is_x {
         Some(a.emit_tbz_placeholder(T2, 1))
     } else {
@@ -856,6 +912,7 @@ fn emit_var_shift(a: &mut Asm, i: &I, ctx: EmitCtx) -> Outcome {
     let is_right = matches!(m, Vpsrlvd | Vpsrlvq | Vpsravd);
     let is_arith = m == Vpsravd;
 
+    probe_256_mem_read(a, i, 2, is_256, ctx);
     for hi in [false, true] {
         if hi && !is_256 {
             zero_ymm_hi(a, d_num);
@@ -1007,10 +1064,8 @@ fn emit_vperm_cross32(a: &mut Asm, i: &I, ctx: EmitCtx) -> Outcome {
     // if op1 == d_num, hi reads ymm_hi[d_num] and lo reads v[d_num], so computing hi writes ymm_hi[d_num]
     // AFTER reading it, and lo reads v[d_num] untouched! Both halves are completely independent!)
     let op1_num = vec_reg_num(i.op1_register());
-    let restore_v13 = d_num != 13;
-    if restore_v13 {
-        a.vstur(13, 16, hex_state::lazy_flags::Q13_SPILL_OFF, 128);
-    }
+    // Unconditionally spill v13 so `hi = false` can read original `xmm13` even when `d_num == 13`.
+    a.vstur(13, 16, hex_state::lazy_flags::Q13_SPILL_OFF, 128);
     a.vstr_uimm(12, 17, off::xmm(12), 128);
     for hi in [true, false] {
         let idx = if !hi && op1_num == 12 {
@@ -1040,7 +1095,7 @@ fn emit_vperm_cross32(a: &mut Asm, i: &I, ctx: EmitCtx) -> Outcome {
         }
     }
     a.vldr_uimm(12, 17, off::xmm(12), 128);
-    if restore_v13 {
+    if d_num != 13 {
         a.vldur(13, 16, hex_state::lazy_flags::Q13_SPILL_OFF, 128);
     }
     Outcome::keep()
@@ -1053,6 +1108,7 @@ fn emit_vpermil(a: &mut Asm, i: &I, ctx: EmitCtx) -> Outcome {
     let d_num = vec_reg_num(i.op0_register());
     if let Ok(imm) = i.try_immediate(2) {
         let imm = imm as u32;
+        probe_256_mem_read(a, i, 1, is_256, ctx);
         for hi in [false, true] {
             if hi && !is_256 {
                 zero_ymm_hi(a, d_num);
@@ -1082,6 +1138,7 @@ fn emit_vpermil(a: &mut Asm, i: &I, ctx: EmitCtx) -> Outcome {
     }
 
     // Variable form: op1 = data, op2 = control
+    probe_256_mem_read(a, i, 2, is_256, ctx);
     for hi in [false, true] {
         if hi && !is_256 {
             zero_ymm_hi(a, d_num);
@@ -1143,6 +1200,7 @@ fn emit_vpalignr(a: &mut Asm, i: &I, ctx: EmitCtx) -> Outcome {
     let is_256 = i.op0_register().is_ymm();
     let d_num = vec_reg_num(i.op0_register());
     let imm = i.immediate8() as u32;
+    probe_256_mem_read(a, i, 2, is_256, ctx);
     for hi in [false, true] {
         if hi && !is_256 {
             zero_ymm_hi(a, d_num);
@@ -1187,6 +1245,7 @@ fn emit_vblend(a: &mut Asm, i: &I, ctx: EmitCtx) -> Outcome {
     let is_var = matches!(m, Vpblendvb | Vblendvps | Vblendvpd);
     let imm = if is_var { 0 } else { i.immediate8() };
 
+    probe_256_mem_read(a, i, 2, is_256, ctx);
     for hi in [false, true] {
         if hi && !is_256 {
             zero_ymm_hi(a, d_num);
@@ -1207,12 +1266,8 @@ fn emit_vblend(a: &mut Asm, i: &I, ctx: EmitCtx) -> Outcome {
             a.vstur(13, 16, hex_state::lazy_flags::Q13_SPILL_OFF, 128);
         }
         if is_var {
-            let mask_v = if !hi && vec_reg_num(i.op3_register()) == 13 {
-                a.vldur(13, 16, hex_state::lazy_flags::Q13_SPILL_OFF, 128);
-                13
-            } else {
-                load_avx_lane(a, i, 3, hi, 13, ctx)
-            };
+            // v13 has not been modified yet, so `mask == xmm13` reads live v13 cleanly.
+            let mask_v = load_avx_lane(a, i, 3, hi, 13, ctx);
             let sshr_imm = match m {
                 Vpblendvb => 0x09u32,
                 Vblendvps => 0x21u32,
@@ -1337,11 +1392,18 @@ fn emit_vpmov_ext(a: &mut Asm, i: &I, ctx: EmitCtx) -> Outcome {
 }
 
 fn emit_vtest(a: &mut Asm, i: &I, mask: u32, ctx: EmitCtx) -> Outcome {
+    let m = i.mnemonic();
+    let is_256 = i.op0_register().is_ymm();
+    // Never suppress #PF when flags are dead; probe all memory lanes BEFORE mutating v13.
+    if i.op1_kind() == OpKind::Memory {
+        load_avx_lane(a, i, 1, false, 14, ctx);
+        if is_256 {
+            load_avx_lane(a, i, 1, true, 15, ctx);
+        }
+    }
     if mask == 0 {
         return Outcome::keep();
     }
-    let m = i.mnemonic();
-    let is_256 = i.op0_register().is_ymm();
     let sign_mask = |a: &mut Asm, reg: u32, dst: u32| match m {
         Vtestps => a.emit(0x4f21_0400 | (reg << 5) | dst), // sshr dst.4s, reg.4s, #31
         Vtestpd => a.emit(0x4f41_0400 | (reg << 5) | dst), // sshr dst.2d, reg.2d, #63
@@ -1352,24 +1414,24 @@ fn emit_vtest(a: &mut Asm, i: &I, mask: u32, ctx: EmitCtx) -> Outcome {
         }
     };
 
-    // Always borrow v13 so Vptest never clobbers a_v (which can be v15 on the high lane).
-    a.vstur(13, 16, hex_state::lazy_flags::Q13_SPILL_OFF, 128);
     // Accumulate ZF-nonzero in T0 and CF-nonzero in T1 across low (and high for 256-bit) halves.
+    // Copy s0 -> v15 and s1 -> v14 BEFORE borrowing v13 so `op0 == xmm13` / `op1 == xmm13` never alias.
     for hi in [false, true] {
         if hi && !is_256 {
             break;
         }
         let s0 = load_avx_lane(a, i, 0, hi, 15, ctx);
         let s1 = load_avx_lane(a, i, 1, hi, 14, ctx);
+        if s0 != 15 {
+            a.emit(0x4ea0_1c00 | (s0 << 16) | (s0 << 5) | 15);
+        }
+        if s1 != 14 {
+            a.emit(0x4ea0_1c00 | (s1 << 16) | (s1 << 5) | 14);
+        }
+        a.vstur(13, 16, hex_state::lazy_flags::Q13_SPILL_OFF, 128);
         let (a_v, b_v, scratch) = if m == Vptest {
-            (s0, s1, 13u32)
+            (15u32, 14u32, 13u32)
         } else {
-            if s0 != 15 {
-                a.emit(0x4ea0_1c00 | (s0 << 16) | (s0 << 5) | 15);
-            }
-            if s1 != 14 {
-                a.emit(0x4ea0_1c00 | (s1 << 16) | (s1 << 5) | 14);
-            }
             sign_mask(a, 15, 13);
             sign_mask(a, 14, 14);
             (13, 14, 15u32)
@@ -1380,6 +1442,7 @@ fn emit_vtest(a: &mut Asm, i: &I, mask: u32, ctx: EmitCtx) -> Outcome {
         a.emit(0x4e60_1c00 | (a_v << 16) | (b_v << 5) | scratch); // bic scratch, b, a
         a.emit(0x6ea0_a400 | (scratch << 16) | (scratch << 5) | scratch);
         a.emit(0x9e66_0000 | (scratch << 5) | T3);
+        a.vldur(13, 16, hex_state::lazy_flags::Q13_SPILL_OFF, 128);
         if !hi {
             a.mov(T0, T2);
             a.mov(T1, T3);
@@ -1388,7 +1451,6 @@ fn emit_vtest(a: &mut Asm, i: &I, mask: u32, ctx: EmitCtx) -> Outcome {
             a.op(0xaa00_0000, T1, T1, T3);
         }
     }
-    a.vldur(13, 16, hex_state::lazy_flags::Q13_SPILL_OFF, 128);
     a.ldr_uimm(T3, 17, off::RFLAGS, 64);
     a.imm(T2, 0x8d5);
     a.op(0x8a20_0000, T3, T3, T2);
@@ -1543,6 +1605,7 @@ fn emit_vcmp(a: &mut Asm, i: &I, ctx: EmitCtx) -> Outcome {
     let inv = (truth & 0b1000) != 0 && truth != 0b1111;
     let base = if inv { (!truth) & 0b0111 } else { truth };
     let uses_tmp = matches!(base, 0b0110 | 0b0111) || (is_signaling && !matches!(base, 0b0010..=0b0110));
+    probe_256_mem_read(a, i, 2, is_256, ctx);
     for hi in [false, true] {
         if hi && !is_256 {
             zero_ymm_hi(a, d_num);
@@ -1550,21 +1613,24 @@ fn emit_vcmp(a: &mut Asm, i: &I, ctx: EmitCtx) -> Outcome {
         }
         let s1 = load_avx_lane(a, i, 1, hi, 15, ctx);
         let s2 = load_avx_lane(a, i, 2, hi, 14, ctx);
+        if s1 != 15 {
+            a.emit(0x4ea0_1c00 | (s1 << 16) | (s1 << 5) | 15);
+        }
+        if s2 != 14 {
+            a.emit(0x4ea0_1c00 | (s2 << 16) | (s2 << 5) | 14);
+        }
         let restore_v13 = hi || d_num != 13;
         if restore_v13 {
             a.vstur(13, 16, hex_state::lazy_flags::Q13_SPILL_OFF, 128);
         }
-        let need_v12 = uses_tmp && (s1 == 15 || s1 == 14) && (s2 == 15 || s2 == 14);
-        let tmp = if need_v12 {
+        let tmp = if uses_tmp {
             a.vstr_uimm(12, 17, off::xmm(12), 128);
             12
-        } else if s1 != 15 && s2 != 15 {
-            15
         } else {
             14
         };
-        emit_vcmp_vec(a, truth, is_signaling, ty, s1, s2, 13, tmp);
-        if need_v12 {
+        emit_vcmp_vec(a, truth, is_signaling, ty, 15, 14, 13, tmp);
+        if uses_tmp {
             a.vldr_uimm(12, 17, off::xmm(12), 128);
         }
         store_avx_lane(a, d_num, hi, 13);
@@ -1590,6 +1656,13 @@ fn emit_vround(a: &mut Asm, i: &I, ctx: EmitCtx) -> Outcome {
         let w = if is_f64 { 64 } else { 32 };
         let s1 = load_xmm_any(a, i, 1, 128, 15, ctx);
         let s2 = load_xmm_any(a, i, 2, w, 14, ctx);
+        // Copy s1 -> v15 and s2 -> v14 BEFORE touching v13 so `s1 == xmm13` is never clobbered.
+        if s1 != 15 {
+            a.emit(0x4ea0_1c00 | (s1 << 16) | (s1 << 5) | 15);
+        }
+        if s2 != 14 {
+            a.emit(0x4ea0_1c00 | (s2 << 16) | (s2 << 5) | 14);
+        }
         let opc = if use_mxcsr {
             if report_pe { 0x1e27_4000 } else { 0x1e27_c000 } // frintx / frinti
         } else {
@@ -1600,8 +1673,9 @@ fn emit_vround(a: &mut Asm, i: &I, ctx: EmitCtx) -> Outcome {
                 _ => 0x1e25_c000, // frintz
             }
         } | sz_bit;
-        let restore_v13 = report_pe && !use_mxcsr && d_num != 13;
-        let res_v = if report_pe && !use_mxcsr {
+        let check_pe = report_pe && !use_mxcsr;
+        let restore_v13 = check_pe && d_num != 13;
+        let res_v = if check_pe {
             if restore_v13 {
                 a.vstur(13, 16, hex_state::lazy_flags::Q13_SPILL_OFF, 128);
             }
@@ -1609,9 +1683,9 @@ fn emit_vround(a: &mut Asm, i: &I, ctx: EmitCtx) -> Outcome {
         } else {
             14u32
         };
-        a.emit(opc | (s2 << 5) | res_v);
-        if report_pe && !use_mxcsr {
-            a.emit(0x1e20_2000 | sz_bit | (s2 << 16) | (res_v << 5)); // fcmp res_v, s2
+        a.emit(opc | (14 << 5) | res_v);
+        if check_pe {
+            a.emit(0x1e20_2000 | sz_bit | (14 << 16) | (res_v << 5)); // fcmp res_v, s2(14)
             a.set(T0, 4); // MI
             a.set(T1, 12); // GT
             a.op(0x2a00_0000, T0, T0, T1);
@@ -1621,18 +1695,14 @@ fn emit_vround(a: &mut Asm, i: &I, ctx: EmitCtx) -> Outcome {
             a.op(0x1a80_0000 | (NE << 12), T1, T2, T1);
             a.str_uimm(T1, 17, off::MXCSR, 32);
         }
-        let d = if d_num < 14 { d_num as u32 } else { 15 };
-        if d != s1 {
-            a.emit(0x4ea0_1c00 | (s1 << 16) | (s1 << 5) | d);
-        }
         let lane_ins = if is_f64 { 0x6e08_0400 } else { 0x6e04_0400 };
-        a.emit(lane_ins | (res_v << 5) | d);
-        store_avx_lane(a, d_num, false, d);
-        zero_ymm_hi(a, d_num);
+        a.emit(lane_ins | (res_v << 5) | 15);
         if restore_v13 {
             a.vldur(13, 16, hex_state::lazy_flags::Q13_SPILL_OFF, 128);
         }
-        return if report_pe && !use_mxcsr {
+        store_avx_lane(a, d_num, false, 15);
+        zero_ymm_hi(a, d_num);
+        return if check_pe {
             Outcome::clobber()
         } else {
             Outcome::keep()
@@ -1651,14 +1721,24 @@ fn emit_vround(a: &mut Asm, i: &I, ctx: EmitCtx) -> Outcome {
         }
     } | sz_bit;
     let check_pe = report_pe && !use_mxcsr;
+    // Probe memory BEFORE spilling v13 or writing any lane so #PF is 100% fault-exact.
+    if i.op1_kind() == OpKind::Memory {
+        load_avx_lane(a, i, 1, false, 14, ctx);
+        if is_256 {
+            load_avx_lane(a, i, 1, true, 15, ctx);
+        }
+    }
     if check_pe {
         a.imm(T0, 0);
         a.vstur(13, 16, hex_state::lazy_flags::Q13_SPILL_OFF, 128);
     }
-    for hi in [false, true] {
+    // Compute high lane first so `d_num == 13` writes its final low lane into v13 LAST without reload.
+    for hi in [true, false] {
         if hi && !is_256 {
-            zero_ymm_hi(a, d_num);
-            break;
+            continue;
+        }
+        if !hi && is_256 && check_pe && i.op1_kind() == OpKind::Register && vec_reg_num(i.op1_register()) == 13 {
+            a.vldur(13, 16, hex_state::lazy_flags::Q13_SPILL_OFF, 128);
         }
         let s = load_avx_lane(a, i, 1, hi, 14, ctx);
         let d = if check_pe {
@@ -1677,11 +1757,16 @@ fn emit_vround(a: &mut Asm, i: &I, ctx: EmitCtx) -> Outcome {
             a.emit(0x6ea0_a400 | (13 << 16) | (13 << 5) | 13); // umaxp
             a.emit(0x9e66_0000 | (13 << 5) | T1);
             a.op(0xaa00_0000, T0, T0, T1);
+            if !hi && d_num != 13 {
+                a.vldur(13, 16, hex_state::lazy_flags::Q13_SPILL_OFF, 128);
+            }
         }
         store_avx_lane(a, d_num, hi, d);
     }
+    if !is_256 {
+        zero_ymm_hi(a, d_num);
+    }
     if check_pe {
-        a.vldur(13, 16, hex_state::lazy_flags::Q13_SPILL_OFF, 128);
         a.ldr_uimm(T1, 17, off::MXCSR, 32);
         a.emit(0x321b_0000 | (T1 << 5) | T2); // orr w9, w7, #0x20
         a.zero(T0);
@@ -1794,23 +1879,36 @@ fn emit_vextr_insr(a: &mut Asm, i: &I, ctx: EmitCtx) -> Outcome {
     Outcome::keep()
 }
 
-fn emit_vmovnt(a: &mut Asm, i: &I, ctx: EmitCtx) -> Outcome {
+fn emit_vmovnt(
+    a: &mut Asm,
+    i: &I,
+    ctx: EmitCtx,
+    cold_traps: &mut alloc::vec::Vec<(usize, u64)>,
+) -> Outcome {
+    let ord = is_ordered_mem(i, ctx);
+    let addr = mem_addr(a, i, 128, ctx);
+    materialize_ea(a, addr, 128);
     if i.mnemonic() == Vmovntdqa {
         let is_256 = i.op0_register().is_ymm();
         let d_num = vec_reg_num(i.op0_register());
-        let s_lo = load_avx_lane(a, i, 1, false, 14, ctx);
-        store_avx_lane(a, d_num, false, s_lo);
+        a.imm(T0, if is_256 { 31 } else { 15 });
+        a.emit(0xea00_0000 | (T0 << 16) | (EA << 5) | ZR); // tst EA, #align_mask
+        cold_traps.push((a.branch(NE), i.ip()));
+        // Load both halves into scratch before mutating dst so #PF leaves dst untouched.
+        emit_vload(a, 14, Addr::Base(EA), 128, ord, ctx);
         if is_256 {
-            let s_hi = load_avx_lane(a, i, 1, true, 14, ctx);
-            store_avx_lane(a, d_num, true, s_hi);
+            emit_vload(a, 15, Addr::UImm12 { base: EA, off: 16 }, 128, ord, ctx);
+            store_avx_lane(a, d_num, false, 14);
+            store_avx_lane(a, d_num, true, 15);
         } else {
+            store_avx_lane(a, d_num, false, 14);
             zero_ymm_hi(a, d_num);
         }
     } else {
         let is_256 = i.op1_register().is_ymm();
-        let addr = mem_addr(a, i, 128, ctx);
-        materialize_ea(a, addr, 128);
-        let ord = is_ordered_mem(i, ctx);
+        a.imm(T0, if is_256 { 31 } else { 15 });
+        a.emit(0xea00_0000 | (T0 << 16) | (EA << 5) | ZR); // tst EA, #align_mask
+        cold_traps.push((a.branch(NE), i.ip()));
         let s_lo = load_avx_lane(a, i, 1, false, 14, ctx);
         emit_vstore(a, s_lo, Addr::Base(EA), 128, ord, ctx);
         if is_256 {
@@ -1818,7 +1916,7 @@ fn emit_vmovnt(a: &mut Asm, i: &I, ctx: EmitCtx) -> Outcome {
             emit_vstore(a, s_hi, Addr::UImm12 { base: EA, off: 16 }, 128, ord, ctx);
         }
     }
-    Outcome::keep()
+    Outcome::clobber()
 }
 
 fn emit_vcvt_fp2int(a: &mut Asm, i: &I, ctx: EmitCtx) -> Outcome {
@@ -1827,21 +1925,25 @@ fn emit_vcvt_fp2int(a: &mut Asm, i: &I, ctx: EmitCtx) -> Outcome {
     let trunc = matches!(m, Vcvttps2dq | Vcvttpd2dq);
     if matches!(m, Vcvttps2dq | Vcvtps2dq) {
         let is_256 = i.op0_register().is_ymm();
+        probe_256_mem_read(a, i, 1, is_256, ctx);
         for hi in [false, true] {
             if hi && !is_256 {
                 zero_ymm_hi(a, d_num);
                 break;
             }
             let s = load_avx_lane(a, i, 1, hi, 14, ctx);
+            if s != 14 {
+                a.emit(0x4ea0_1c00 | (s << 16) | (s << 5) | 14);
+            }
             let restore_v13 = hi || d_num != 13;
             if restore_v13 {
                 a.vstur(13, 16, hex_state::lazy_flags::Q13_SPILL_OFF, 128);
             }
             // Keep rounded/source value in v15 so v14 can hold the +2^31 bound without aliasing.
             if trunc {
-                a.emit(0x4ea0_1c00 | (s << 16) | (s << 5) | 15);
+                a.emit(0x4ea0_1c00 | (14 << 16) | (14 << 5) | 15);
             } else {
-                a.emit(0x6e21_9800 | (s << 5) | 15); // frintx v15.4s, s.4s (sets FPSR.IXC!)
+                a.emit(0x6e21_9800 | (14 << 5) | 15); // frintx v15.4s, v14.4s (sets FPSR.IXC!)
             }
             a.emit(0x4ea1_b800 | (15 << 5) | 13); // fcvtzs v13.4s, v15.4s
             // Lanes where !(val < 2147483648.0f) (i.e. >= 2^31 or NaN) must become 0x80000000.
@@ -1862,6 +1964,13 @@ fn emit_vcvt_fp2int(a: &mut Asm, i: &I, ctx: EmitCtx) -> Outcome {
     // VCVTTPD2DQ / VCVTPD2DQ: xmm <- xmm/ymm (always zeroes ymm_hi!)
     let is_256 = (i.op1_kind() == OpKind::Register && i.op1_register().is_ymm())
         || (i.op1_kind() == OpKind::Memory && i.memory_size().size() == 32);
+    // Probe memory BEFORE spilling v12/v13 so #PF leaves v12 and v13 unmodified in SEH context.
+    if i.op1_kind() == OpKind::Memory {
+        load_avx_lane(a, i, 1, false, 14, ctx);
+        if is_256 {
+            load_avx_lane(a, i, 1, true, 15, ctx);
+        }
+    }
     // Spill v12 to GuestState so we can hold val_v safely in v12 while using v13/v14/v15.
     a.vstr_uimm(12, 17, off::xmm(12), 128);
     let emit_2d_to_2s = |a: &mut Asm, s: u32, out_d: u32| {
@@ -1936,6 +2045,7 @@ fn emit_vrcp_rsqrt(a: &mut Asm, i: &I, ctx: EmitCtx) -> Outcome {
         return Outcome::keep();
     }
     let is_256 = i.op0_register().is_ymm();
+    probe_256_mem_read(a, i, 1, is_256, ctx);
     for hi in [false, true] {
         if hi && !is_256 {
             zero_ymm_hi(a, d_num);
@@ -1964,6 +2074,7 @@ fn emit_vdp(a: &mut Asm, i: &I, ctx: EmitCtx) -> Outcome {
     let imm = i.immediate8();
     let in_mask = imm >> 4;
     let out_mask = imm & 0xf;
+    probe_256_mem_read(a, i, 2, is_256, ctx);
     for hi in [false, true] {
         if hi && !is_256 {
             zero_ymm_hi(a, d_num);
@@ -1971,6 +2082,13 @@ fn emit_vdp(a: &mut Asm, i: &I, ctx: EmitCtx) -> Outcome {
         }
         let s1 = load_avx_lane(a, i, 1, hi, 15, ctx);
         let s2 = load_avx_lane(a, i, 2, hi, 14, ctx);
+        if s1 != 15 {
+            a.emit(0x4ea0_1c00 | (s1 << 16) | (s1 << 5) | 15);
+        }
+        if s2 != 14 {
+            a.emit(0x4ea0_1c00 | (s2 << 16) | (s2 << 5) | 14);
+        }
+        let (s1, s2) = (15u32, 14u32);
         let restore_v13 = hi || d_num != 13;
         if restore_v13 {
             a.vstur(13, 16, hex_state::lazy_flags::Q13_SPILL_OFF, 128);
@@ -2041,17 +2159,18 @@ fn emit_vex_crypto(a: &mut Asm, i: &I, ctx: EmitCtx) -> Outcome {
         Vaesenc | Vaesenclast | Vaesdec | Vaesdeclast => {
             let s1 = load_xmm_any(a, i, 1, 128, 15, ctx);
             let s2 = load_xmm_any(a, i, 2, 128, 14, ctx);
+            // Move rkey (s2) -> v14 and state (s1) -> v15 BEFORE touching v13 (s2 may be xmm13).
+            if s2 != 14 {
+                a.emit(0x4ea0_1c00 | (s2 << 16) | (s2 << 5) | 14);
+            }
+            if s1 != 15 {
+                a.emit(0x4ea0_1c00 | (s1 << 16) | (s1 << 5) | 15);
+            }
             if restore_v13 {
                 a.vstur(13, 16, hex_state::lazy_flags::Q13_SPILL_OFF, 128);
             }
-            a.emit(0x4ea0_1c00 | (s1 << 16) | (s1 << 5) | 13); // v13 = state
-            a.emit(0x4f00_e400 | 15); // movi v15.16b, #0 (wait: if s2==15? s2 is 14 or v0..13!)
-            let rkey = if s2 == 15 {
-                a.emit(0x4ea0_1c00 | (15 << 16) | (15 << 5) | 14);
-                14
-            } else {
-                s2
-            };
+            a.emit(0x4ea0_1c00 | (15 << 16) | (15 << 5) | 13); // v13 = state
+            a.emit(0x4f00_e400 | 15); // movi v15.16b, #0
             let step = if matches!(m, Vaesenc | Vaesenclast) {
                 0x4e28_4800u32
             } else {
@@ -2063,7 +2182,7 @@ fn emit_vex_crypto(a: &mut Asm, i: &I, ctx: EmitCtx) -> Outcome {
             } else if m == Vaesdec {
                 a.emit(0x4e28_7800 | (13 << 5) | 13);
             }
-            a.emit(0x6e20_1c00 | (rkey << 16) | (13 << 5) | 13);
+            a.emit(0x6e20_1c00 | (14 << 16) | (13 << 5) | 13);
             store_avx_lane(a, d_num, false, 13);
             zero_ymm_hi(a, d_num);
             if restore_v13 {
@@ -2109,6 +2228,13 @@ fn emit_vex_crypto(a: &mut Asm, i: &I, ctx: EmitCtx) -> Outcome {
         Vpclmulqdq => {
             let s1 = load_xmm_any(a, i, 1, 128, 15, ctx);
             let s2 = load_xmm_any(a, i, 2, 128, 14, ctx);
+            // Copy operands to v15/v14 before touching v13 so `s1/s2 == xmm13` never aliases.
+            if s1 != 15 {
+                a.emit(0x4ea0_1c00 | (s1 << 16) | (s1 << 5) | 15);
+            }
+            if s2 != 14 {
+                a.emit(0x4ea0_1c00 | (s2 << 16) | (s2 << 5) | 14);
+            }
             let imm = i.immediate8();
             let lo1 = (imm & 1) == 0;
             let lo2 = (imm & 0x10) == 0;
@@ -2116,15 +2242,15 @@ fn emit_vex_crypto(a: &mut Asm, i: &I, ctx: EmitCtx) -> Outcome {
                 a.vstur(13, 16, hex_state::lazy_flags::Q13_SPILL_OFF, 128);
             }
             match (lo1, lo2) {
-                (true, true) => a.emit(0x0ee0_e000 | (s2 << 16) | (s1 << 5) | 13),
-                (false, false) => a.emit(0x4ee0_e000 | (s2 << 16) | (s1 << 5) | 13),
+                (true, true) => a.emit(0x0ee0_e000 | (14 << 16) | (15 << 5) | 13),
+                (false, false) => a.emit(0x4ee0_e000 | (14 << 16) | (15 << 5) | 13),
                 (false, true) => {
-                    a.emit(0x4e18_0400 | (s1 << 5) | 13);
-                    a.emit(0x0ee0_e000 | (s2 << 16) | (13 << 5) | 13);
+                    a.emit(0x4e18_0400 | (15 << 5) | 13);
+                    a.emit(0x0ee0_e000 | (14 << 16) | (13 << 5) | 13);
                 }
                 (true, false) => {
-                    a.emit(0x4e18_0400 | (s2 << 5) | 13);
-                    a.emit(0x0ee0_e000 | (13 << 16) | (s1 << 5) | 13);
+                    a.emit(0x4e18_0400 | (14 << 5) | 13);
+                    a.emit(0x0ee0_e000 | (13 << 16) | (15 << 5) | 13);
                 }
             }
             store_avx_lane(a, d_num, false, 13);
@@ -2152,13 +2278,11 @@ fn emit_maskmov(a: &mut Asm, i: &I, ctx: EmitCtx) -> Outcome {
 
     if is_load {
         let d_num = vec_reg_num(i.op0_register());
-        let restore_v13 = d_num != 13;
-        if restore_v13 {
-            a.vstur(13, 16, hex_state::lazy_flags::Q13_SPILL_OFF, 128);
-        }
-        let build_half = |a: &mut Asm, hi: bool, out_v: u32| {
+        // Build into scratch v15 (and stash low half in Q13_SPILL_OFF for 256-bit) without ever
+        // modifying v13 or dst until ALL active lane loads succeed (exact SEH + zero xmm13 alias).
+        let build_half = |a: &mut Asm, hi: bool| {
             let mask_v = load_avx_lane(a, i, 1, hi, 14, ctx);
-            a.emit(0x4f00_e400 | out_v); // zero out_v
+            a.emit(0x4f00_e400 | 15); // zero v15
             for lane in 0..lanes_per_half {
                 let off_b = (if hi { 16 } else { 0 }) + lane * elem_bytes;
                 let (imm5, q, sign_bit) = if is_64 {
@@ -2177,21 +2301,20 @@ fn emit_maskmov(a: &mut Asm, i: &I, ctx: EmitCtx) -> Outcome {
                     }
                 };
                 emit_load(a, T1, l_addr, elem_bits, ord, ctx);
-                a.emit(0x4e00_1c00 | (imm5 << 16) | (T1 << 5) | out_v); // ins out_v[lane], T1
+                a.emit(0x4e00_1c00 | (imm5 << 16) | (T1 << 5) | 15); // ins v15[lane], T1
                 a.patch(skip);
             }
         };
-        build_half(a, false, 13);
+        build_half(a, false);
         if is_256 {
-            build_half(a, true, 15);
-            store_avx_lane(a, d_num, false, 13);
+            a.vstur(15, 16, hex_state::lazy_flags::Q13_SPILL_OFF, 128);
+            build_half(a, true);
             store_avx_lane(a, d_num, true, 15);
+            a.vldur(14, 16, hex_state::lazy_flags::Q13_SPILL_OFF, 128);
+            store_avx_lane(a, d_num, false, 14);
         } else {
-            store_avx_lane(a, d_num, false, 13);
+            store_avx_lane(a, d_num, false, 15);
             zero_ymm_hi(a, d_num);
-        }
-        if restore_v13 {
-            a.vldur(13, 16, hex_state::lazy_flags::Q13_SPILL_OFF, 128);
         }
     } else {
         // Masked store: op0 = mem, op1 = mask, op2 = src
@@ -2387,6 +2510,7 @@ fn emit_packed_ext(a: &mut Asm, i: &I, ctx: EmitCtx) -> Outcome {
             Vpabsd => 2,
             _ => unreachable!(),
         };
+        probe_256_mem_read(a, i, 1, is_256, ctx);
         for hi in [false, true] {
             if hi && !is_256 {
                 zero_ymm_hi(a, d_num);
@@ -2401,6 +2525,7 @@ fn emit_packed_ext(a: &mut Asm, i: &I, ctx: EmitCtx) -> Outcome {
     }
 
     // 3-op packed integer / FP / FMA-addsub
+    probe_256_mem_read(a, i, 2, is_256, ctx);
     for hi in [false, true] {
         if hi && !is_256 {
             zero_ymm_hi(a, d_num);
@@ -2431,7 +2556,14 @@ fn emit_packed_ext(a: &mut Asm, i: &I, ctx: EmitCtx) -> Outcome {
             continue;
         }
 
-        // Multi-instruction packed ops: borrow v13 safely after loads
+        // Move s1 -> v15 and s2 -> v14 BEFORE borrowing v13 so `s1/s2 == xmm13` never aliases.
+        if s1 != 15 {
+            a.emit(0x4ea0_1c00 | (s1 << 16) | (s1 << 5) | 15);
+        }
+        if s2 != 14 {
+            a.emit(0x4ea0_1c00 | (s2 << 16) | (s2 << 5) | 14);
+        }
+        let (s1, s2) = (15u32, 14u32);
         let restore_v13 = hi || d_num != 13;
         if restore_v13 {
             a.vstur(13, 16, hex_state::lazy_flags::Q13_SPILL_OFF, 128);

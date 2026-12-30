@@ -93,16 +93,19 @@ impl<const SHIFT: usize> ByteChunkArena<SHIFT> {
         }
     }
 
+    /// Return a raw `(ptr, max_remaining_bytes)` pair into the immutable chunk prefix starting at `loc`.
+    /// Callers read the varlen header via raw pointers and build `&[u8]` strictly over the exact
+    /// immutable payload range so references never overlap bytes appended concurrently by another thread.
     #[inline]
-    fn get_tail(&self, loc: u32) -> &[u8] {
+    fn get_raw(&self, loc: u32) -> Option<(*const u8, usize)> {
         let chunk = (loc >> SHIFT) as usize;
         let off = (loc & Self::OFF_MASK) as usize;
         let ptr = self.chunks[chunk].load(Acquire);
         if ptr.is_null() {
-            return &[];
+            return None;
         }
-        // SAFETY: writer published chunk with Release before exposing `loc` in a bank.
-        unsafe { core::slice::from_raw_parts(ptr.add(off), Self::CHUNK_LEN - off) }
+        // SAFETY: `off < Self::CHUNK_LEN` and writer published chunk with Release before `loc`.
+        Some((unsafe { ptr.add(off) }, Self::CHUNK_LEN - off))
     }
 
     /// # Safety
@@ -206,12 +209,18 @@ fn push_varlen<const N: usize>(out: &mut SmallBytes<N>, len: usize) {
 }
 
 #[inline]
-fn read_varlen(s: &[u8]) -> Option<(usize, usize)> {
-    let b0 = *s.first()? as usize;
+unsafe fn read_varlen_raw(ptr: *const u8, avail: usize) -> Option<(usize, usize)> {
+    if avail == 0 {
+        return None;
+    }
+    let b0 = unsafe { ptr.read() } as usize;
     if (b0 & 0x80) == 0 {
         Some((b0, 1))
     } else {
-        let b1 = *s.get(1)? as usize;
+        if avail < 2 {
+            return None;
+        }
+        let b1 = unsafe { ptr.add(1).read() } as usize;
         Some(((b0 & 0x7f) | (b1 << 7), 2))
     }
 }
@@ -1051,12 +1060,14 @@ pub fn lookup_fault_with_recipe_xmm(
             return None;
         }
         let offset = host_pc - block.start(sid);
-        let tail = UNWIND_ARENA.get_tail(block.blob_loc);
-        let (pts_len, hdr) = read_varlen(tail)?;
-        if hdr + pts_len > tail.len() {
+        let (base_ptr, avail) = UNWIND_ARENA.get_raw(block.blob_loc)?;
+        // SAFETY: writer finished initializing `[0..hdr+pts_len]` (and optional recipe range)
+        // before Release-publishing `block` in the RCU bank; slices never extend past the blob.
+        let (pts_len, hdr) = unsafe { read_varlen_raw(base_ptr, avail)? };
+        if hdr + pts_len > avail {
             return None;
         }
-        let raw = &tail[hdr..hdr + pts_len];
+        let raw = unsafe { core::slice::from_raw_parts(base_ptr.add(hdr), pts_len) };
         let (pins, xmm_remap, pts_data) = if block.is_v2() {
             if block.has_xmm_remap() {
                 if raw.len() < 2 {
@@ -1079,11 +1090,14 @@ pub fn lookup_fault_with_recipe_xmm(
         let recipe = if !block.has_recipes() {
             hex_state::FlagRecipe::NONE
         } else {
-            let rec_tail = &tail[hdr + pts_len..];
-            if let Some((rec_len, rhdr)) = read_varlen(rec_tail)
-                && rhdr + rec_len <= rec_tail.len()
+            let rec_off = hdr + pts_len;
+            let rec_avail = avail - rec_off;
+            let rec_ptr = unsafe { base_ptr.add(rec_off) };
+            if let Some((rec_len, rhdr)) = unsafe { read_varlen_raw(rec_ptr, rec_avail) }
+                && rhdr + rec_len <= rec_avail
             {
-                decode_recipe_at(&rec_tail[rhdr..rhdr + rec_len], point_host)
+                let rec_slice = unsafe { core::slice::from_raw_parts(rec_ptr.add(rhdr), rec_len) };
+                decode_recipe_at(rec_slice, point_host)
             } else {
                 hex_state::FlagRecipe::NONE
             }

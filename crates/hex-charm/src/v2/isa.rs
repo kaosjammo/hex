@@ -33,7 +33,7 @@ fn is_valid_mem(i: &I) -> bool {
 
 /// Returns `true` if `emit_ext` handles instruction `i` natively in RUNE v2.
 /// Used as the single source of truth by `trace::fast_preflight` and `v2::emit`.
-pub(crate) fn supports(i: &I) -> bool {
+pub(crate) fn supports(i: &I, has_crypto: bool) -> bool {
     if i.is_invalid()
         || i.has_lock_prefix()
         || i.has_rep_prefix()
@@ -107,14 +107,16 @@ pub(crate) fn supports(i: &I) -> bool {
                         && i.op1_register().is_gpr()))
         }
         Aesenc | Aesenclast | Aesdec | Aesdeclast | Aesimc => {
-            i.op_count() == 2
+            has_crypto
+                && i.op_count() == 2
                 && i.op0_kind() == OpKind::Register
                 && i.op0_register().is_xmm()
                 && ((i.op1_kind() == OpKind::Register && i.op1_register().is_xmm())
                     || i.op1_kind() == OpKind::Memory)
         }
         Aeskeygenassist | Pclmulqdq => {
-            i.op_count() == 3
+            has_crypto
+                && i.op_count() == 3
                 && i.op0_kind() == OpKind::Register
                 && i.op0_register().is_xmm()
                 && ((i.op1_kind() == OpKind::Register && i.op1_register().is_xmm())
@@ -471,7 +473,7 @@ pub(crate) fn supports(i: &I) -> bool {
                 && (i.op_count() == 0
                     || (i.op0_kind() == OpKind::Register && i.op0_register().is_st()))
         }
-        _ => super::avx_ext::supports(i),
+        _ => super::avx_ext::supports(i, has_crypto),
     }
 }
 
@@ -485,7 +487,7 @@ pub(super) fn emit_ext(
     ctx: EmitCtx,
     cold_traps: &mut alloc::vec::Vec<(usize, u64)>,
 ) -> Outcome {
-    if !supports(i) {
+    if !supports(i, ctx.has_crypto) {
         return Outcome::UNHANDLED;
     }
     let m = i.mnemonic();
@@ -511,7 +513,7 @@ pub(super) fn emit_ext(
             emit_x87(a, i, ctx)
         }
         _ => {
-            if super::avx_ext::supports(i) {
+            if super::avx_ext::supports(i, ctx.has_crypto) {
                 super::avx_ext::emit(a, i, mask, ctx, cold_traps)
             } else {
                 emit_avx(a, i, ctx, cold_traps)
