@@ -77,6 +77,36 @@ print(f"PASS: hello.exe base {base:#x} + entry RVA {rva:#x} = {base+rva:#x}")
 print("PASS: ProcessInit, probes 0..63, ThreadInit, ExitToX64, Hello from HEX, exit 0")
 PY
 
+rm -f "$PWD/$out/hello.jitmap"
+HEX_JIT_MAP="$PWD/$out/hello.jitmap" WINEDEBUG=-all timeout -k 5 90 scripts/run-hex-wine.sh .cache/smoke/hello.exe \
+    >"$out/hello_jm.out" 2>"$out/hello_jm.log"
+printf 'Hello from HEX\r\n' | cmp - "$out/hello_jm.out"
+python3 - "$PWD/$out/hello.jitmap" .cache/smoke/hello.exe <<'PY'
+import re
+import struct
+import sys
+from pathlib import Path
+lines = [l.strip() for l in Path(sys.argv[1]).read_text().splitlines() if l.strip()]
+assert lines, "HEX_JIT_MAP produced empty file"
+image = Path(sys.argv[2]).read_bytes()
+pe, = struct.unpack_from("<I", image, 0x3c)
+entry_rva, = struct.unpack_from("<I", image, pe + 24 + 16)
+pat = re.compile(r'^([0-9a-f]+) ([0-9a-f]+) guest:0x([0-9a-f]+)(?: main\+0x([0-9a-f]+))? (hot|cold) insns=(\d+) blocks=(\d+)$')
+saw_entry = False
+for l in lines:
+    m = pat.match(l)
+    assert m, f"malformed jitmap line: {l!r}"
+    host_addr = int(m.group(1), 16)
+    host_len = int(m.group(2), 16)
+    assert host_addr > 0 and host_len > 0
+    if m.group(4) is not None and int(m.group(4), 16) == entry_rva and m.group(5) == "hot":
+        saw_entry = True
+assert saw_entry, f"entry RVA {entry_rva:#x} missing from HEX_JIT_MAP ({len(lines)} lines)"
+print(f"PASS: HEX_JIT_MAP emitted {len(lines)} valid perf-map records including entry main+{entry_rva:#x}")
+PY
+rm -f "$out/hello.jitmap"
+test ! -e "$out/hello.jitmap"
+
 printf 'LIBRARY adjustor.dll\nEXPORTS\n    forward\n' > "$out/adjustor.def"
 arm64ec-w64-mingw32-clang -shared -nostdlib -Wl,-e,hex_start \
     crates/hex-rune/tests/adjustor.S "$out/metadata.obj" "$out/adjustor.def" \
