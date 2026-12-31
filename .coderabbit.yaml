@@ -1,0 +1,116 @@
+# yaml-language-server: $schema=https://coderabbit.ai/integrations/schema.v2.json
+language: en-US
+early_access: false
+tone_instructions: >-
+  Be strict about JIT correctness, ARM64EC ABI invariants, SEH/exception
+  precision, x86-64 TSO memory ordering, ARMv8-A concurrent code-patching
+  safety, IEEE-754 semantics, and privacy hygiene. Name the exact failing
+  instruction sequence or race window and the smallest sound fix. Be concise.
+  Avoid style nits or requests for routine code comments.
+reviews:
+  profile: assertive
+  request_changes_workflow: false
+  high_level_summary: true
+  high_level_summary_in_walkthrough: true
+  poem: false
+  sequence_diagrams: false
+  path_filters:
+    - "!**/*.lock"
+    - "!target/**"
+    - "!.cache/**"
+    - "!.toolchain/**"
+  auto_review:
+    enabled: true
+    auto_incremental_review: true
+    auto_pause_after_reviewed_commits: 0
+    drafts: false
+  pre_merge_checks:
+    docstrings:
+      mode: "off"
+    title:
+      mode: "off"
+    description:
+      mode: "off"
+    custom_checks:
+      - name: "Privacy and host hygiene"
+        mode: error
+        uses_linked_issues: false
+        instructions: >-
+          Fail if the PR introduces any raw Android device serial numbers,
+          local host filesystem paths (/home/<user>, /Users/<user>, C:\Users\<user>),
+          personal email addresses, private IP addresses, API keys, or secrets
+          in source code, tests, scripts, docs, or commit messages.
+      - name: "No benchmark-specific shortcuts"
+        mode: warning
+        uses_linked_issues: false
+        instructions: >-
+          Fail if a JIT pass, peephole, or runtime optimization hardcodes
+          guest RVAs, binary names, fixture sizes, or magic constants tied to
+          a single benchmark instead of general semantic/structural rules, or
+          if documentation presents host/QEMU or microbenchmark numbers as
+          physical Android silicon or whole-application speedups.
+  finishing_touches:
+    docstrings:
+      enabled: false
+    unit_tests:
+      enabled: false
+    simplify:
+      enabled: false
+    autofix:
+      enabled: false
+    fix_ci:
+      enabled: false
+    resolve_merge_conflict:
+      enabled: false
+  path_instructions:
+    - path: "crates/hex-charm/**"
+      instructions: >-
+        Audit every codegen, liveness, loop, and SIMD pass against x86-64
+        semantics, ARM64EC ABI rules (never touch forbidden registers
+        x13, x14, x18, x23, x24, x28 or clobber IMG_ANCHOR x11 / live XMM
+        remaps), SEH fault reconstruction (guest PC, lazy FlagRecipe variants,
+        Cpsr.C / IncCpsrC / DecCpsrC, upper XMM lanes, MXCSR), and MT TSO
+        memory ordering (no reordered shared loads/stores without a proved
+        private stack frame or single-thread gate). For floating-point passes,
+        reject unguarded FMA contraction, reassociation, or skipped
+        strict_fp_nan / daz_active checks. Verify loop_peel or spec_fp
+        suppression triggers liveness recomputation.
+    - path: "crates/hex-ward/**"
+      instructions: >-
+        Audit concurrent ARMv8-A B2.2.5 code patching, slab allocation,
+        revocation gates (offset-0 NOP->RET), and epoch reclamation. Verify
+        new/patched code is flushed with an unconditional `dsb ish` (even when
+        CTR_EL0.IDC=1 && DIC=1) before atomically flipping a single 32-bit
+        branch/NOP gate. Check ±128 MiB branch range bounds, pool exhaustion
+        fallback (no permanent slow-path traps), and safe pointer/bounds
+        validation before any unsafe memory write.
+    - path: "crates/hex-rune/**"
+      instructions: >-
+        Audit ARM64EC runtime dispatch, Wine SEH/VEH unwind (including YMM0-15
+        and XSAVE state), Grimoire v2 cache serialization (validate every
+        decoded offset, alignment, opcode, register allowlist, CODEGEN_REV,
+        and non-colliding abi_flags bits), and zero-overhead instrumentation
+        gates (HEX_PROFILE=0 / HEX_JIT_MAP unset must add zero hot-path cost).
+    - path: "crates/hex-curse/**"
+      instructions: >-
+        Audit fault-table registration, compact tuple encoding/decoding,
+        FlagOp discriminant completeness (must use canonical FlagOp::from_u8),
+        and reclamation safety under multi-threaded stress.
+    - path: "crates/hex-state/**"
+      instructions: >-
+        Preserve `#![no_std]` and ARM64EC compatibility. Verify FlagOp and
+        FlagRecipe reconstruction covers every discriminant and width cleanly.
+    - path: "docs/**"
+      instructions: >-
+        Ensure benchmark claims distinguish physical Android silicon from
+        host/QEMU or static measurements, distinguish microbenchmarks from
+        real-world applications, and honestly record regressions, ceilings,
+        and failed experiments.
+knowledge_base:
+  web_search:
+    enabled: false
+  linked_repositories:
+    - repository: kaosjammo/triwizard
+      instructions: >-
+        Physical Android benchmarking, PMU attribution, smaps PSS profiling,
+        and regression harness for HEX.
