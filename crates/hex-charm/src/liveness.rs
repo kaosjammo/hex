@@ -1144,37 +1144,49 @@ pub(crate) fn analyse_v2_into(
     let mut active_span: u16 = 0; // bitmask of GPRs with active r_span/w_span/proven_mod16
     let mut active_bound: u16 = 0; // bitmask of GPRs with gpr_max_u < u64::MAX
     let mut aligned16: u16 = 0;
-    // Proven-mapped 4 KiB RIP-relative page numbers (`va >> 12`, non-zero).
+    // Proven-mapped 4 KiB RIP-relative page numbers (`(va >> 12, proving_idx)`, non-zero page).
     // Since OS page mappings/permissions apply at 4 KiB granularity and RIP-relative
-    // addresses are compile-time constants, any naturally aligned access strictly within
-    // a proven page cannot page-fault or alignment-fault.
-    let mut rip_r_pages = [0u64; 4];
-    let mut rip_w_pages = [0u64; 4];
-    let rip_has = |pages: &[u64; 4], p: u64| p != 0 && pages.contains(&p);
-    let rip_add = |pages: &mut [u64; 4], p: u64| {
-        if p == 0 || pages.contains(&p) {
+    // addresses are compile-time constants, any properly aligned access strictly within
+    // a proven page cannot page-fault or alignment-fault, provided no alt_entry bypasses `prov`.
+    let mut rip_r_pages = [(0u64, 0usize); 4];
+    let mut rip_w_pages = [(0u64, 0usize); 4];
+    let rip_find = |pages: &[(u64, usize); 4], p: u64| -> Option<usize> {
+        if p == 0 {
+            return None;
+        }
+        pages.iter().find_map(|&(ep, prov)| (ep == p).then_some(prov))
+    };
+    let rip_add = |pages: &mut [(u64, usize); 4], p: u64, prov: usize| {
+        if p == 0 || pages.iter().any(|&(ep, _)| ep == p) {
             return;
         }
         for slot in pages.iter_mut() {
-            if *slot == 0 {
-                *slot = p;
+            if slot.0 == 0 {
+                *slot = (p, prov);
                 return;
             }
         }
-        pages[3] = p;
+        pages[3] = (p, prov);
+    };
+    let is_atomic_mem = |ins: &I| -> bool {
+        ins.has_lock_prefix()
+            || (ins.mnemonic() == Xchg
+                && ins.op_count() >= 2
+                && (ins.op0_kind() == OpKind::Memory || ins.op1_kind() == OpKind::Memory))
     };
     reset_vec(&mut sc.span_pinned, n, false);
     let span_pinned = &mut sc.span_pinned;
     for (k, i) in t.insns.iter().enumerate() {
         let mk = meta[k];
+        let atomic_k = is_atomic_mem(i);
         if k > 0 && (t.fall_idx[k - 1] != Some(k) || (!linear && unique_pred[k].is_none())) {
             // Preserve proven-valid `r_span`/`w_span`/`aligned16` and `rip_*_pages` across a
             // dominated natural loop header `k`, pinning `clean_entry[1..=max_back] = false`!
             let mut preserved_mask: u16 = 0;
             let live_spans = active_span | aligned16;
-            let has_rip_pages = rip_r_pages[0] != 0 || rip_w_pages[0] != 0;
-            let mut kept_rip_r = [0u64; 4];
-            let mut kept_rip_w = [0u64; 4];
+            let has_rip_pages = rip_r_pages[0].0 != 0 || rip_w_pages[0].0 != 0;
+            let mut kept_rip_r = [(0u64, 0usize); 4];
+            let mut kept_rip_w = [(0u64, 0usize); 4];
             if !linear && (live_spans != 0 || has_rip_pages) && t.fall_idx[k - 1] == Some(k) {
                 let mut max_back = 0usize;
                 for j in k..n {
@@ -1223,21 +1235,21 @@ pub(crate) fn analyse_v2_into(
                             p != 0
                                 && !(k..=max_back).any(|j| {
                                     let lj = &t.insns[j];
-                                    lj.has_lock_prefix()
+                                    is_atomic_mem(lj)
                                         && !(lj.is_ip_rel_memory_operand()
                                             && lj.segment_prefix() == iced_x86::Register::None
                                             && (lj.memory_displacement64() >> 12) == p)
                                 })
                         };
-                        for &p in &rip_r_pages {
+                        for &(p, prov) in &rip_r_pages {
                             if page_ok(p) {
-                                rip_add(&mut kept_rip_r, p);
+                                rip_add(&mut kept_rip_r, p, prov);
                                 kept_any_rip = true;
                             }
                         }
-                        for &p in &rip_w_pages {
+                        for &(p, prov) in &rip_w_pages {
                             if page_ok(p) {
-                                rip_add(&mut kept_rip_w, p);
+                                rip_add(&mut kept_rip_w, p, prov);
                                 kept_any_rip = true;
                             }
                         }
@@ -1301,56 +1313,237 @@ pub(crate) fn analyse_v2_into(
                 i.mnemonic(),
                 Div | Idiv | Lea | Prefetcht0 | Prefetcht1 | Prefetcht2 | Prefetchnta | Prefetchw
             )
+            && !(matches!(i.mnemonic(), Bt | Bts | Btr | Btc) && i.op1_kind() == OpKind::Register)
             && i.segment_prefix() == iced_x86::Register::None
             && i.is_ip_rel_memory_operand()
         {
+            let m = i.mnemonic();
             let va = i.memory_displacement64();
-            let sz = (i.memory_size().size() as u64).max(1);
-            let end_va = va.saturating_add(sz - 1);
-            if va >= 0x1000 && (va >> 12) == (end_va >> 12) {
+            let sz = i.memory_size().size() as u64;
+            if sz > 0 && va >= 0x1000 && (va >> 12) == (va.saturating_add(sz - 1) >> 12) {
                 let page = va >> 12;
-                let needs_align = matches!(
-                    i.mnemonic(),
-                    Movaps
-                        | Movapd
-                        | Movdqa
-                        | Movntps
-                        | Movntpd
-                        | Movntdq
-                        | Movntdqa
-                        | Vmovaps
-                        | Vmovapd
-                        | Vmovdqa
-                        | Vmovntps
-                        | Vmovntpd
-                        | Vmovntdq
-                        | Vmovntdqa
+                let fault_suppressed = matches!(
+                    m,
+                    Vmaskmovps
+                        | Vmaskmovpd
+                        | Vpmaskmovd
+                        | Vpmaskmovq
+                        | Maskmovq
+                        | Maskmovdqu
+                        | Vmaskmovdqu
+                        | Vgatherdps
+                        | Vgatherdpd
+                        | Vgatherqps
+                        | Vgatherqpd
+                        | Vpgatherdd
+                        | Vpgatherdq
+                        | Vpgatherqd
+                        | Vpgatherqq
+                        | Clflush
+                        | Clflushopt
+                        | Clwb
                 );
-                let align_ok = !needs_align
-                    || if sz >= 32 {
-                        (va & 31) == 0
-                    } else {
-                        (va & 15) == 0
-                    };
-                let nat_aligned = sz <= 1 || sz >= 16 || (va & (sz - 1)) == 0;
-                let is_write = i.has_lock_prefix()
+                let non_mem_fault = fault_suppressed
+                    || matches!(
+                        m,
+                        Ldmxcsr
+                            | Vldmxcsr
+                            | Fxrstor
+                            | Fxrstor64
+                            | Xrstor
+                            | Xrstor64
+                            | Xrstors
+                            | Xrstors64
+                            | Call
+                            | Jmp
+                    );
+                let align_ok = if sz <= 1 {
+                    true
+                } else if sz < 16 {
+                    (va & (sz - 1)) == 0
+                } else if matches!(
+                    m,
+                    Movups | Movupd | Movdqu | Lddqu | Vmovups | Vmovupd | Vmovdqu | Vlddqu
+                ) {
+                    true
+                } else if matches!(
+                    m,
+                    Xsave | Xsave64 | Xsaveopt | Xsaveopt64 | Xsavec | Xsavec64 | Xrstor | Xrstor64
+                        | Xrstors | Xrstors64
+                ) {
+                    (va & 63) == 0
+                } else {
+                    // Legacy 128-bit SSE ops (`addps`, `pxor`, `movaps`, etc.), `cmpxchg16b`,
+                    // `fxsave`, and 256-bit aligned VEX ops require 16B/32B alignment!
+                    (va & (if sz >= 32 { 31 } else { 15 })) == 0
+                };
+                // Conservative over-approximation for checking whether write permission is required:
+                let needs_write_perm = atomic_k
                     || (i.op0_kind() == OpKind::Memory
                         && !matches!(
-                            i.mnemonic(),
+                            m,
                             Cmp | Test | Bt | Comiss | Comisd | Ucomiss | Ucomisd
-                        ));
-                if align_ok
-                    && nat_aligned
-                    && rip_has(if is_write { &rip_w_pages } else { &rip_r_pages }, page)
+                        ))
+                    || matches!(
+                        m,
+                        Vmaskmovps
+                            | Vmaskmovpd
+                            | Vpmaskmovd
+                            | Vpmaskmovq
+                            | Maskmovq
+                            | Maskmovdqu
+                            | Vmaskmovdqu
+                            | Fxsave
+                            | Fxsave64
+                            | Xsave
+                            | Xsave64
+                            | Xsaveopt
+                            | Xsaveopt64
+                            | Xsavec
+                            | Xsavec64
+                            | Stmxcsr
+                            | Vstmxcsr
+                            | Fstcw
+                            | Fnstcw
+                            | Fstsw
+                            | Fnstsw
+                            | Fstenv
+                            | Fnstenv
+                            | Fsave
+                            | Fnsave
+                            | Fst
+                            | Fstp
+                            | Fist
+                            | Fistp
+                            | Fisttp
+                            | Fbstp
+                    );
+                // Strict under-approximation for proving write permission on `page`:
+                // NEVER include read-only `op0 == Memory` ops (`Mul`, `Imul`, `Fld*`, `Fadd*`,
+                // `Ldmxcsr`, `Fxrstor`, `Xrstor`, `Clflush*`, `Jmp`) or fault-suppressed stores!
+                let proves_write_perm = !fault_suppressed
+                    && (atomic_k
+                        || (i.op0_kind() == OpKind::Memory
+                            && matches!(
+                                m,
+                                Mov | Movbe
+                                    | Movnti
+                                    | Add
+                                    | Sub
+                                    | Adc
+                                    | Sbb
+                                    | And
+                                    | Or
+                                    | Xor
+                                    | Inc
+                                    | Dec
+                                    | Neg
+                                    | Not
+                                    | Xadd
+                                    | Cmpxchg
+                                    | Cmpxchg8b
+                                    | Cmpxchg16b
+                                    | Shl
+                                    | Sal
+                                    | Shr
+                                    | Sar
+                                    | Rol
+                                    | Ror
+                                    | Rcl
+                                    | Rcr
+                                    | Shld
+                                    | Shrd
+                                    | Bts
+                                    | Btr
+                                    | Btc
+                                    | Setb
+                                    | Setae
+                                    | Seta
+                                    | Setbe
+                                    | Sete
+                                    | Setne
+                                    | Seto
+                                    | Setno
+                                    | Sets
+                                    | Setns
+                                    | Setp
+                                    | Setnp
+                                    | Setl
+                                    | Setge
+                                    | Setle
+                                    | Setg
+                                    | Movss
+                                    | Movsd
+                                    | Movups
+                                    | Movupd
+                                    | Movdqu
+                                    | Movaps
+                                    | Movapd
+                                    | Movdqa
+                                    | Movntps
+                                    | Movntpd
+                                    | Movntdq
+                                    | Movq
+                                    | Movd
+                                    | Movlps
+                                    | Movhps
+                                    | Movlpd
+                                    | Movhpd
+                                    | Vmovss
+                                    | Vmovsd
+                                    | Vmovups
+                                    | Vmovupd
+                                    | Vmovdqu
+                                    | Vmovaps
+                                    | Vmovapd
+                                    | Vmovdqa
+                                    | Vmovntps
+                                    | Vmovntpd
+                                    | Vmovntdq
+                                    | Vmovq
+                                    | Vmovd
+                                    | Vmovlps
+                                    | Vmovhps
+                                    | Vmovlpd
+                                    | Vmovhpd
+                                    | Fst
+                                    | Fstp
+                                    | Fist
+                                    | Fistp
+                                    | Fisttp
+                                    | Stmxcsr
+                                    | Vstmxcsr
+                                    | Fstcw
+                                    | Fnstcw
+                                    | Fstsw
+                                    | Fnstsw
+                            )));
+                if !non_mem_fault
+                    && align_ok
+                    && let Some(prov) = rip_find(
+                        if needs_write_perm {
+                            &rip_w_pages
+                        } else {
+                            &rip_r_pages
+                        },
+                        page,
+                    )
                 {
                     mf = false;
-                }
-                if t.unsupported != Some(i.ip()) {
-                    rip_add(&mut rip_r_pages, page);
-                    if is_write {
-                        rip_add(&mut rip_w_pages, page);
+                    // Pin `(prov + 1)..=k` so no internal `alt_entry` can jump past the
+                    // proving instruction at `prov` and bypass the page proof!
+                    if prov < k {
+                        for sp in &mut span_pinned[(prov + 1)..=k] {
+                            *sp = true;
+                        }
                     }
-                    if i.has_lock_prefix() {
+                }
+                if !fault_suppressed && t.unsupported != Some(i.ip()) {
+                    rip_add(&mut rip_r_pages, page, k);
+                    if proves_write_perm {
+                        rip_add(&mut rip_w_pages, page, k);
+                    }
+                    if atomic_k {
                         lock_rip_page = page;
                     }
                 }
@@ -1359,7 +1552,7 @@ pub(crate) fn analyse_v2_into(
             && t.leaf_entry_push[k].is_none()
             && !mk.is_string()
             && !mk.is_stack()
-            && !i.has_lock_prefix()
+            && !atomic_k
             && !matches!(i.mnemonic(), Div | Idiv)
             && i.segment_prefix() == iced_x86::Register::None
             && i.memory_base().is_gpr64()
@@ -1677,7 +1870,7 @@ pub(crate) fn analyse_v2_into(
                 );
             } else if i.flow_control() != iced_x86::FlowControl::Next
                 || i.is_string_instruction()
-                || i.has_lock_prefix()
+                || atomic_k
                 || matches!(i.mnemonic(), Call | Ret | Jmp | Leave | Enter)
             {
                 if !i.is_jcc_short_or_near() {
@@ -1688,8 +1881,8 @@ pub(crate) fn analyse_v2_into(
                     active_span = 0;
                     active_bound = 0;
                     aligned16 = 0;
-                    rip_r_pages = [0; 4];
-                    rip_w_pages = [0; 4];
+                    rip_r_pages = [(0, 0); 4];
+                    rip_w_pages = [(0, 0); 4];
                 }
             } else if (meta[k].gpr_write & (1u16 << hex_state::RSP)) != 0
                 || i.is_stack_instruction()
@@ -1705,7 +1898,7 @@ pub(crate) fn analyse_v2_into(
             }
         } else if i.flow_control() != iced_x86::FlowControl::Next
             || i.is_string_instruction()
-            || i.has_lock_prefix()
+            || atomic_k
             || matches!(i.mnemonic(), Call | Ret | Jmp | Leave | Enter)
         {
             if !i.is_jcc_short_or_near() {
@@ -1716,16 +1909,16 @@ pub(crate) fn analyse_v2_into(
                 active_span = 0;
                 active_bound = 0;
                 aligned16 = 0;
-                if i.has_lock_prefix()
+                if atomic_k
                     && i.flow_control() == iced_x86::FlowControl::Next
                     && !i.is_string_instruction()
                     && lock_rip_page != 0
                 {
-                    rip_r_pages = [lock_rip_page, 0, 0, 0];
-                    rip_w_pages = [lock_rip_page, 0, 0, 0];
+                    rip_r_pages = [(lock_rip_page, k), (0, 0), (0, 0), (0, 0)];
+                    rip_w_pages = [(lock_rip_page, k), (0, 0), (0, 0), (0, 0)];
                 } else {
-                    rip_r_pages = [0; 4];
-                    rip_w_pages = [0; 4];
+                    rip_r_pages = [(0, 0); 4];
+                    rip_w_pages = [(0, 0); 4];
                 }
             }
         } else if i.mnemonic() == Push

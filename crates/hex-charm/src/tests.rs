@@ -4425,3 +4425,376 @@ fn v2_wave10_atomics_switches_and_escape() {
         b_z8.code
     );
 }
+
+#[test]
+fn v2_wave10_review_regression_guards() {
+    let mut mt_cfg = CharmConfig::default();
+    mt_cfg.dead_flags = true;
+    mt_cfg.reg_pinning = true;
+    mt_cfg.trace_fusion = true;
+    mt_cfg.has_lrcpc = true;
+    mt_cfg.has_lse = true;
+    mt_cfg.single_thread = false;
+    mt_cfg.escape_tso = true;
+    mt_cfg.max_trace_blocks = 12;
+    mt_cfg.max_trace_insns = 96;
+    mt_cfg.img_anchor = 0x140a0_0000;
+
+    let mut st_cfg = mt_cfg;
+    st_cfg.single_thread = true;
+
+    let compile_with = |cfg: CharmConfig, base: u64, code: &[u8]| {
+        v2::compile_trace_dedup(
+            base,
+            cfg,
+            true,
+            |va, out| {
+                if va >= base && va < base + code.len() as u64 {
+                    let off = (va - base) as usize;
+                    let n = (code.len() - off).min(out.len());
+                    out[..n].copy_from_slice(&code[off..off + n]);
+                    n
+                } else {
+                    0
+                }
+            },
+            |_| false,
+            |_| false,
+            |_| false,
+            |_| false,
+        )
+    };
+
+    // CRITICAL-1: `addr_to_reg` must shift by `w.trailing_zeros() - 3` (NOT hardcoded 3!)
+    // when `!force_base` (`st_cfg` / `!has_lrcpc`) produces `Addr::Reg { scaled: true }`.
+    // 1a. `lock add word ptr [rbx+rcx*2], ax` (w=16 -> `add x12, x27, x0, lsl #1` = 0x8b00076c!)
+    let add16_idx = [
+        0xf0, 0x66, 0x01, 0x04, 0x4b, // lock add word ptr [rbx+rcx*2], ax
+        0x31, 0xc0, // xor eax, eax
+        0xc3,
+    ];
+    let b_add16 = compile_with(st_cfg, 0x14000_4000, &add16_idx);
+    assert!(
+        b_add16.code.contains(&0x8b00_076c) && !b_add16.code.contains(&0x8b00_0f6c),
+        "16-bit lock add [rbx+rcx*2] must emit `lsl #1` (0x8b00076c), not `lsl #3`, got {:08x?}",
+        b_add16.code
+    );
+    // 1b. `xchg word ptr [rbx+rcx*2], ax` (w=16 -> `lsl #1`!)
+    let xchg16_idx = [
+        0x66, 0x87, 0x04, 0x4b, // xchg word ptr [rbx+rcx*2], ax
+        0xc3,
+    ];
+    let b_xchg16 = compile_with(st_cfg, 0x14000_4000, &xchg16_idx);
+    assert!(
+        b_xchg16.code.contains(&0x8b00_076c) && !b_xchg16.code.contains(&0x8b00_0f6c),
+        "16-bit xchg [rbx+rcx*2] must emit `lsl #1` (0x8b00076c), not `lsl #3`, got {:08x?}",
+        b_xchg16.code
+    );
+    // 1c. `lock bts dword ptr [rbx+rcx*4], 3` (w=32 -> `add x12, x27, x0, lsl #2` = 0x8b000b6c!)
+    let bts32_idx = [
+        0xf0, 0x0f, 0xba, 0x2c, 0x8b, 0x03, // lock bts dword ptr [rbx+rcx*4], 3
+        0x31, 0xc0, // xor eax, eax
+        0xc3,
+    ];
+    let b_bts32 = compile_with(st_cfg, 0x14000_4000, &bts32_idx);
+    assert!(
+        b_bts32.code.contains(&0x8b00_0b6c) && !b_bts32.code.contains(&0x8b00_0f6c),
+        "32-bit lock bts [rbx+rcx*4] must emit `lsl #2` (0x8b000b6c), not `lsl #3`, got {:08x?}",
+        b_bts32.code
+    );
+    // Positive control: `lock add qword ptr [rbx+rcx*8], rax` (w=64 -> `lsl #3` = 0x8b000f6c!)
+    let add64_idx = [
+        0xf0, 0x48, 0x01, 0x04, 0xcb, // lock add qword ptr [rbx+rcx*8], rax
+        0x31, 0xc0,
+        0xc3,
+    ];
+    let b_add64 = compile_with(st_cfg, 0x14000_4000, &add64_idx);
+    assert!(
+        b_add64.code.contains(&0x8b00_0f6c),
+        "64-bit lock add [rbx+rcx*8] must emit `lsl #3` (0x8b000f6c), got {:08x?}",
+        b_add64.code
+    );
+
+    // CRITICAL-2: Stale `ctx.ea` must NOT be reused after `emit_flush_lazy` clobbers `x12`!
+    // `mov rax, [0x140005000]; cmp edx, ecx; lock inc qword [0x140005000]; jc 0x140009000; ret`
+    let flush_ea_lock = [
+        0x48, 0x8b, 0x05, 0xf9, 0x0f, 0x00, 0x00, // 0x4000: mov rax, [0x140005000] (sets EaCache::Const)
+        0x39, 0xca, // 0x4007: cmp edx, ecx (lazy flags only, cur_nzcv == None)
+        0xf0, 0x48, 0xff, 0x05, 0xef, 0x0f, 0x00, 0x00, // 0x4009: lock inc qword [0x140005000]
+        0x0f, 0x82, 0xe9, 0x4f, 0x00, 0x00, // 0x4011: jc 0x140009000
+        0xc3,
+    ];
+    let b_fea = compile_with(st_cfg, 0x14000_4000, &flush_ea_lock);
+    let hot_fea = &b_fea.code[..b_fea.cold_offset / 4];
+    let blr_pos = hot_fea
+        .iter()
+        .position(|&w| w == 0xd63f_0140)
+        .expect("lock inc with non-inlinable CF must emit blr x10 flush");
+    let ldadd_pos = hot_fea
+        .iter()
+        .position(|&w| w == 0xf8e7_0186) // ldaddal x7, x6, [x12]
+        .expect("lock inc must emit ldaddal x7, x6, [x12]");
+    assert!(
+        ldadd_pos > blr_pos
+            && hot_fea[blr_pos + 1..ldadd_pos]
+                .iter()
+                .any(|&w| (w & 31) == 12),
+        "x12 MUST be re-materialized AFTER `blr x10` flush and BEFORE `ldaddal [x12]`, got {:08x?}",
+        hot_fea
+    );
+
+    let preserves_cmp_flags = |b: &CompiledCharm| {
+        b.flag_recipes
+            .iter()
+            .any(|&(_, r)| r.op == hex_state::FlagOp::Cmp)
+            || b.code[..b.cold_offset / 4].contains(&0xf818_0209)
+    };
+
+    // CRITICAL-3: Read-only `op0 == Memory` ops (`mul [rip+disp]`, `fld [rip+disp]`) must NOT
+    // poison `rip_w_pages`!
+    let mul_ro_store = [
+        0x48, 0xf7, 0x25, 0xf9, 0x0f, 0x00, 0x00, // 0x4000: mul qword ptr [0x140005000] (READ-ONLY!)
+        0x39, 0xca, // 0x4007: cmp edx, ecx
+        0x89, 0x05, 0xf9, 0x0f, 0x00, 0x00, // 0x4009: mov [0x140005008], eax (WRITE -> MUST stay faulting!)
+        0x31, 0xc0,
+        0xc3,
+    ];
+    let b_mul_ro = compile_with(mt_cfg, 0x14000_4000, &mul_ro_store);
+    assert!(
+        preserves_cmp_flags(&b_mul_ro),
+        "`mul [rip+P]` must NOT add P to rip_w_pages for following store, recipes={:?} code={:08x?}",
+        b_mul_ro.flag_recipes,
+        b_mul_ro.code
+    );
+    let fld_ro_store = [
+        0xdd, 0x05, 0xfa, 0x0f, 0x00, 0x00, // 0x4000: fld qword ptr [0x140005000] (READ-ONLY!)
+        0x39, 0xca, // 0x4006: cmp edx, ecx
+        0x89, 0x05, 0xfa, 0x0f, 0x00, 0x00, // 0x4008: mov [0x140005008], eax (WRITE -> MUST stay faulting!)
+        0x31, 0xc0,
+        0xc3,
+    ];
+    let b_fld_ro = compile_with(mt_cfg, 0x14000_4000, &fld_ro_store);
+    assert!(
+        preserves_cmp_flags(&b_fld_ro),
+        "`fld [rip+P]` must NOT add P to rip_w_pages for following store, recipes={:?} code={:08x?}",
+        b_fld_ro.flag_recipes,
+        b_fld_ro.code
+    );
+    // Positive control: a real store `mov [0x140005000], ebx` DOES prove `rip_w_pages[P]`,
+    // making the second aligned store on the same page non-faulting!
+    let store_then_store = [
+        0x89, 0x1d, 0xfa, 0x0f, 0x00, 0x00, // 0x4000: mov [0x140005000], ebx (proves rip_w_pages!)
+        0x39, 0xca, // 0x4006: cmp edx, ecx
+        0x89, 0x05, 0xfa, 0x0f, 0x00, 0x00, // 0x4008: mov [0x140005008], eax (non-faulting!)
+        0x31, 0xc0,
+        0xc3,
+    ];
+    let b_sts = compile_with(mt_cfg, 0x14000_4000, &store_then_store);
+    assert!(
+        !preserves_cmp_flags(&b_sts),
+        "prior store on page P should prove rip_w_pages for second same-page store, recipes={:?} code={:08x?}",
+        b_sts.flag_recipes,
+        b_sts.code
+    );
+
+    // CRITICAL-4: `XCHG reg, [rip+disp]` (op1 == Memory, no explicit LOCK prefix) MUST require
+    // `rip_w_pages` AND act as an atomic barrier invalidating other pages!
+    let read_then_xchg = [
+        0x48, 0x8b, 0x05, 0xf9, 0x0f, 0x00, 0x00, // 0x4000: mov rax, [0x140005000] (rip_r_pages ONLY!)
+        0x39, 0xca, // 0x4007: cmp edx, ecx
+        0x87, 0x05, 0xf9, 0x0f, 0x00, 0x00, // 0x4009: xchg eax, [0x140005008] (WRITE -> MUST stay faulting!)
+        0x31, 0xc0,
+        0xc3,
+    ];
+    let b_rx = compile_with(mt_cfg, 0x14000_4000, &read_then_xchg);
+    assert!(
+        preserves_cmp_flags(&b_rx),
+        "`xchg eax, [rip+P]` must require rip_w_pages (stay faulting after read-only load), recipes={:?} code={:08x?}",
+        b_rx.flag_recipes,
+        b_rx.code
+    );
+    let xchg_invalidates_other_page = [
+        0x89, 0x05, 0xfa, 0x0f, 0x00, 0x00, // 0x4000: mov [0x140005000], eax (proves page 0x140005)
+        0x87, 0x1d, 0xf4, 0x1f, 0x00, 0x00, // 0x4006: xchg ebx, [0x140006000] (atomic on page 0x140006 -> clears 0x140005!)
+        0x39, 0xca, // 0x400c: cmp edx, ecx
+        0x89, 0x05, 0xf4, 0x0f, 0x00, 0x00, // 0x400e: mov [0x140005008], eax (MUST stay faulting!)
+        0x31, 0xc0,
+        0xc3,
+    ];
+    let b_xi = compile_with(mt_cfg, 0x14000_4000, &xchg_invalidates_other_page);
+    assert!(
+        preserves_cmp_flags(&b_xi),
+        "`xchg ebx, [rip+Q]` must invalidate page P from rip_w_pages, recipes={:?} code={:08x?}",
+        b_xi.flag_recipes,
+        b_xi.code
+    );
+
+    // CRITICAL-5: `BT/BTS/BTR/BTC [rip+disp], reg` (register bit index) can reach arbitrary pages
+    // and MUST be excluded from both `rip_*_pages` lookup and `rip_add`!
+    let bt_reg_after_store = [
+        0x89, 0x05, 0xfa, 0x0f, 0x00, 0x00, // 0x4000: mov [0x140005000], eax (proves page 0x140005)
+        0x39, 0xca, // 0x4006: cmp edx, ecx
+        0x48, 0x0f, 0xa3, 0x35, 0xf8, 0x0f, 0x00, 0x00, // 0x4008: bt [0x140005008], rsi (UNBOUNDED!)
+        0x31, 0xc0,
+        0xc3,
+    ];
+    let b_btr1 = compile_with(mt_cfg, 0x14000_4000, &bt_reg_after_store);
+    assert!(
+        preserves_cmp_flags(&b_btr1),
+        "`bt [rip+P], rsi` must NOT be marked non-faulting via rip_*_pages, recipes={:?} code={:08x?}",
+        b_btr1.flag_recipes,
+        b_btr1.code
+    );
+    let bt_reg_before_load = [
+        0x48, 0x0f, 0xa3, 0x35, 0xf8, 0x0f, 0x00, 0x00, // 0x4000: bt [0x140005000], rsi (must NOT prove page 0x140005!)
+        0x39, 0xca, // 0x4008: cmp edx, ecx
+        0x8b, 0x05, 0xf8, 0x0f, 0x00, 0x00, // 0x400a: mov eax, [0x140005008] (MUST stay faulting!)
+        0x31, 0xc0,
+        0xc3,
+    ];
+    let b_btr2 = compile_with(mt_cfg, 0x14000_4000, &bt_reg_before_load);
+    assert!(
+        preserves_cmp_flags(&b_btr2),
+        "`bt [rip+P], rsi` must NOT populate rip_r_pages for following load, recipes={:?} code={:08x?}",
+        b_btr2.flag_recipes,
+        b_btr2.code
+    );
+
+    // HIGH-6: Linear `rip_*_pages` proof across a `Jcc` must pin `span_pinned[(prov+1)..=k]` so
+    // `publish_alt` cannot publish an intermediate block head that bypasses `prov`!
+    let rip_jcc_alt = [
+        0x8b, 0x05, 0xfa, 0x0f, 0x00, 0x00, // 0x4000: mov eax, [0x140005000] (prov = 0)
+        0x0f, 0x84, 0xf4, 0x4f, 0x00, 0x00, // 0x4006: jz 0x140009000 (external exit -> next insn is block head!)
+        0x83, 0xc3, 0x01, // 0x400c: add ebx, 1 (clean_entry would be true WITHOUT span_pinned!)
+        0x8b, 0x0d, 0xef, 0x0f, 0x00, 0x00, // 0x400f: mov ecx, [0x140005004] (uses prov=0 -> pins 1..=3!)
+        0x31, 0xc0,
+        0xc3,
+    ];
+    let b_rja = compile_with(st_cfg, 0x14000_4000, &rip_jcc_alt);
+    assert!(
+        !b_rja
+            .alt_entries
+            .iter()
+            .any(|&(ip, _, _)| ip == 0x14000_400c || ip == 0x14000_400f),
+        "linear rip_*_pages proof across Jcc must suppress alt_entries at 0x400c/0x400f, got {:x?}",
+        b_rja.alt_entries
+    );
+    // Positive control for HIGH-6: when the second load is on a DIFFERENT page (`0x140006004`),
+    // it does NOT depend on `prov = 0`, so `0x400c` IS published as an alt_entry!
+    let mut rip_jcc_alt_ctrl = rip_jcc_alt;
+    rip_jcc_alt_ctrl[18] = 0x1f; // disp +0x1fef -> 0x140006004 (different page!)
+    let b_rja_ctrl = compile_with(st_cfg, 0x14000_4000, &rip_jcc_alt_ctrl);
+    assert!(
+        b_rja_ctrl.alt_entries.iter().any(|&(ip, _, _)| ip == 0x14000_400c),
+        "HIGH-6 positive control: independent second page must allow alt_entry at 0x400c, got {:x?}",
+        b_rja_ctrl.alt_entries
+    );
+
+    // HIGH-7: `rip_*_pages` must check 16B alignment for legacy 128-bit SSE (`addps`), allow
+    // unaligned `movups`, and NEVER suppress `mf` on non-memory-faulting `ldmxcsr`!
+    let sse_unaligned_addps = [
+        0x48, 0x8b, 0x05, 0xf9, 0x0f, 0x00, 0x00, // 0x4000: mov rax, [0x140005000]
+        0x39, 0xca, // 0x4007: cmp edx, ecx
+        0x0f, 0x58, 0x05, 0xf4, 0x0f, 0x00, 0x00, // 0x4009: addps xmm0, [0x140005004] (16B UNALIGNED -> #GP!)
+        0x31, 0xc0,
+        0xc3,
+    ];
+    let b_addps_u = compile_with(mt_cfg, 0x14000_4000, &sse_unaligned_addps);
+    assert!(
+        preserves_cmp_flags(&b_addps_u),
+        "unaligned 16B `addps xmm0, [rip+0x5004]` must stay faulting, recipes={:?} code={:08x?}",
+        b_addps_u.flag_recipes,
+        b_addps_u.code
+    );
+    // Positive control: unaligned-ok `movups xmm0, [0x140005004]` on proven page IS non-faulting!
+    let sse_unaligned_movups = [
+        0x48, 0x8b, 0x05, 0xf9, 0x0f, 0x00, 0x00, // 0x4000: mov rax, [0x140005000]
+        0x39, 0xca, // 0x4007: cmp edx, ecx
+        0x0f, 0x10, 0x05, 0xf4, 0x0f, 0x00, 0x00, // 0x4009: movups xmm0, [0x140005004] (unaligned OK!)
+        0x31, 0xc0,
+        0xc3,
+    ];
+    let b_movups_u = compile_with(mt_cfg, 0x14000_4000, &sse_unaligned_movups);
+    assert!(
+        !preserves_cmp_flags(&b_movups_u),
+        "unaligned `movups xmm0, [rip+0x5004]` on proven page should be non-faulting, recipes={:?} code={:08x?}",
+        b_movups_u.flag_recipes,
+        b_movups_u.code
+    );
+    // `ldmxcsr [0x140005008]` can `#GP(0)` on reserved MXCSR bits -> MUST stay faulting!
+    let ldmxcsr_same_page = [
+        0x48, 0x8b, 0x05, 0xf9, 0x0f, 0x00, 0x00, // 0x4000: mov rax, [0x140005000]
+        0x39, 0xca, // 0x4007: cmp edx, ecx
+        0x0f, 0xae, 0x15, 0xf8, 0x0f, 0x00, 0x00, // 0x4009: ldmxcsr [0x140005008]
+        0x31, 0xc0,
+        0xc3,
+    ];
+    let b_ldmx = compile_with(mt_cfg, 0x14000_4000, &ldmxcsr_same_page);
+    assert!(
+        preserves_cmp_flags(&b_ldmx),
+        "`ldmxcsr [rip+P]` can #GP on reserved bits and must stay faulting, recipes={:?} code={:08x?}",
+        b_ldmx.flag_recipes,
+        b_ldmx.code
+    );
+
+    // HIGH-8: `step_pub` must propagate RSP-alias taint through implicit GPR reads even when
+    // `mk.has_mem_op()` is true (including when the implicit value reg is ALSO the memory base!).
+    let pub_implicit_cases: [(&str, &[u8]); 3] = [
+        (
+            "mulx rcx, rax, [rsi] (implicit RDX read + mem op)",
+            &[
+                0x48, 0x8d, 0x54, 0x24, 0x20, // lea rdx, [rsp+0x20]
+                0xc4, 0xe2, 0xfb, 0xf6, 0x0e, // mulx rcx, rax, qword ptr [rsi]
+                0x48, 0x89, 0x07, // mov [rdi], rax (publishes tainted rax!)
+                0x89, 0x5c, 0x24, 0x20, // mov [rsp+0x20], ebx (MUST use STLR!)
+                0xc3,
+            ],
+        ),
+        (
+            "1-op mul [rsi] (implicit RAX read + mem op)",
+            &[
+                0x48, 0x8d, 0x44, 0x24, 0x20, // lea rax, [rsp+0x20]
+                0x48, 0xf7, 0x26, // mul qword ptr [rsi]
+                0x48, 0x89, 0x07, // mov [rdi], rax (publishes tainted rax!)
+                0x89, 0x5c, 0x24, 0x20, // mov [rsp+0x20], ebx (MUST use STLR!)
+                0xc3,
+            ],
+        ),
+        (
+            "mulx rcx, rax, [rdx] (implicit RDX read == memory base!)",
+            &[
+                0x48, 0x8d, 0x54, 0x24, 0x20, // lea rdx, [rsp+0x20]
+                0xc4, 0xe2, 0xfb, 0xf6, 0x0a, // mulx rcx, rax, qword ptr [rdx]
+                0x48, 0x89, 0x07, // mov [rdi], rax (publishes tainted rax!)
+                0x89, 0x5c, 0x24, 0x20, // mov [rsp+0x20], ebx (MUST use STLR!)
+                0xc3,
+            ],
+        ),
+    ];
+    for (name, bytes) in pub_implicit_cases {
+        let b = compile_with(mt_cfg, 0x14000_4000, bytes);
+        let hot = &b.code[..b.cold_offset / 4];
+        // Expect `stlr` for BOTH `mov [rdi], rax` (64-bit: 0xc89f_fc00) AND `mov [rsp+0x20], ebx`
+        // (32-bit: 0x889f_fc00) -> specifically check a 32-bit `stlr w*` (`(w & 0xffff_fc00) == 0x889f_fc00`)!
+        assert!(
+            hot.iter().any(|&w| (w & 0xffff_fc00) == 0x889f_fc00),
+            "HIGH-8 `{name}` must emit 32-bit STLR for [rsp+0x20], got {:08x?}",
+            hot
+        );
+    }
+    // Positive control for HIGH-8: without publishing `rax` to `[rdi]`, `[rsp+0x20]` stays private!
+    let pub_implicit_ctrl = [
+        0x48, 0x8d, 0x54, 0x24, 0x20, // lea rdx, [rsp+0x20]
+        0xc4, 0xe2, 0xfb, 0xf6, 0x0e, // mulx rcx, rax, qword ptr [rsi]
+        0x89, 0x5c, 0x24, 0x20, // mov [rsp+0x20], ebx (still thread-private -> plain STR!)
+        0xc3,
+    ];
+    let b_pic = compile_with(mt_cfg, 0x14000_4000, &pub_implicit_ctrl);
+    assert!(
+        !b_pic.code[..b_pic.cold_offset / 4]
+            .iter()
+            .any(|&w| (w & 0xffff_fc00) == 0x889f_fc00),
+        "HIGH-8 positive control: unpublished mulx result must keep [rsp+0x20] barrier-free, got {:08x?}",
+        &b_pic.code[..b_pic.cold_offset / 4]
+    );
+}

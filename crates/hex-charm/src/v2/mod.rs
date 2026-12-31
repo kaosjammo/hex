@@ -5885,7 +5885,35 @@ pub fn compile_trace_into_scratch(
                         }
                     }
                 }
-                if !reads_alias && !mk.has_mem_op() && (mk.gpr_read & am) != 0 {
+                let mut addr_mask = 0u16;
+                if mk.has_mem_op() && m != Lea {
+                    if i.memory_base().is_gpr() {
+                        addr_mask |= 1u16 << i.memory_base().full_register().number();
+                    }
+                    if i.memory_index().is_gpr() {
+                        addr_mask |= 1u16 << i.memory_index().full_register().number();
+                    }
+                }
+                // Implicit value-reading GPRs (never masked out even if also used as memory base/index!):
+                let implicit_val_read: u16 = match m {
+                    Mul | Imul if i.op_count() == 1 => 1u16 << hex_state::RAX,
+                    Div | Idiv => (1u16 << hex_state::RAX) | (1u16 << hex_state::RDX),
+                    Mulx => 1u16 << hex_state::RDX,
+                    Cbw | Cwde | Cdqe | Cwd | Cdq | Cqo | Lahf | Sahf | Xlatb => {
+                        1u16 << hex_state::RAX
+                    }
+                    Cmpxchg => 1u16 << hex_state::RAX,
+                    Cmpxchg8b | Cmpxchg16b => {
+                        (1u16 << hex_state::RAX)
+                            | (1u16 << hex_state::RBX)
+                            | (1u16 << hex_state::RCX)
+                            | (1u16 << hex_state::RDX)
+                    }
+                    Loop | Loope | Loopne | Jrcxz | Jecxz => 1u16 << hex_state::RCX,
+                    Pcmpestri | Vpcmpestri => (1u16 << hex_state::RAX) | (1u16 << hex_state::RDX),
+                    _ => 0,
+                };
+                if !reads_alias && (((mk.gpr_read & !addr_mask) | implicit_val_read) & am) != 0 {
                     reads_alias = true;
                 }
             }

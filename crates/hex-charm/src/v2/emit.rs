@@ -4748,7 +4748,7 @@ fn emit_alu(
     need_nzcv: bool,
     cur_nzcv: Option<Nzcv>,
     cf_known: Option<bool>,
-    ctx: EmitCtx,
+    mut ctx: EmitCtx,
     zext: &[u8; 16],
 ) -> Outcome {
     let m = i.mnemonic();
@@ -4841,6 +4841,9 @@ fn emit_alu(
             } else {
                 clobbered_nzcv = emit_update_cf_for_incdec(a, cf_known, cur_nzcv, ctx.lazy_clear);
             }
+            ctx.ea = EaCache::None;
+            ctx.ea_extra = [(10, None), (9, None)];
+            ctx.ea_extra_ok = false;
         }
         let addr = if mem_dest || i.op1_kind() == OpKind::Memory {
             Some(mem_addr(a, i, w, ctx))
@@ -5333,6 +5336,9 @@ fn emit_alu(
     let mut clobbered_nzcv = false;
     if flush_incdec && !inline_incdec_cf && !defer_mem_cf {
         clobbered_nzcv = emit_update_cf_for_incdec(a, cf_known, cur_nzcv, ctx.lazy_clear);
+        ctx.ea = EaCache::None;
+        ctx.ea_extra = [(10, None), (9, None)];
+        ctx.ea_extra_ok = false;
     }
     let ord = is_ordered_mem(i, ctx);
     let addr = if mem_dest || (mem_src && ctx.fwd_rhs_reg.is_none()) {
@@ -5749,7 +5755,7 @@ fn emit_adc_sbb(
     mask: u32,
     cur_nzcv: Option<Nzcv>,
     cf_known: Option<bool>,
-    ctx: EmitCtx,
+    mut ctx: EmitCtx,
 ) -> Outcome {
     if mask != 0 || !matches!(w, 32 | 64) {
         return Outcome::UNHANDLED;
@@ -5799,6 +5805,9 @@ fn emit_adc_sbb(
             } else {
                 emit_flush_lazy_cf(a);
             }
+            ctx.ea = EaCache::None;
+            ctx.ea_extra = [(10, None), (9, None)];
+            ctx.ea_extra_ok = false;
         }
         a.ldr_uimm(T2, 17, off::RFLAGS, 64);
         a.bit(T2, T2, 0);
@@ -8427,7 +8436,7 @@ fn emit_btx(a: &mut Asm, i: &I, w: u32, mask: u32, need_nzcv: bool) -> Outcome {
     Outcome::UNHANDLED
 }
 
-fn addr_to_reg(a: &mut Asm, addr: Addr) -> u32 {
+fn addr_to_reg(a: &mut Asm, addr: Addr, w: u32) -> u32 {
     match addr {
         Addr::Base(b) => b,
         Addr::UImm12 { base, off: 0 } | Addr::SImm9 { base, simm9: 0 } => base,
@@ -8445,7 +8454,7 @@ fn addr_to_reg(a: &mut Asm, addr: Addr) -> u32 {
             opt,
             scaled,
         } => {
-            let sh = if scaled { 3 } else { 0 };
+            let sh = if scaled { w.trailing_zeros() - 3 } else { 0 };
             if opt == 3 {
                 a.emit(0x8b000000 | (index << 16) | (sh << 10) | (base << 5) | EA);
             } else {
@@ -8469,7 +8478,7 @@ fn emit_lock_lse(
     need_nzcv: bool,
     cur_nzcv: Option<Nzcv>,
     cf_known: Option<bool>,
-    ctx: EmitCtx,
+    mut ctx: EmitCtx,
 ) -> Outcome {
     if !ctx.has_lse || !matches!(w, 8 | 16 | 32 | 64) {
         return Outcome::UNHANDLED;
@@ -8493,7 +8502,7 @@ fn emit_lock_lse(
             return Outcome::UNHANDLED;
         };
         let addr = mem_addr(a, i, w, ctx);
-        let rn = addr_to_reg(a, addr);
+        let rn = addr_to_reg(a, addr, w);
         let val = if w < 32 {
             read_gpr_zext(a, reg_op, w, T1)
         } else {
@@ -8511,9 +8520,12 @@ fn emit_lock_lse(
     let inline_incdec_cf = flush_incdec && can_inline_incdec_cf(cf_known, cur_nzcv, ctx.lazy_clear);
     if flush_incdec && !inline_incdec_cf {
         emit_flush_lazy(a);
+        ctx.ea = EaCache::None;
+        ctx.ea_extra = [(10, None), (9, None)];
+        ctx.ea_extra_ok = false;
     }
     let addr = mem_addr(a, i, w, ctx);
-    let rn = addr_to_reg(a, addr);
+    let rn = addr_to_reg(a, addr, w);
     let sh = 32u32.saturating_sub(w);
 
     match m {
