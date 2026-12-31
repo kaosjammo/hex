@@ -12,6 +12,7 @@ mod avx_ext;
 mod emit;
 mod isa;
 mod lower;
+pub mod pic;
 pub(crate) use isa::supports as supports_ext;
 
 #[cfg(target_arch = "aarch64")]
@@ -1911,6 +1912,7 @@ pub struct V2Scratch {
     pub link_sites: Vec<LinkSite>,
     pub links: Vec<(u32, u64)>,
     pub alt_entries: Vec<(u64, u32, u32)>,
+    pub pic_sites: Vec<crate::PicSiteSpec>,
     cold_traps: Vec<(usize, u64)>,
     cold_divs: Vec<emit::ColdDiv>,
     cold_fp_nans: Vec<emit::ColdFpNan>,
@@ -1941,6 +1943,7 @@ impl V2Scratch {
         trim_vec(&mut self.link_sites, 128, 32);
         trim_vec(&mut self.links, 128, 32);
         trim_vec(&mut self.alt_entries, 128, 32);
+        trim_vec(&mut self.pic_sites, 32, 8);
         trim_vec(&mut self.cold_traps, 64, 16);
         trim_vec(&mut self.cold_divs, 32, 8);
         trim_vec(&mut self.cold_fp_nans, 32, 8);
@@ -1965,6 +1968,7 @@ impl Default for V2Scratch {
             link_sites: Vec::new(),
             links: Vec::new(),
             alt_entries: Vec::new(),
+            pic_sites: Vec::new(),
             cold_traps: Vec::new(),
             cold_divs: Vec::new(),
             cold_fp_nans: Vec::new(),
@@ -5768,6 +5772,7 @@ pub fn compile_trace_into_scratch(
     scratch.link_sites.clear();
     scratch.links.clear();
     scratch.alt_entries.clear();
+    scratch.pic_sites.clear();
     scratch.cold_traps.clear();
     scratch.cold_divs.clear();
     scratch.cold_fp_nans.clear();
@@ -6166,6 +6171,7 @@ pub fn compile_trace_into_scratch(
     let mut cold_links = StackVec::<(usize, u64, bool), 16>::new();
     let mut cold_ibc = StackVec::<(usize, ExitKind, u64, u32), 8>::new();
     let mut cold_ibc_call = StackVec::<(usize, usize, u32), 8>::new();
+    let mut cold_pic_trains = StackVec::<pic::ColdPicTrain, 8>::new();
     let mut cold_ras_full = StackVec::<(usize, usize), 8>::new();
     let mut cold_ras_mis = StackVec::<usize, 8>::new();
     let mut cold_checked_ret = StackVec::<(usize, hex_state::FlagRecipe), 8>::new();
@@ -7279,6 +7285,11 @@ pub fn compile_trace_into_scratch(
             a.str_pre(7, 15, -8, 64);
             exit_kind = ExitKind::Call;
             if ibc {
+                let pic_gate = if cfg.indirect_pic && !has_xmm_remap {
+                    Some(pic::emit_gate(&mut a))
+                } else {
+                    None
+                };
                 a.emit(0xca40_2c09 | (treg << 16) | (treg << 5)); // eor x9, treg, treg, lsr #11
                 a.emit(0x9240_2929); // and x9, x9, #0x7ff (2048 sets)
                 a.emit(0x8b09_160c); // add x12, x16, x9, lsl #5
@@ -7298,6 +7309,16 @@ pub fn compile_trace_into_scratch(
                 }
                 a.stp_pre(30, 7, 31, -16);
                 a.emit(0xd63f_0140); // blr x10 (Hardware RAS indirect call!)
+                let ret_pad_word = a.pos();
+                if let Some((gate_word, ibc_word)) = pic_gate {
+                    cold_pic_trains.push(pic::ColdPicTrain {
+                        gate_word,
+                        ibc_word,
+                        ret_pad_word,
+                        treg,
+                        is_call: true,
+                    });
+                }
                 let fall_post_call = k + 1 < t.insns.len()
                     && t.insns[k + 1].ip() == i.next_ip()
                     && t.leaf_entry_push[k + 1].is_none()
@@ -7375,6 +7396,16 @@ pub fn compile_trace_into_scratch(
                 6
             };
             exit_kind = ExitKind::IndirectJump;
+            if ibc && cfg.indirect_pic && !has_xmm_remap {
+                let (gate_word, ibc_word) = pic::emit_gate(&mut a);
+                cold_pic_trains.push(pic::ColdPicTrain {
+                    gate_word,
+                    ibc_word,
+                    ret_pad_word: 0,
+                    treg,
+                    is_call: false,
+                });
+            }
             exit_reg(&mut a, ExitKind::IndirectJump, 0, ibc, treg, &mut cold_ibc);
             fall = None;
             cur_nzcv = None;
@@ -9198,6 +9229,7 @@ pub fn compile_trace_into_scratch(
             cold_links = StackVec::new();
             cold_ibc = StackVec::new();
             cold_ibc_call = StackVec::new();
+            cold_pic_trains = StackVec::new();
             cold_ras_full = StackVec::new();
             cold_ras_mis = StackVec::new();
             cold_checked_ret = StackVec::new();
@@ -9572,6 +9604,7 @@ pub fn compile_trace_into_scratch(
         a.ldur(10, 16, hex_state::lazy_flags::RAS_MIS_OFF, 64);
         a.emit(0xd61f_0140); // br x10 (&hex_v2_ras_mismatch)
     }
+    pic::emit_cold_trainers(&mut a, cold_pic_trains.as_slice(), &mut scratch.pic_sites);
     for &(at, blr_entry, treg) in cold_ibc_call.as_slice() {
         a.patch(at);
         a.emit(0xa941_2989); // ldp x9, x10, [x12, #16]

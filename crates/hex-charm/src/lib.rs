@@ -52,6 +52,8 @@ pub struct CharmConfig {
     pub strict_fp_nan: bool,
     /// On Windows ARM64EC, x18 holds GuestState.gs_base (TEB).
     pub gs_is_x18: bool,
+    /// Enable self-patching 1..=3 target inline PIC for indirect CALL/JMP sites.
+    pub indirect_pic: bool,
     pub max_trace_blocks: usize,
     pub max_trace_insns: usize,
     /// Page-aligned base anchor held in `x11` during RUNE v2 execution (0 = disabled).
@@ -79,6 +81,7 @@ impl Default for CharmConfig {
             has_crypto: false,
             strict_fp_nan: true,
             gs_is_x18: false,
+            indirect_pic: false,
             max_trace_blocks: 8,
             max_trace_insns: 128,
             img_anchor: 0,
@@ -93,6 +96,16 @@ pub struct LinkSite {
     /// Replace with a range-checked B to BlockFn or a nearby trampoline.
     pub host_offset: u32,
     pub target_rip: u64,
+    pub is_call: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PicSiteSpec {
+    pub gate_off: u32,
+    pub ibc_off: u32,
+    pub ret_pad_off: u32,
+    pub train_off: u32,
+    pub treg: u8,
     pub is_call: bool,
 }
 

@@ -19,13 +19,13 @@
 
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use hex_charm::{LinkSite, v2::V2Scratch};
+use hex_charm::{LinkSite, PicSiteSpec, v2::V2Scratch};
 use hex_state::{FlagOp, FlagRecipe};
 
 pub const MAGIC: [u8; 8] = *b"HEXGRIM2";
 pub const FORMAT_VERSION: u32 = 1;
 /// Bump whenever RUNE v2 codegen, register mapping, or ABI layout changes.
-pub const CODEGEN_REV: u32 = 28;
+pub const CODEGEN_REV: u32 = 29;
 pub const HEADER_SIZE: usize = 88;
 pub const DIR_ENTRY_SIZE: usize = 16;
 pub const TRACE_HDR_SIZE: usize = 24;
@@ -161,6 +161,7 @@ pub fn compute_abi_flags(
         | ((c.strict_fp_nan as u64) << 15)
         | (((c.max_trace_blocks as u64) & 0xff) << 16)
         | (((c.max_trace_insns as u64) & 0xffff) << 24)
+        | ((c.indirect_pic as u64) << 40)
         | ((CODEGEN_REV as u64) << 48)
 }
 
@@ -203,6 +204,7 @@ pub fn encode_trace_payload(
     let link_count = u16::try_from(scratch.link_sites.len()).ok()?;
     let alt_count = u16::try_from(scratch.alt_entries.len()).ok()?;
     let range_count = u16::try_from(scratch.guest_ranges.len()).ok()?;
+    let pic_count = u16::try_from(scratch.pic_sites.len()).ok()?;
     let guest_len_u32 = u32::try_from(guest_len).ok()?;
     let cold_off_u32 = u32::try_from(cold_offset).ok()?;
 
@@ -213,7 +215,8 @@ pub fn encode_trace_payload(
         + (recipe_count as usize) * 12
         + (link_count as usize) * 12
         + (alt_count as usize) * 12
-        + (range_count as usize) * 8;
+        + (range_count as usize) * 8
+        + (pic_count as usize) * 18;
     out.reserve(payload_size);
 
     out.extend_from_slice(&guest_len_u32.to_le_bytes());
@@ -224,7 +227,7 @@ pub fn encode_trace_payload(
     out.extend_from_slice(&link_count.to_le_bytes());
     out.extend_from_slice(&alt_count.to_le_bytes());
     out.extend_from_slice(&range_count.to_le_bytes());
-    out.extend_from_slice(&0u16.to_le_bytes());
+    out.extend_from_slice(&pic_count.to_le_bytes());
 
     for &w in &scratch.code {
         out.extend_from_slice(&w.to_le_bytes());
@@ -259,6 +262,14 @@ pub fn encode_trace_payload(
         out.extend_from_slice(&rva.to_le_bytes());
         out.extend_from_slice(&len_u32.to_le_bytes());
     }
+    for p in &scratch.pic_sites {
+        out.extend_from_slice(&p.gate_off.to_le_bytes());
+        out.extend_from_slice(&p.ibc_off.to_le_bytes());
+        out.extend_from_slice(&p.ret_pad_off.to_le_bytes());
+        out.extend_from_slice(&p.train_off.to_le_bytes());
+        out.push(p.treg);
+        out.push(u8::from(p.is_call));
+    }
     Some(out.len() - start)
 }
 
@@ -280,6 +291,7 @@ pub fn decode_trace_payload(
     let link_count = read_u16(payload, 16)? as usize;
     let alt_count = read_u16(payload, 18)? as usize;
     let range_count = read_u16(payload, 20)? as usize;
+    let pic_count = read_u16(payload, 22)? as usize;
 
     let expected = TRACE_HDR_SIZE
         .checked_add(code_words.checked_mul(4)?)?
@@ -287,7 +299,8 @@ pub fn decode_trace_payload(
         .checked_add(recipe_count.checked_mul(12)?)?
         .checked_add(link_count.checked_mul(12)?)?
         .checked_add(alt_count.checked_mul(12)?)?
-        .checked_add(range_count.checked_mul(8)?)?;
+        .checked_add(range_count.checked_mul(8)?)?
+        .checked_add(pic_count.checked_mul(18)?)?;
     if payload.len() != expected {
         return None;
     }
@@ -299,6 +312,7 @@ pub fn decode_trace_payload(
     scratch.links.clear();
     scratch.alt_entries.clear();
     scratch.guest_ranges.clear();
+    scratch.pic_sites.clear();
 
     let mut pos = TRACE_HDR_SIZE;
     scratch.code.reserve(code_words);
@@ -365,6 +379,28 @@ pub fn decode_trace_payload(
             .guest_ranges
             .push((image_base.wrapping_add(rva as u64), len));
         pos += 8;
+    }
+    scratch.pic_sites.reserve(pic_count);
+    for _ in 0..pic_count {
+        let gate_off = read_u32(payload, pos)?;
+        let ibc_off = read_u32(payload, pos + 4)?;
+        let ret_pad_off = read_u32(payload, pos + 8)?;
+        let train_off = read_u32(payload, pos + 12)?;
+        let treg = payload[pos + 16];
+        let is_call = match payload[pos + 17] {
+            0 => false,
+            1 => true,
+            _ => return None,
+        };
+        scratch.pic_sites.push(PicSiteSpec {
+            gate_off,
+            ibc_off,
+            ret_pad_off,
+            train_off,
+            treg,
+            is_call,
+        });
+        pos += 18;
     }
     Some((guest_len, cold_offset))
 }
@@ -1774,6 +1810,14 @@ mod tests {
         });
         s.alt_entries.push((base + rva + 0x10, 8, 4));
         s.guest_ranges.push((base + rva, 16));
+        s.pic_sites.push(PicSiteSpec {
+            gate_off: 4,
+            ibc_off: 8,
+            ret_pad_off: 40,
+            train_off: 64,
+            treg: 8,
+            is_call: true,
+        });
         s
     }
 
@@ -1813,6 +1857,7 @@ mod tests {
         assert_eq!(out.link_sites[0].target_rip, s2_healed.link_sites[0].target_rip);
         assert_eq!(out.alt_entries, s2_healed.alt_entries);
         assert_eq!(out.guest_ranges, s2_healed.guest_ranges);
+        assert_eq!(out.pic_sites, s2_healed.pic_sites);
 
         assert!(loaded.lookup_into(id.image_base + 0x2000, &mut out).is_some());
         assert_eq!(out.code, s1.code);

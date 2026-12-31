@@ -391,3 +391,173 @@ fn shared_range_arena_alt_entries_and_overflow_pad_gates() {
     flush_and_reclaim();
     assert_eq!(stats().total_mapped_bytes, 0);
 }
+
+#[cfg(target_os = "linux")]
+#[test]
+fn pic_1_to_3_way_upgrade_smc_unlink_relink_and_megamorphic_freeze() {
+    let _serial = SERIAL.lock().unwrap();
+    flush_and_reclaim();
+    let guard = enter_jit();
+    let base_stats = pic_stats();
+    let word = |pc: usize| unsafe { (pc as *const u32).read() };
+    let decode_b_dest = |pc: usize, w: u32| -> usize {
+        assert_eq!(w & 0x7c00_0000, 0x1400_0000, "expected B/BL at {pc:#x}");
+        let imm = ((w as i32) << 6) >> 6;
+        pc.wrapping_add_signed((imm as isize) * 4)
+    };
+
+    // Caller block: [0]=NOP gate, [1]=pic gate (b train_pc), [2]=ibc, [3]=ret_pad, [4]=train_pc.
+    let caller_rip = 0x50000u64;
+    let caller_body = [NOP, 0x1400_0003u32, RET, RET, 0x1000_0009u32];
+    let caller_host = emit(&caller_body).unwrap();
+    let caller_entry = CompiledEntry {
+        guest_rip: caller_rip,
+        guest_len: 8,
+        instructions: 2,
+        host_start: caller_host,
+        host_len: caller_body.len() * 4,
+    };
+    let caller_ticket = lookup(caller_rip).unwrap_err();
+    assert!(unsafe { publish_v2(caller_entry, caller_ticket, vec![], &[], true) });
+
+    let mut sites = [PicSite {
+        gate_off: 4,
+        ibc_off: 8,
+        ret_pad_off: 12,
+        train_off: 16,
+        treg: 8,
+        is_call: true,
+    }];
+    // Verify rebase_pic_sites shifts cold offsets while preserving hot offsets.
+    let mut rebased = sites;
+    rebase_pic_sites(&mut rebased, 16, caller_host + 0x100, caller_host);
+    assert_eq!(rebased[0].gate_off, 4);
+    assert_eq!(rebased[0].ibc_off, 8);
+    assert_eq!(rebased[0].ret_pad_off, 12);
+    assert_eq!(rebased[0].train_off, 0x100);
+    sites[0].train_off = 16;
+
+    register_pic_sites(caller_rip, caller_host, guard.epoch(), &sites);
+    let gate_pc = caller_host + 4;
+    let train_pc = caller_host + 16;
+
+    let publish_target = |rip: u64| -> usize {
+        let host = emit(&[NOP, RET]).unwrap();
+        let entry = CompiledEntry {
+            guest_rip: rip,
+            guest_len: 4,
+            instructions: 1,
+            host_start: host,
+            host_len: 8,
+        };
+        let ticket = lookup(rip).unwrap_err();
+        assert!(unsafe { publish_v2(entry, ticket, vec![], &[], true) });
+        host
+    };
+    let t1 = 0x60000u64;
+    let t2 = 0x60100u64;
+    let t3 = 0x60200u64;
+    let t4 = 0x60300u64;
+    let t1_host = publish_target(t1);
+    let _t2_host = publish_target(t2);
+    let _t3_host = publish_target(t3);
+    let _t4_host = publish_target(t4);
+
+    // Stub emitter: 1 word per target (`bl +1`, original = `0x9400_0001`) + trailing `RET`.
+    let fake_stub =
+        |_stub_pc: usize, _ibc: usize, _pad: usize, _tr: usize, _r: u8, _c: bool, tgts: &[u64]| {
+            let mut words = Vec::with_capacity(tgts.len() + 1);
+            let mut edges = Vec::with_capacity(tgts.len());
+            for (i, &tgt) in tgts.iter().enumerate() {
+                edges.push(((i * 4) as u32, tgt));
+                words.push(0x9400_0001u32);
+            }
+            words.push(RET);
+            Some((words, edges))
+        };
+
+    // 1-way install
+    assert_eq!(
+        pic_observe_target(train_pc, t1, |w, _| (w + 1) * 4, fake_stub),
+        PicAction::Installed(1)
+    );
+    let stub1_pc = decode_b_dest(gate_pc, word(gate_pc));
+    assert_eq!(decode_b_dest(stub1_pc, word(stub1_pc)), t1_host + 4);
+
+    // Duplicate target observation is a benign no-op (does not freeze).
+    assert_eq!(
+        pic_observe_target(train_pc, t1, |w, _| (w + 1) * 4, fake_stub),
+        PicAction::Ignored
+    );
+
+    // SMC invalidation of t1 unlinks stub1's edge back to original `0x9400_0001`,
+    // and republishing t1 automatically relinks it to the new host target.
+    invalidate_range(t1, 4);
+    assert_eq!(word(stub1_pc), 0x9400_0001u32);
+    let t1_host_new = publish_target(t1);
+    assert_ne!(t1_host_new, t1_host);
+    assert_eq!(decode_b_dest(stub1_pc, word(stub1_pc)), t1_host_new + 4);
+
+    // 2-way & 3-way upgrades
+    assert_eq!(
+        pic_observe_target(train_pc, t2, |w, _| (w + 1) * 4, fake_stub),
+        PicAction::Installed(2)
+    );
+    let stub2_pc = decode_b_dest(gate_pc, word(gate_pc));
+    assert_ne!(stub2_pc, stub1_pc);
+    assert_eq!(
+        pic_observe_target(train_pc, t3, |w, _| (w + 1) * 4, fake_stub),
+        PicAction::Installed(3)
+    );
+    let stub3_pc = decode_b_dest(gate_pc, word(gate_pc));
+    assert_ne!(stub3_pc, stub2_pc);
+
+    // 4th distinct target freezes gate_pc permanently to NOP.
+    assert_eq!(
+        pic_observe_target(train_pc, t4, |w, _| (w + 1) * 4, fake_stub),
+        PicAction::Frozen
+    );
+    assert_eq!(word(gate_pc), NOP);
+    assert_eq!(
+        pic_observe_target(train_pc, t4, |w, _| (w + 1) * 4, fake_stub),
+        PicAction::Ignored
+    );
+
+    let after = pic_stats();
+    assert_eq!(after.sites_registered - base_stats.sites_registered, 1);
+    assert_eq!(after.installs_1way - base_stats.installs_1way, 1);
+    assert_eq!(after.installs_2way - base_stats.installs_2way, 1);
+    assert_eq!(after.installs_3way - base_stats.installs_3way, 1);
+    assert_eq!(after.megamorphic_frozen - base_stats.megamorphic_frozen, 1);
+
+    // Stale-caller guard: invalidating caller freezes gate to NOP without installing a stub.
+    let caller2_rip = 0x51000u64;
+    let caller2_host = emit(&caller_body).unwrap();
+    let c2_ticket = lookup(caller2_rip).unwrap_err();
+    assert!(unsafe {
+        publish_v2(
+            CompiledEntry {
+                guest_rip: caller2_rip,
+                guest_len: 8,
+                instructions: 2,
+                host_start: caller2_host,
+                host_len: caller_body.len() * 4,
+            },
+            c2_ticket,
+            vec![],
+            &[],
+            true,
+        )
+    });
+    register_pic_sites(caller2_rip, caller2_host, guard.epoch(), &sites);
+    invalidate_range(caller2_rip, 8);
+    assert_eq!(
+        pic_observe_target(caller2_host + 16, t1, |w, _| (w + 1) * 4, fake_stub),
+        PicAction::Ignored
+    );
+    assert_eq!(word(caller2_host + 4), NOP);
+
+    drop(guard);
+    flush_and_reclaim();
+    assert_eq!(stats().total_mapped_bytes, 0);
+}
