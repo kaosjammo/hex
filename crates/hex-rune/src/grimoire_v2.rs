@@ -699,6 +699,12 @@ mod runtime_cache {
             }
             SpinGuard(self)
         }
+        fn try_lock(&self) -> Option<SpinGuard<'_, T>> {
+            self.locked
+                .compare_exchange(false, true, Acquire, Relaxed)
+                .ok()
+                .map(|_| SpinGuard(self))
+        }
     }
     struct SpinGuard<'a, T>(&'a SpinLock<T>);
     impl<T> core::ops::Deref for SpinGuard<'_, T> {
@@ -855,7 +861,10 @@ mod runtime_cache {
                 let s = off - self.win_off;
                 return decode_trace_payload(&self.win_buf[s..s + len], base, scratch);
             }
-            if len <= self.win_buf.len() {
+            if len <= STREAM_WIN_SIZE {
+                if self.win_buf.len() < STREAM_WIN_SIZE {
+                    self.win_buf = alloc::vec![0u8; STREAM_WIN_SIZE];
+                }
                 let want = self.win_buf.len().min(self.file_len - off);
                 if !Self::read_exact_at(self.file.0, off, &mut self.win_buf[..want]) {
                     self.win_len = 0;
@@ -1324,7 +1333,25 @@ mod runtime_cache {
         }
         let last = LAST_HIT_TICK.load(Relaxed);
         let now = cntvct();
-        if now.saturating_sub(last) < cntfrq() {
+        let idle = now.saturating_sub(last);
+        let hz = cntfrq();
+        if idle < hz / 4 {
+            return;
+        }
+        if idle < hz {
+            let mut old_win = Vec::new();
+            let mut old_tmp = Vec::new();
+            if let Some(mut guard) = STREAM.try_lock()
+                && let Some(s) = guard.as_mut()
+                && (!s.win_buf.is_empty() || !s.tmp_buf.is_empty())
+            {
+                old_win = core::mem::take(&mut s.win_buf);
+                old_tmp = core::mem::take(&mut s.tmp_buf);
+                s.win_off = 0;
+                s.win_len = 0;
+            }
+            drop(old_win);
+            drop(old_tmp);
             return;
         }
         if VIEW_CLOSING
@@ -1333,7 +1360,8 @@ mod runtime_cache {
         {
             return;
         }
-        *STREAM.lock() = None;
+        let old_stream = STREAM.lock().take();
+        drop(old_stream);
         trim_recorder_after_close();
     }
 

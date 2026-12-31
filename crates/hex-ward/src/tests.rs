@@ -689,3 +689,186 @@ fn pic_pool_exhaustion_freezes_gates_and_invalid_sites_rejected() {
     flush_and_reclaim();
     assert_eq!(stats().total_mapped_bytes, 0);
 }
+
+#[cfg(target_os = "linux")]
+#[test]
+fn alt_entries_skip_page_nodes_and_revoke_across_smc_large_and_replace() {
+    let _serial = SERIAL.lock().unwrap();
+    flush_and_reclaim();
+    let guard = enter_jit();
+    let word = |pc: usize| unsafe { (pc as *const u32).read() };
+
+    let body = [NOP, NOP, NOP, NOP, NOP, NOP, NOP, RET];
+    let host = emit(&body).unwrap();
+    let primary = 0x80000u64;
+    let alt1 = 0x80020u64;
+    let alt2 = 0x81000u64;
+    let alt3 = 0x81040u64;
+    let ranges = vec![(primary, 64), (alt2, 96)];
+    let alts = [
+        (alt1, 8u32, 12u32),
+        (alt2, 16u32, 20u32),
+        (alt3, 24u32, 28u32),
+    ];
+
+    let pages_before = CACHE.with(|t| t.pages.bump);
+    let ticket = lookup(primary).unwrap_err();
+    assert!(unsafe {
+        publish_v2_multi(
+            CompiledEntry {
+                guest_rip: primary,
+                guest_len: 64,
+                instructions: 8,
+                host_start: host,
+                host_len: body.len() * 4,
+            },
+            ticket,
+            ranges.clone(),
+            &[],
+            &alts,
+            true,
+        )
+    });
+    let pages_after = CACHE.with(|t| t.pages.bump);
+    assert_eq!(
+        pages_after - pages_before,
+        2,
+        "alt entries must not allocate duplicate PageNodes"
+    );
+    assert_eq!(stats().live_entries, 4);
+    assert!(lookup(alt1).is_ok());
+    assert!(lookup(alt2).is_ok());
+    assert!(lookup(alt3).is_ok());
+
+    // Link a caller edge to alt2 so we verify remove_alt_entries_of unlinks incoming edges.
+    let caller_rip = 0xa0000u64;
+    let caller_body = [NOP, 0x1400_0001u32, RET];
+    let caller_host = emit(&caller_body).unwrap();
+    let caller_ticket = lookup(caller_rip).unwrap_err();
+    assert!(unsafe {
+        publish_v2(
+            CompiledEntry {
+                guest_rip: caller_rip,
+                guest_len: 8,
+                instructions: 2,
+                host_start: caller_host,
+                host_len: caller_body.len() * 4,
+            },
+            caller_ticket,
+            vec![],
+            &[(4, alt2)],
+            true,
+        )
+    });
+    assert_ne!(word(caller_host + 4), 0x1400_0001u32);
+
+    // Page-indexed SMC on page 2 revokes primary + all 3 alts and unlinks caller edge.
+    invalidate_range(alt2 + 8, 1);
+    assert!(lookup(primary).is_err());
+    assert!(lookup(alt1).is_err());
+    assert!(lookup(alt2).is_err());
+    assert!(lookup(alt3).is_err());
+    assert_eq!(word(caller_host + 4), 0x1400_0001u32);
+    assert_eq!(stats().live_entries, 1);
+
+    // Large-range (> 64 KiB) invalidation revokes primary and all alts cleanly.
+    let host2 = emit(&body).unwrap();
+    let t2 = lookup(primary).unwrap_err();
+    assert!(unsafe {
+        publish_v2_multi(
+            CompiledEntry {
+                guest_rip: primary,
+                guest_len: 64,
+                instructions: 8,
+                host_start: host2,
+                host_len: body.len() * 4,
+            },
+            t2,
+            ranges,
+            &[],
+            &alts,
+            true,
+        )
+    });
+    invalidate_range(0x78000, 128 * 1024);
+    assert!(lookup(primary).is_err());
+    assert!(lookup(alt1).is_err());
+    assert!(lookup(alt2).is_err());
+    assert!(lookup(alt3).is_err());
+    assert_eq!(stats().live_entries, 1);
+
+    // Promoting an alt entry into a new persistent primary must NOT disturb sibling alt entries,
+    // and replacing a persistent primary with a non-persistent block must revoke prior alts.
+    let p_a = 0x90000u64;
+    let a_alt1 = 0x90020u64;
+    let a_alt2 = 0x90040u64;
+    let h_a1 = emit(&body).unwrap();
+    assert!(unsafe {
+        publish_v2_multi(
+            CompiledEntry {
+                guest_rip: p_a,
+                guest_len: 128,
+                instructions: 6,
+                host_start: h_a1,
+                host_len: body.len() * 4,
+            },
+            lookup(p_a).unwrap_err(),
+            vec![(p_a, 128)],
+            &[],
+            &[(a_alt1, 8, 12), (a_alt2, 16, 20)],
+            true,
+        )
+    });
+    assert!(lookup(a_alt1).is_ok());
+    assert!(lookup(a_alt2).is_ok());
+
+    // Promote a_alt1 into an independent persistent primary trace; sibling a_alt2 must stay alive.
+    let h_promoted = emit(&body).unwrap();
+    assert!(unsafe {
+        publish_v2(
+            CompiledEntry {
+                guest_rip: a_alt1,
+                guest_len: 16,
+                instructions: 2,
+                host_start: h_promoted,
+                host_len: body.len() * 4,
+            },
+            lookup(0x99994).unwrap_err(),
+            vec![],
+            &[],
+            true,
+        )
+    });
+    assert!(lookup(a_alt2).is_ok());
+    // Replacing p_a with a non-persistent block revokes p_a's remaining alt (a_alt2),
+    // leaving promoted a_alt1 intact.
+    let h_a2 = emit(&body).unwrap();
+    assert!(unsafe {
+        publish_inner(
+            CompiledEntry {
+                guest_rip: p_a,
+                guest_len: 16,
+                instructions: 2,
+                host_start: h_a2,
+                host_len: body.len() * 4,
+            },
+            lookup(0x99998).unwrap_err(),
+            &[],
+            &[],
+            &[],
+            false,
+            false,
+            &[],
+        )
+    });
+    assert!(
+        lookup(a_alt2).is_err(),
+        "prior alt entry must be revoked when primary is replaced"
+    );
+    assert_eq!(lookup(p_a).unwrap().host_start, h_a2);
+    assert_eq!(lookup(a_alt1).unwrap().host_start, h_promoted);
+
+    drop(guard);
+    flush_and_reclaim();
+    assert_eq!(stats().total_mapped_bytes, 0);
+}

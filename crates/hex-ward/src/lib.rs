@@ -1168,10 +1168,10 @@ fn pic_bucket(train_pc: usize) -> usize {
 struct PicEntry {
     caller_rip: u64,
     caller_host: usize,
-    gate_pc: usize,
-    ibc_pc: usize,
-    ret_pad_pc: usize,
-    train_pc: usize,
+    gate_delta: i32,
+    ibc_delta: i32,
+    ret_pad_delta: i32,
+    train_delta: i32,
     targets: [u64; 3],
     count: u8,
     misses: u8,
@@ -1180,15 +1180,17 @@ struct PicEntry {
     next: u32,
 }
 
+const _: () = assert!(core::mem::size_of::<PicEntry>() == 64);
+
 impl PicEntry {
     const fn empty() -> Self {
         Self {
             caller_rip: 0,
             caller_host: 0,
-            gate_pc: 0,
-            ibc_pc: 0,
-            ret_pad_pc: 0,
-            train_pc: 0,
+            gate_delta: 0,
+            ibc_delta: 0,
+            ret_pad_delta: 0,
+            train_delta: 0,
             targets: [0; 3],
             count: 0,
             misses: 0,
@@ -1196,6 +1198,27 @@ impl PicEntry {
             flags: 0,
             next: NONE,
         }
+    }
+    #[inline]
+    fn gate_pc(&self) -> usize {
+        self.caller_host.wrapping_add_signed(self.gate_delta as isize)
+    }
+    #[inline]
+    fn ibc_pc(&self) -> usize {
+        self.caller_host.wrapping_add_signed(self.ibc_delta as isize)
+    }
+    #[inline]
+    fn ret_pad_pc(&self) -> usize {
+        if self.is_call() {
+            self.caller_host
+                .wrapping_add_signed(self.ret_pad_delta as isize)
+        } else {
+            0
+        }
+    }
+    #[inline]
+    fn train_pc(&self) -> usize {
+        self.caller_host.wrapping_add_signed(self.train_delta as isize)
     }
     #[inline]
     fn is_call(&self) -> bool {
@@ -1553,6 +1576,8 @@ impl Table {
                             })
                         };
                         if hit {
+                            let hit_range_ref = n_ref.range_ref;
+                            let hit_is_alt = n_ref.is_alt_entry();
                             let sb = (n_ref.is_persistent() && n_ref.has_any_gate())
                                 .then(|| self.slab_base_of(n_ref.host_start))
                                 .flatten();
@@ -1576,9 +1601,13 @@ impl Table {
                             } else {
                                 self.nodes.get_mut(prev_n).next = n_next;
                             }
+                            self.nodes.get_mut(cur_n).range_ref = NONE;
                             self.nodes.free_slot(cur_n, |n, nxt| n.next = nxt);
                             self.stats.live_entries -= 1;
                             self.stats.reclaimed_blocks += 1;
+                            if !hit_is_alt {
+                                self.remove_alt_entries_of(hit_range_ref, va_base, &mut batch);
+                            }
                         } else {
                             remove_page_node = false;
                         }
@@ -1660,6 +1689,7 @@ impl Table {
                     } else {
                         self.nodes.get_mut(prev_n).next = n_next;
                     }
+                    self.nodes.get_mut(cur_n).range_ref = NONE;
                     self.nodes.free_slot(cur_n, |n, nxt| n.next = nxt);
                     self.stats.live_entries -= 1;
                     self.stats.reclaimed_blocks += 1;
@@ -1674,6 +1704,85 @@ impl Table {
         if self.stats.live_entries == 0 {
             self.low = u64::MAX;
             self.high = 0;
+        }
+    }
+
+    fn remove_alt_entries_of(
+        &mut self,
+        primary_range_ref: u32,
+        va_base: usize,
+        batch: &mut FlushBatch,
+    ) {
+        if primary_range_ref == NONE {
+            return;
+        }
+        let hdr = *self.range_arena.get(primary_range_ref);
+        let range_words = (hdr & 0xffff) as u32;
+        let gate_count = ((hdr >> 16) & 0xffff) as u32;
+        let alt_count = ((hdr >> 32) & 0xffff) as u32;
+        if alt_count == 0 {
+            return;
+        }
+        let alt_base = primary_range_ref + 1 + range_words + gate_count.div_ceil(2);
+        let mut a = 0u32;
+        while a < alt_count {
+            let w = *self.range_arena.get(alt_base + (a >> 1));
+            let ids = [w as u32, (w >> 32) as u32];
+            let take = (alt_count - a).min(2) as usize;
+            for &alt_nidx in &ids[..take] {
+                let (alt_rip, valid) = {
+                    let n = self.nodes.get(alt_nidx);
+                    (
+                        n.guest_rip,
+                        n.is_alt_entry() && n.range_ref == primary_range_ref,
+                    )
+                };
+                if !valid {
+                    continue;
+                }
+                let akey = bucket(alt_rip);
+                let mut prev_n = NONE;
+                let mut cur_n = self.heads[akey];
+                while cur_n != NONE {
+                    let next_n = self.nodes.get(cur_n).next;
+                    if cur_n == alt_nidx {
+                        let sb = {
+                            let n_ref = self.nodes.get(cur_n);
+                            (n_ref.is_persistent() && n_ref.has_any_gate())
+                                .then(|| self.slab_base_of(n_ref.host_start))
+                                .flatten()
+                        };
+                        self.nodes
+                            .get(cur_n)
+                            .stop_deferred(sb, &self.range_arena, batch);
+                        hint_clear(alt_rip);
+                        let mut ei = self.incoming[akey];
+                        while ei != NONE {
+                            let site = self.edges.get(ei);
+                            if site.target(&self.edge_tgt_ovf) == alt_rip
+                                && let Some((pc, _)) =
+                                    site.patch_deferred(None, va_base, &self.edge_pc_ovf)
+                            {
+                                batch.push(pc);
+                            }
+                            ei = site.next_idx();
+                        }
+                        if prev_n == NONE {
+                            self.heads[akey] = next_n;
+                        } else {
+                            self.nodes.get_mut(prev_n).next = next_n;
+                        }
+                        self.nodes.get_mut(cur_n).range_ref = NONE;
+                        self.nodes.free_slot(cur_n, |n, nxt| n.next = nxt);
+                        self.stats.live_entries -= 1;
+                        self.stats.reclaimed_blocks += 1;
+                        break;
+                    }
+                    prev_n = cur_n;
+                    cur_n = next_n;
+                }
+            }
+            a += 2;
         }
     }
 
@@ -2507,8 +2616,9 @@ unsafe fn publish_inner(
     let va_end = VA_END.load(Ordering::Acquire);
     let need_nodes = 1 + alt_specs.len();
     let need_edges = edge_specs.len();
-    let need_pages = unique_pages.len() * (1 + alt_specs.len());
-    let need_range_words = encoded_ranges.as_slice().len();
+    // Only primary entries are indexed in `t.pages`; alt entries are linked via `range_arena`.
+    let need_pages = unique_pages.len();
+    let need_range_words = encoded_ranges.as_slice().len() + alt_specs.len().div_ceil(2);
     let need_pc_ovf = edge_specs
         .iter()
         .filter(|&&(_, pc, _)| {
@@ -2597,62 +2707,24 @@ unsafe fn publish_inner(
                     return PublishStep::Done(false);
                 }
             }
-            let primary_range_ref = if encoded_ranges.is_empty() {
-                NONE
-            } else {
-                t.range_arena.alloc_copy(encoded_ranges.as_slice())
-            };
-            range_arena_for_each(&t.range_arena, primary_range_ref, |ip, len| {
-                record_guest_range(ip, len);
-                t.low = t.low.min(ip);
-                t.high = t.high.max(ip as u128 + len as u128);
-                false
-            });
-            record_guest_range(entry.guest_rip, entry.guest_len);
-            t.low = t.low.min(entry.guest_rip);
-            t.high = t
-                .high
-                .max(entry.guest_rip as u128 + entry.guest_len as u128);
             let mut batch = FlushBatch::new();
             if found != NONE {
-                let sb = {
+                let (sb, prev_range_ref, prev_is_alt) = {
                     let prev = t.nodes.get(found);
-                    (prev.is_persistent() && prev.has_any_gate())
+                    let sb = (prev.is_persistent() && prev.has_any_gate())
                         .then(|| t.slab_base_of(prev.host_start))
-                        .flatten()
+                        .flatten();
+                    (sb, prev.range_ref, prev.is_alt_entry())
                 };
-                let prev = t.nodes.get_mut(found);
-                prev.stop_deferred(sb, &t.range_arena, &mut batch);
-                prev.set_entry(
-                    entry,
-                    gated,
-                    persistent,
-                    false,
-                    encoded_ranges.has_gates,
-                    primary_direct,
-                    primary_pad_gate0,
-                    primary_range_ref,
-                );
-                GENERATION.fetch_add(1, Ordering::Release);
-            } else {
-                let nidx = t.nodes.alloc_slot(|n| n.next);
-                let head = t.heads[key];
-                let slot = t.nodes.get_mut(nidx);
-                slot.set_entry(
-                    entry,
-                    gated,
-                    persistent,
-                    false,
-                    encoded_ranges.has_gates,
-                    primary_direct,
-                    primary_pad_gate0,
-                    primary_range_ref,
-                );
-                slot.next = head;
-                t.heads[key] = nidx;
-                t.stats.live_entries += 1;
+                t.nodes
+                    .get(found)
+                    .stop_deferred(sb, &t.range_arena, &mut batch);
+                if !prev_is_alt {
+                    t.remove_alt_entries_of(prev_range_ref, va_base, &mut batch);
+                }
             }
             let mut inserted_alts: [(u64, usize, usize); 32] = [(0, 0, 0); 32];
+            let mut inserted_alt_nidxs: [u32; 32] = [NONE; 32];
             let mut inserted_alt_len = 0usize;
             for &(alt_rip, alt_host_start, alt_direct) in alt_specs {
                 let alt_key = bucket(alt_rip);
@@ -2686,24 +2758,83 @@ unsafe fn publish_inner(
                     false,
                     alt_direct,
                     0,
-                    primary_range_ref,
+                    NONE,
                 );
                 slot.next = ahead;
                 t.heads[alt_key] = nidx;
                 t.stats.live_entries += 1;
-                for &page in unique_pages {
-                    if page > PAGE_MASK {
-                        t.high_page_overflow = true;
-                        continue;
-                    }
-                    let pidx = t.pages.alloc_slot(|p| p.next_idx());
-                    let pb = page_bucket(page);
-                    let phead = t.page_heads[pb];
-                    *t.pages.get_mut(pidx) = PageNode::new(page, alt_rip, phead);
-                    t.page_heads[pb] = pidx;
-                }
                 inserted_alts[inserted_alt_len] = (alt_rip, alt_key, alt_direct);
+                inserted_alt_nidxs[inserted_alt_len] = nidx;
                 inserted_alt_len += 1;
+            }
+            let primary_range_ref = if encoded_ranges.is_empty() {
+                NONE
+            } else {
+                let base_ref = t.range_arena.alloc_copy(encoded_ranges.as_slice());
+                if inserted_alt_len > 0 {
+                    *t.range_arena.get_mut(base_ref) |= (inserted_alt_len as u64) << 32;
+                    let mut packed = [0u64; 16];
+                    let mut pw = 0usize;
+                    let mut k = 0usize;
+                    while k < inserted_alt_len {
+                        let lo = inserted_alt_nidxs[k] as u64;
+                        let hi = if k + 1 < inserted_alt_len {
+                            inserted_alt_nidxs[k + 1] as u64
+                        } else {
+                            0
+                        };
+                        packed[pw] = lo | (hi << 32);
+                        pw += 1;
+                        k += 2;
+                    }
+                    let _ = t.range_arena.alloc_copy(&packed[..pw]);
+                    for &nidx in &inserted_alt_nidxs[..inserted_alt_len] {
+                        t.nodes.get_mut(nidx).range_ref = base_ref;
+                    }
+                }
+                base_ref
+            };
+            range_arena_for_each(&t.range_arena, primary_range_ref, |ip, len| {
+                record_guest_range(ip, len);
+                t.low = t.low.min(ip);
+                t.high = t.high.max(ip as u128 + len as u128);
+                false
+            });
+            record_guest_range(entry.guest_rip, entry.guest_len);
+            t.low = t.low.min(entry.guest_rip);
+            t.high = t
+                .high
+                .max(entry.guest_rip as u128 + entry.guest_len as u128);
+            if found != NONE {
+                let prev = t.nodes.get_mut(found);
+                prev.set_entry(
+                    entry,
+                    gated,
+                    persistent,
+                    false,
+                    encoded_ranges.has_gates,
+                    primary_direct,
+                    primary_pad_gate0,
+                    primary_range_ref,
+                );
+                GENERATION.fetch_add(1, Ordering::Release);
+            } else {
+                let nidx = t.nodes.alloc_slot(|n| n.next);
+                let head = t.heads[key];
+                let slot = t.nodes.get_mut(nidx);
+                slot.set_entry(
+                    entry,
+                    gated,
+                    persistent,
+                    false,
+                    encoded_ranges.has_gates,
+                    primary_direct,
+                    primary_pad_gate0,
+                    primary_range_ref,
+                );
+                slot.next = head;
+                t.heads[key] = nidx;
+                t.stats.live_entries += 1;
             }
             // Patch outgoing links inside the newly emitted block BEFORE flushing `pending_flush`,
             // so outgoing branch patches share the block's single icache flush!
@@ -2873,7 +3004,7 @@ fn find_pic_idx(t: &Table, train_pc: usize) -> u32 {
     let mut cur = t.pic_heads[pic_bucket(train_pc)];
     while cur != NONE {
         let e = t.pic_entries.get(cur);
-        if e.train_pc == train_pc {
+        if e.train_pc() == train_pc {
             return cur;
         }
         cur = e.next;
@@ -3118,16 +3249,35 @@ pub unsafe fn register_pic_sites(
                 if find_pic_idx(t, train_pc) != NONE {
                     continue;
                 }
+                let (Ok(gate_delta), Ok(ibc_delta), Ok(train_delta)) = (
+                    i32::try_from(gate_pc.wrapping_sub(caller_host) as isize),
+                    i32::try_from(ibc_pc.wrapping_sub(caller_host) as isize),
+                    i32::try_from(train_pc.wrapping_sub(caller_host) as isize),
+                ) else {
+                    patch_pic_gate(gate_pc, NOP);
+                    t.pic_stats.megamorphic_frozen += 1;
+                    continue;
+                };
+                let ret_pad_delta = if s.is_call {
+                    let Ok(d) = i32::try_from(ret_pad_pc.wrapping_sub(caller_host) as isize) else {
+                        patch_pic_gate(gate_pc, NOP);
+                        t.pic_stats.megamorphic_frozen += 1;
+                        continue;
+                    };
+                    d
+                } else {
+                    0
+                };
                 let idx = t.pic_entries.alloc_slot(|e| e.next);
                 let b = pic_bucket(train_pc);
                 let head = t.pic_heads[b];
                 *t.pic_entries.get_mut(idx) = PicEntry {
                     caller_rip,
                     caller_host,
-                    gate_pc,
-                    ibc_pc,
-                    ret_pad_pc,
-                    train_pc,
+                    gate_delta,
+                    ibc_delta,
+                    ret_pad_delta,
+                    train_delta,
                     targets: [0; 3],
                     count: 0,
                     misses: 0,
@@ -3172,7 +3322,7 @@ pub fn pic_note_unpatchable(train_pc: usize) {
         }
         let (caller_rip, caller_host, gate_pc, frozen) = {
             let e = t.pic_entries.get(idx);
-            (e.caller_rip, e.caller_host, e.gate_pc, e.is_frozen())
+            (e.caller_rip, e.caller_host, e.gate_pc(), e.is_frozen())
         };
         if frozen || !is_caller_live(t, caller_rip, caller_host) {
             return;
@@ -3228,9 +3378,10 @@ where
         if snap.is_frozen() {
             return Err(PicAction::Ignored);
         }
+        let gate_pc = snap.gate_pc();
         if !is_caller_live(t, snap.caller_rip, snap.caller_host) {
             t.pic_entries.get_mut(idx).flags |= PIC_FLAG_FROZEN;
-            patch_pic_gate(snap.gate_pc, NOP);
+            patch_pic_gate(gate_pc, NOP);
             return Err(PicAction::Ignored);
         }
         let count = snap.count as usize;
@@ -3239,7 +3390,7 @@ where
         }
         if count >= 3 {
             t.pic_entries.get_mut(idx).flags |= PIC_FLAG_FROZEN;
-            patch_pic_gate(snap.gate_pc, NOP);
+            patch_pic_gate(gate_pc, NOP);
             t.pic_stats.megamorphic_frozen += 1;
             return Err(PicAction::Frozen);
         }
@@ -3248,7 +3399,7 @@ where
             e.misses = e.misses.saturating_add(1);
             if e.misses >= 4 {
                 e.flags |= PIC_FLAG_FROZEN;
-                patch_pic_gate(snap.gate_pc, NOP);
+                patch_pic_gate(gate_pc, NOP);
                 t.pic_stats.megamorphic_frozen += 1;
                 return Err(PicAction::Frozen);
             }
@@ -3260,9 +3411,9 @@ where
             epoch: t.stats.epoch,
             caller_rip: snap.caller_rip,
             caller_host: snap.caller_host,
-            gate_pc: snap.gate_pc,
-            ibc_pc: snap.ibc_pc,
-            ret_pad_pc: snap.ret_pad_pc,
+            gate_pc,
+            ibc_pc: snap.ibc_pc(),
+            ret_pad_pc: snap.ret_pad_pc(),
             treg: snap.treg,
             is_call: snap.is_call(),
             expected_count: snap.count,

@@ -51,13 +51,15 @@ fn heap() -> usize {
     unsafe { *((peb() + 0x30) as *const usize) }
 }
 
-// Fast internal power-of-two slab allocator backed by NtAllocateVirtualMemory.
-// Eliminates millions of Wine ntdll!RtlAllocateHeap / RtlFreeHeap calls during JIT compilation.
-// Never holds any lock across NtAllocateVirtualMemory so synchronous Wine callbacks cannot deadlock.
-const NUM_CLASSES: usize = 6; // 16 ..= 512 bytes (> 512 B returns directly to OS on dealloc!)
-const MAX_SMALL: usize = 512;
+// Fast internal power-of-two slab allocator (16 B ..= 4 KiB) + coalesced 1 MiB page-granular
+// arena pool (8 KiB ..= 64 KiB) backed by NtAllocateVirtualMemory.
+// Eliminates Wine ntdll!RtlAllocateHeap churn and collapses hundreds of 4/16/32/64 KiB VMAs
+// into a handful of contiguous demand-paged VMAs without holding any lock across OS VM calls.
+const NUM_TLS_CLASSES: usize = 6; // 16 ..= 512 bytes cached per thread
+const NUM_CLASSES: usize = 9; // 16 ..= 4096 bytes
+const MAX_SMALL: usize = 4096;
 const CHUNK_SIZE: usize = 4 * 1024;
-const ARENA_SIZE: usize = 128 * 1024;
+const ARENA_SIZE: usize = 256 * 1024;
 
 static CLASS_LOCKS: [AtomicBool; NUM_CLASSES] = [const { AtomicBool::new(false) }; NUM_CLASSES];
 static CLASS_HEADS: [AtomicUsize; NUM_CLASSES] = [const { AtomicUsize::new(0) }; NUM_CLASSES];
@@ -66,6 +68,33 @@ static CLASS_BUMP_END: [AtomicUsize; NUM_CLASSES] = [const { AtomicUsize::new(0)
 static ARENA_LOCK: AtomicBool = AtomicBool::new(false);
 static ARENA_CUR: AtomicUsize = AtomicUsize::new(0);
 static ARENA_END: AtomicUsize = AtomicUsize::new(0);
+static LARGE_POOL: crate::runtime_arena::LargeArenaPool =
+    crate::runtime_arena::LargeArenaPool::new();
+
+#[inline]
+fn os_alloc_rw(mut size: usize) -> usize {
+    let mut base = 0usize;
+    if unsafe { NtAllocateVirtualMemory(-1, &mut base, 0, &mut size, 0x3000, 0x04) } < 0 {
+        0
+    } else {
+        base
+    }
+}
+
+#[inline]
+fn os_free_rw(mut base: usize) {
+    let mut size = 0usize;
+    unsafe {
+        NtFreeVirtualMemory(-1, &mut base, &mut size, 0x8000);
+    }
+}
+
+#[inline]
+fn is_large_pooled(layout: Layout) -> bool {
+    layout.align() <= crate::runtime_arena::PAGE_SIZE
+        && layout.size() >= crate::runtime_arena::LARGE_MIN_BYTES
+        && layout.size() <= crate::runtime_arena::LARGE_MAX_BYTES
+}
 
 #[inline]
 fn lock(l: &AtomicBool) {
@@ -118,8 +147,8 @@ unsafe fn alloc_chunk() -> usize {
     base
 }
 
-pub fn drain_tls_cache(heads: &mut [usize; NUM_CLASSES], counts: &mut [u8; NUM_CLASSES]) {
-    for idx in 0..NUM_CLASSES {
+pub fn drain_tls_cache(heads: &mut [usize; NUM_TLS_CLASSES], counts: &mut [u8; NUM_TLS_CLASSES]) {
+    for idx in 0..NUM_TLS_CLASSES {
         let head = heads[idx];
         if head == 0 {
             continue;
@@ -150,20 +179,20 @@ static HEAP: Heap = Heap;
 unsafe impl GlobalAlloc for Heap {
     unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
         if let Some((idx, size)) = size_class(layout) {
-            let a = area();
-            if a != 0 {
-                let loc = unsafe { *((a + 0x38) as *const *mut crate::profile::Local) };
-                if !loc.is_null() {
-                    let head = unsafe { (*loc).alloc_heads[idx] };
-                    if head != 0 {
-                        unsafe {
-                            (*loc).alloc_heads[idx] = *(head as *const usize);
-                            (*loc).alloc_counts[idx] -= 1;
+            if idx < NUM_TLS_CLASSES {
+                let a = area();
+                if a != 0 {
+                    let loc = unsafe { *((a + 0x38) as *const *mut crate::profile::Local) };
+                    if !loc.is_null() {
+                        let head = unsafe { (*loc).alloc_heads[idx] };
+                        if head != 0 {
+                            unsafe {
+                                (*loc).alloc_heads[idx] = *(head as *const usize);
+                                (*loc).alloc_counts[idx] -= 1;
+                            }
+                            return head as *mut u8;
                         }
-                        return head as *mut u8;
                     }
-                    // Note: no per-thread bump slab so short-lived threads never leak tail pages.
-                    // Global CLASS_HEADS/CLASS_BUMP refills below and drain_tls_cache returns 100% on exit.
                 }
             }
             lock(&CLASS_LOCKS[idx]);
@@ -212,14 +241,13 @@ unsafe impl GlobalAlloc for Heap {
             }
             return chunk as *mut u8;
         }
+        if is_large_pooled(layout) {
+            let (p, _) = LARGE_POOL.alloc(layout.size(), os_alloc_rw, os_free_rw);
+            return p as *mut u8;
+        }
         let align = layout.align();
         if align <= 4096 {
-            let mut base = 0usize;
-            let mut size = layout.size();
-            if unsafe { NtAllocateVirtualMemory(-1, &mut base, 0, &mut size, 0x3000, 0x04) } < 0 {
-                return ptr::null_mut();
-            }
-            return base as *mut u8;
+            return os_alloc_rw(layout.size()) as *mut u8;
         }
         let Some(size) = layout.size().checked_add(align) else {
             return ptr::null_mut();
@@ -236,9 +264,16 @@ unsafe impl GlobalAlloc for Heap {
     }
 
     unsafe fn alloc_zeroed(&self, layout: Layout) -> *mut u8 {
+        if is_large_pooled(layout) {
+            let (p, needs_zero) = LARGE_POOL.alloc(layout.size(), os_alloc_rw, os_free_rw);
+            if p != 0 && needs_zero {
+                unsafe { ptr::write_bytes(p as *mut u8, 0, layout.size()) };
+            }
+            return p as *mut u8;
+        }
         if size_class(layout).is_none() && layout.align() <= 4096 {
             // NtAllocateVirtualMemory returns OS-zeroed pages.
-            return unsafe { self.alloc(layout) };
+            return os_alloc_rw(layout.size()) as *mut u8;
         }
         let p = unsafe { self.alloc(layout) };
         if !p.is_null() {
@@ -248,12 +283,20 @@ unsafe impl GlobalAlloc for Heap {
     }
 
     unsafe fn realloc(&self, p: *mut u8, layout: Layout, new_size: usize) -> *mut u8 {
-        if let Ok(new_layout) = Layout::from_size_align(new_size, layout.align())
-            && let (Some((old_idx, _)), Some((new_idx, _))) =
+        if let Ok(new_layout) = Layout::from_size_align(new_size, layout.align()) {
+            if let (Some((old_idx, _)), Some((new_idx, _))) =
                 (size_class(layout), size_class(new_layout))
-            && old_idx == new_idx
-        {
-            return p;
+                && old_idx == new_idx
+            {
+                return p;
+            }
+            if is_large_pooled(layout)
+                && is_large_pooled(new_layout)
+                && layout.size().div_ceil(crate::runtime_arena::PAGE_SIZE)
+                    == new_size.div_ceil(crate::runtime_arena::PAGE_SIZE)
+            {
+                return p;
+            }
         }
         let Ok(new_layout) = Layout::from_size_align(new_size, layout.align()) else {
             return ptr::null_mut();
@@ -271,16 +314,18 @@ unsafe impl GlobalAlloc for Heap {
     unsafe fn dealloc(&self, p: *mut u8, layout: Layout) {
         if let Some((idx, _)) = size_class(layout) {
             let addr = p as usize;
-            let a = area();
-            if a != 0 {
-                let loc = unsafe { *((a + 0x38) as *const *mut crate::profile::Local) };
-                if !loc.is_null() && unsafe { (*loc).alloc_counts[idx] } < 64 {
-                    unsafe {
-                        *(addr as *mut usize) = (*loc).alloc_heads[idx];
-                        (*loc).alloc_heads[idx] = addr;
-                        (*loc).alloc_counts[idx] += 1;
+            if idx < NUM_TLS_CLASSES {
+                let a = area();
+                if a != 0 {
+                    let loc = unsafe { *((a + 0x38) as *const *mut crate::profile::Local) };
+                    if !loc.is_null() && unsafe { (*loc).alloc_counts[idx] } < 64 {
+                        unsafe {
+                            *(addr as *mut usize) = (*loc).alloc_heads[idx];
+                            (*loc).alloc_heads[idx] = addr;
+                            (*loc).alloc_counts[idx] += 1;
+                        }
+                        return;
                     }
-                    return;
                 }
             }
             lock(&CLASS_LOCKS[idx]);
@@ -290,12 +335,14 @@ unsafe impl GlobalAlloc for Heap {
             unlock(&CLASS_LOCKS[idx]);
             return;
         }
-        if layout.align() <= 4096 {
-            let mut base = p as usize;
-            let mut size = 0usize;
-            unsafe {
-                NtFreeVirtualMemory(-1, &mut base, &mut size, 0x8000);
+        if is_large_pooled(layout) {
+            if !LARGE_POOL.dealloc(p as usize, layout.size(), os_free_rw) {
+                os_free_rw(p as usize);
             }
+            return;
+        }
+        if layout.align() <= 4096 {
+            os_free_rw(p as usize);
             return;
         }
         unsafe {
