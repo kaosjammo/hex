@@ -15,9 +15,13 @@ mod context;
 #[cfg(any(test, target_arch = "arm64ec"))]
 mod cpu;
 #[cfg(any(test, target_arch = "arm64ec"))]
+mod crt_inline;
+#[cfg(any(test, target_arch = "arm64ec"))]
 mod grimoire_v2;
 #[cfg(any(test, target_arch = "arm64ec"))]
 mod jit_map;
+#[cfg(any(test, target_arch = "arm64ec"))]
+mod tso_guard;
 #[cfg(target_arch = "arm64ec")]
 #[macro_use]
 mod runtime;
@@ -31,7 +35,5 @@ mod hot;
 mod pack;
 #[cfg(target_arch = "arm64ec")]
 mod profile;
-#[cfg(target_arch = "arm64ec")]
-mod tso_guard;
 #[cfg(target_arch = "arm64ec")]
 mod wine;
