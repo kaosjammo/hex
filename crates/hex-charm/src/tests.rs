@@ -2884,3 +2884,1041 @@ fn v2_wave7_priv_stack_fold_strip_mine_and_loop_align() {
         );
     }
 }
+
+#[test]
+fn v2_wave8_insn_meta_parity_and_peepholes() {
+    use crate::{liveness, trace::Trace};
+    use iced_x86::Mnemonic::*;
+
+    let st_cfg = CharmConfig {
+        single_thread: true,
+        has_lrcpc: true,
+        has_lse: true,
+        ..CharmConfig::default()
+    };
+    let mt_cfg = CharmConfig {
+        single_thread: false,
+        has_lrcpc: true,
+        has_lse: true,
+        escape_tso: true,
+        ..CharmConfig::default()
+    };
+
+    // 1. Precomputed `InsnMeta` parity against legacy `liveness::{clobbers_gpr, writes, kills, may_fault}`
+    // across a broad instruction corpus (ALU, shifts, implicit GPR/flag writers, SIMD, memory, RIP-rel).
+    const META_CORPUS: &[&[u8]] = &[
+        &[0x01, 0xd8, 0xc3],                               // add eax, ebx; ret
+        &[0x48, 0x29, 0xd1, 0xc3],                         // sub rcx, rdx; ret
+        &[0x48, 0x83, 0xc0, 0x05, 0xc3],                   // add rax, 5; ret
+        &[0x48, 0x87, 0xc3, 0xc3],                         // xchg rax, rbx; ret
+        &[0x48, 0x0f, 0xc1, 0xd8, 0xc3],                   // xadd rax, rbx; ret
+        &[0x48, 0x0f, 0xb1, 0xd1, 0xc3],                   // cmpxchg rcx, rdx; ret
+        &[0x48, 0x0f, 0xc7, 0x0f, 0xc3],                   // cmpxchg16b [rdi]; ret
+        &[0x48, 0xf7, 0xe3, 0xc3],                         // mul rbx; ret
+        &[0x48, 0xf7, 0xfb, 0xc3],                         // idiv rbx; ret
+        &[0xc4, 0xe2, 0xe3, 0xf6, 0xc1, 0xc3],             // mulx eax, ebx, ecx; ret
+        &[0x99, 0x48, 0x99, 0x98, 0x48, 0x98, 0xc3],       // cdq; cqo; cwde; cdqe; ret
+        &[0x9f, 0x9e, 0xd7, 0xc3],                         // lahf; sahf; xlatb; ret
+        &[0x0f, 0xa2, 0x0f, 0x31, 0x0f, 0x01, 0xf9, 0xc3], // cpuid; rdtsc; rdtscp; ret
+        &[0x50, 0x5b, 0xc9, 0xc3],                         // push rax; pop rbx; leave; ret
+        &[0xf3, 0xa4, 0xf3, 0x48, 0xab, 0xc3],             // rep movsb; rep stosq; ret
+        &[0x48, 0x8b, 0x05, 0x10, 0x00, 0x00, 0x00, 0xc3], // mov rax, [rip+0x10]; ret
+        &[0x48, 0x8d, 0x05, 0x10, 0x00, 0x00, 0x00, 0xc3], // lea rax, [rip+0x10]; ret
+        &[0x0f, 0x1f, 0x00, 0x48, 0x89, 0x5c, 0x24, 0x08, 0xc3], // nop [rax]; mov [rsp+8], rbx; ret
+        &[0x66, 0x0f, 0x3a, 0x63, 0xc1, 0x08, 0xc3],       // pcmpistri xmm0, xmm1, 8; ret
+        &[0x66, 0x0f, 0x70, 0xd1, 0xd8, 0xc3],             // pshufd xmm2, xmm1, 0xd8; ret
+        &[0x66, 0x0f, 0xf7, 0xc1, 0xc3],                   // maskmovdqu xmm0, xmm1; ret
+        &[0x48, 0x19, 0xdb, 0x48, 0xff, 0xc0, 0xc3],       // sbb rbx, rbx; inc rax; ret
+    ];
+    for bytes in META_CORPUS {
+        let t = Trace::decode(0x4000, st_cfg, |addr, dst| {
+            let off = addr.wrapping_sub(0x4000) as usize;
+            if off >= bytes.len() {
+                return 0;
+            }
+            let n = (bytes.len() - off).min(dst.len());
+            dst[..n].copy_from_slice(&bytes[off..off + n]);
+            n
+        });
+        assert_eq!(t.insns.len(), t.meta.len());
+        for (idx, ins) in t.insns.iter().enumerate() {
+            let m = t.meta[idx];
+            for r in 0..16u8 {
+                assert_eq!(
+                    m.clobbers_gpr(r),
+                    liveness::clobbers_gpr(ins, r),
+                    "clobbers_gpr mismatch for {ins:?} reg={r}"
+                );
+            }
+            assert_eq!(m.flags_write as u32, liveness::writes(ins), "flags_write mismatch for {ins:?}");
+            assert_eq!(m.flags_kill as u32, liveness::kills(ins), "flags_kill mismatch for {ins:?}");
+            assert_eq!(
+                m.flags_read as u32,
+                ins.rflags_read() & liveness::ALL,
+                "flags_read mismatch for {ins:?}"
+            );
+            assert_eq!(m.may_fault(), liveness::may_fault(ins), "may_fault mismatch for {ins:?}");
+            if ins.mnemonic() == Maskmovdqu {
+                assert!(m.writes_mem(), "maskmovdqu must set writes_mem");
+            }
+            if ins.mnemonic() == Lea || ins.mnemonic() == Nop {
+                assert!(
+                    !m.writes_mem() && (m.bits & crate::trace::META_READS_MEM) == 0,
+                    "{ins:?} must not mark mem read/write"
+                );
+            }
+        }
+    }
+
+    // 2. Optimal `PSHUFD` NEON lane lowering (OpenTTD 0x00bda606 mask 0xD8 + copy fusion + all 256 masks).
+    // pshufd xmm2, xmm1, 0xd8; ret -> 2-insn `rev64 v2.4s, v1.4s` + `uzp1 v2.4s, v1.4s, v2.4s` (or `uzp2`)
+    let pshufd_d8 = [0x66, 0x0f, 0x70, 0xd1, 0xd8, 0xc3];
+    let b_d8 = v2::compile_block(0x4000, &pshufd_d8, mt_cfg, false);
+    assert!(
+        b_d8.code.contains(&0x4ea0_0822)
+            && (b_d8.code.contains(&0x4e82_1822) || b_d8.code.contains(&0x4e81_5842)),
+        "expected 2-insn `rev64 + uzp1/uzp2` for pshufd 0xd8, got {:08x?}",
+        b_d8.code
+    );
+    // Copy + in-place PSHUFD (`movdqa xmm2, xmm1; pshufd xmm2, xmm2, 0xd8; ret`) -> same 2 words, NO copy!
+    let mov_pshufd_d8 = [0x66, 0x0f, 0x6f, 0xd1, 0x66, 0x0f, 0x70, 0xd2, 0xd8, 0xc3];
+    let b_mov_d8 = v2::compile_block(0x4000, &mov_pshufd_d8, mt_cfg, false);
+    assert!(
+        b_mov_d8.code.contains(&0x4ea0_0822)
+            && (b_mov_d8.code.contains(&0x4e82_1822) || b_mov_d8.code.contains(&0x4e81_5842))
+            && !b_mov_d8.code.contains(&0x4ea1_1c22),
+        "movdqa+pshufd 0xd8 must fuse directly into rev64+uzp1/uzp2 without mov v2,v1, got {:08x?}",
+        b_mov_d8.code
+    );
+    // Exhaustive 256-mask semantic simulation of the ACTUAL emitted AArch64 NEON machine words
+    // across distinct-source, in-place, and fused `movdqa+pshufd` (768 end-to-end checks!).
+    fn sim_neon_pshufd(words: &[u32], init_v: &[[u32; 4]; 16]) -> [[u32; 4]; 16] {
+        let mut v = *init_v;
+        for &w in words {
+            // Stop once we reach the RET epilogue (`ldr x6, [x15], #8` = 0xf84085e6).
+            if w == 0xf840_85e6 {
+                break;
+            }
+            let rd = (w & 31) as usize;
+            let rn = ((w >> 5) & 31) as usize;
+            let rm = ((w >> 16) & 31) as usize;
+            assert!(rd < 16 && rn < 16, "unexpected NEON register in {w:#010x}");
+            if (w & 0xffff_fc00) == 0x4ea0_0800 {
+                // rev64 vd.4s, vn.4s
+                let s = v[rn];
+                v[rd] = [s[1], s[0], s[3], s[2]];
+            } else if (w & 0xffe0_fc00) == 0x4ea0_1c00 && rn == rm {
+                // mov vd.16b, vn.16b (orr vd.16b, vn.16b, vn.16b)
+                v[rd] = v[rn];
+            } else if (w & 0xffe0_fc00) == 0x4e00_0400 {
+                // dup vd.4s, vn.s[k] or dup vd.2d, vn.d[k]
+                let imm5 = (w >> 16) & 31;
+                let s = v[rn];
+                if (imm5 & 7) == 4 {
+                    let k = ((imm5 >> 3) & 3) as usize;
+                    v[rd] = [s[k]; 4];
+                } else if (imm5 & 15) == 8 {
+                    let k = ((imm5 >> 4) & 1) as usize;
+                    v[rd] = if k == 0 {
+                        [s[0], s[1], s[0], s[1]]
+                    } else {
+                        [s[2], s[3], s[2], s[3]]
+                    };
+                } else {
+                    panic!("unexpected dup imm5={imm5:#x} in {w:#010x}");
+                }
+            } else if (w & 0xffe0_8400) == 0x6e00_0400 && ((w >> 16) & 7) == 4 {
+                // mov vd.s[j], vn.s[k] (INS element)
+                let j = ((w >> 19) & 3) as usize;
+                let k = ((w >> 13) & 3) as usize;
+                v[rd][j] = v[rn][k];
+            } else if (w & 0xffe0_8400) == 0x6e00_0000 {
+                // ext vd.16b, vn.16b, vm.16b, #imm4
+                let imm4 = ((w >> 11) & 15) as usize;
+                assert_eq!(imm4 % 4, 0, "non-dword ext offset {imm4} in {w:#010x}");
+                let j = imm4 / 4;
+                let cat = [
+                    v[rn][0], v[rn][1], v[rn][2], v[rn][3], v[rm][0], v[rm][1], v[rm][2], v[rm][3],
+                ];
+                v[rd] = [cat[j], cat[j + 1], cat[j + 2], cat[j + 3]];
+            } else if (w & 0xffe0_8c00) == 0x4e80_0800 {
+                // zip1/zip2/uzp1/uzp2/trn1/trn2 .4s
+                let a = v[rn];
+                let b = v[rm];
+                v[rd] = match w & 0xffe0_fc00 {
+                    0x4e80_3800 => [a[0], b[0], a[1], b[1]], // zip1
+                    0x4e80_7800 => [a[2], b[2], a[3], b[3]], // zip2
+                    0x4e80_1800 => [a[0], a[2], b[0], b[2]], // uzp1
+                    0x4e80_5800 => [a[1], a[3], b[1], b[3]], // uzp2
+                    0x4e80_2800 => [a[0], b[0], a[2], b[2]], // trn1
+                    0x4e80_6800 => [a[1], b[1], a[3], b[3]], // trn2
+                    _ => panic!("unexpected NEON perm {w:#010x}"),
+                };
+            } else {
+                panic!("unexpected instruction {w:#010x} in PSHUFD sequence: {words:08x?}");
+            }
+        }
+        v
+    }
+
+    let mut init_v = [[0xdead_beefu32; 4]; 16];
+    init_v[0] = [0xa000, 0xa001, 0xa002, 0xa003];
+    init_v[1] = [0x1111_0000, 0x2222_1111, 0x3333_2222, 0x4444_3333];
+    init_v[2] = [0x9999_0000, 0x9999_1111, 0x9999_2222, 0x9999_3333];
+    init_v[15] = [0x5555_0000, 0x5555_1111, 0x5555_2222, 0x5555_3333];
+
+    for imm in 0..=255u8 {
+        let expect = [
+            init_v[1][(imm & 3) as usize],
+            init_v[1][((imm >> 2) & 3) as usize],
+            init_v[1][((imm >> 4) & 3) as usize],
+            init_v[1][((imm >> 6) & 3) as usize],
+        ];
+        // (a) Distinct-source: `pshufd xmm2, xmm1, imm; ret` (<= 3 NEON insns, v1 & v15 untouched!)
+        let dist = [0x66, 0x0f, 0x70, 0xd1, imm, 0xc3];
+        let bd = v2::compile_block(0x4000, &dist, st_cfg, false);
+        assert!(
+            bd.code.len() <= 8,
+            "distinct pshufd imm={imm:#04x} emitted too many words: {}",
+            bd.code.len()
+        );
+        let out_d = sim_neon_pshufd(&bd.code, &init_v);
+        assert_eq!(
+            out_d[2], expect,
+            "distinct pshufd imm={imm:#04x} wrong lanes: got {:08x?}, expect {:08x?}, code={:08x?}",
+            out_d[2], expect, bd.code
+        );
+        assert_eq!(out_d[1], init_v[1], "distinct pshufd imm={imm:#04x} clobbered source v1");
+        assert_eq!(out_d[15], init_v[15], "distinct pshufd imm={imm:#04x} clobbered v15");
+
+        // (b) In-place: `pshufd xmm1, xmm1, imm; ret` (<= 4 NEON insns, v0 & v2 untouched!)
+        let same = [0x66, 0x0f, 0x70, 0xc9, imm, 0xc3];
+        let bs = v2::compile_block(0x4000, &same, st_cfg, false);
+        assert!(
+            bs.code.len() <= 9,
+            "in-place pshufd imm={imm:#04x} emitted too many words: {}",
+            bs.code.len()
+        );
+        let out_s = sim_neon_pshufd(&bs.code, &init_v);
+        assert_eq!(
+            out_s[1], expect,
+            "in-place pshufd imm={imm:#04x} wrong lanes: got {:08x?}, expect {:08x?}, code={:08x?}",
+            out_s[1], expect, bs.code
+        );
+        assert_eq!(out_s[0], init_v[0], "in-place pshufd imm={imm:#04x} clobbered v0");
+        assert_eq!(out_s[2], init_v[2], "in-place pshufd imm={imm:#04x} clobbered v2");
+
+        // (c) Fused copy + in-place: `movdqa xmm2, xmm1; pshufd xmm2, xmm2, imm; ret`
+        let fused = [0x66, 0x0f, 0x6f, 0xd1, 0x66, 0x0f, 0x70, 0xd2, imm, 0xc3];
+        let bf = v2::compile_block(0x4000, &fused, st_cfg, false);
+        let out_f = sim_neon_pshufd(&bf.code, &init_v);
+        assert_eq!(
+            out_f[2], expect,
+            "movdqa+pshufd imm={imm:#04x} wrong lanes: got {:08x?}, expect {:08x?}, code={:08x?}",
+            out_f[2], expect, bf.code
+        );
+        assert_eq!(out_f[1], init_v[1], "movdqa+pshufd imm={imm:#04x} clobbered source v1");
+    }
+
+    // 3. Legacy SSE copy + PCMPEQ / PCMPGT / PMIN / PMAX / PUNPCK (including R == D self-aliasing!).
+    let simd_cases: &[(&str, &[u8], u32)] = &[
+        ("movdqa+pcmpeqd", &[0x66, 0x0f, 0x6f, 0xc1, 0x66, 0x0f, 0x76, 0xc2, 0xc3], 0x6ea2_8c20),
+        ("movdqa+pcmpgtb", &[0x66, 0x0f, 0x6f, 0xc1, 0x66, 0x0f, 0x64, 0xc2, 0xc3], 0x4e22_3420),
+        ("movdqa+pmaxsw", &[0x66, 0x0f, 0x6f, 0xc1, 0x66, 0x0f, 0xee, 0xc2, 0xc3], 0x4e62_6420),
+        ("movdqa+pminub", &[0x66, 0x0f, 0x6f, 0xc1, 0x66, 0x0f, 0xda, 0xc2, 0xc3], 0x6e22_6c20),
+        ("movdqa+punpcklbw", &[0x66, 0x0f, 0x6f, 0xc1, 0x66, 0x0f, 0x60, 0xc2, 0xc3], 0x4e02_3820),
+        ("movdqa+punpckhwd", &[0x66, 0x0f, 0x6f, 0xc1, 0x66, 0x0f, 0x69, 0xc2, 0xc3], 0x4e42_7820),
+        ("self-alias pcmpeqd", &[0x66, 0x0f, 0x6f, 0xc1, 0x66, 0x0f, 0x76, 0xc0, 0xc3], 0x6ea1_8c20),
+        ("self-alias punpcklbw", &[0x66, 0x0f, 0x6f, 0xc1, 0x66, 0x0f, 0x60, 0xc0, 0xc3], 0x4e01_3820),
+    ];
+    for &(name, bytes, expect) in simd_cases {
+        let b = v2::compile_block(0x4000, bytes, mt_cfg, false);
+        assert!(
+            b.code.contains(&expect) && !b.code.contains(&0x4ea1_1c20),
+            "{name}: expected 3-addr NEON {expect:#010x} without mov v0,v1, got {:08x?}",
+            b.code
+        );
+    }
+
+    // 4. `carry_pair`: XOR D,D / CMP A,1 / SETAE D.lo8 / SBB T,T / ADD T,C -> CMP / CSET HS / ADD T,D,#(C-1).
+    // ECX=x0, EDX=x1, EBX=x27 (V2_GPRS[RBX]=27).
+    // Positive 32-bit (C=10): xor ecx,ecx; cmp edx,1; setae cl; sbb ebx,ebx; add ebx,10; xor eax,eax; ret
+    let cp_pos32 = [
+        0x31, 0xc9, 0x83, 0xfa, 0x01, 0x0f, 0x93, 0xc1, 0x19, 0xdb, 0x83, 0xc3, 0x0a, 0x31, 0xc0,
+        0xc3,
+    ];
+    let b_cp32 = v2::compile_block(0x4000, &cp_pos32, mt_cfg, false);
+    assert!(
+        b_cp32.code.contains(&0x7100_043f)
+            && b_cp32.code.contains(&0x1a9f_37e0)
+            && b_cp32.code.contains(&0x1100_241b),
+        "carry_pair 32-bit expected cmp w1,#1 + cset w0,hs + add w27,w0,#9, got {:08x?}",
+        b_cp32.code
+    );
+    // Positive 64-bit (C=4095): xor ecx,ecx; cmp rdx,1; setae cl; sbb rbx,rbx; add rbx,4095; xor eax,eax; ret
+    let cp_pos64 = [
+        0x31, 0xc9, 0x48, 0x83, 0xfa, 0x01, 0x0f, 0x93, 0xc1, 0x48, 0x19, 0xdb, 0x48, 0x81, 0xc3,
+        0xff, 0x0f, 0x00, 0x00, 0x31, 0xc0, 0xc3,
+    ];
+    let b_cp64 = v2::compile_block(0x4000, &cp_pos64, mt_cfg, false);
+    assert!(
+        b_cp64.code.contains(&0xf100_043f)
+            && b_cp64.code.contains(&0x1a9f_37e0)
+            && b_cp64.code.contains(&0x913f_f81b),
+        "carry_pair 64-bit expected cmp x1,#1 + cset w0,hs + add x27,x0,#4094, got {:08x?}",
+        b_cp64.code
+    );
+    // Negative controls: C=1, C=4096, live flags after ADD (`sete al`), and width mismatch (`sbb ebx,ebx; add rbx,10`).
+    let cp_neg_c1 = [
+        0x31, 0xc9, 0x83, 0xfa, 0x01, 0x0f, 0x93, 0xc1, 0x19, 0xdb, 0x83, 0xc3, 0x01, 0x31, 0xc0,
+        0xc3,
+    ];
+    assert!(
+        !v2::compile_block(0x4000, &cp_neg_c1, mt_cfg, false)
+            .code
+            .contains(&0x1100_001b),
+        "carry_pair must reject C=1"
+    );
+    let cp_neg_live = [
+        0x31, 0xc9, 0x83, 0xfa, 0x01, 0x0f, 0x93, 0xc1, 0x19, 0xdb, 0x83, 0xc3, 0x0a, 0x0f, 0x94,
+        0xc0, 0xc3,
+    ];
+    assert!(
+        !v2::compile_block(0x4000, &cp_neg_live, mt_cfg, false)
+            .code
+            .contains(&0x1100_241b),
+        "carry_pair must reject live flags after ADD"
+    );
+    let cp_neg_wmismatch = [
+        0x31, 0xc9, 0x83, 0xfa, 0x01, 0x0f, 0x93, 0xc1, 0x19, 0xdb, 0x48, 0x83, 0xc3, 0x0a, 0x31,
+        0xc0, 0xc3,
+    ];
+    assert!(
+        !v2::compile_block(0x4000, &cp_neg_wmismatch, mt_cfg, false)
+            .code
+            .contains(&0x9100_241b),
+        "carry_pair must reject 32-bit SBB + 64-bit ADD width mismatch"
+    );
+
+    // 5. `select_neg`: MOV D,S / NEG D / TEST A,A / CMOVcc D,S -> TST / CSNEG D,S,S,cc.
+    // Positive 8-bit TEST + CMOVE (ECX=x0, EDX=x1, SIL=w25):
+    let sn_pos8 = [
+        0x89, 0xd1, 0xf7, 0xd9, 0x40, 0x84, 0xf6, 0x0f, 0x44, 0xca, 0x31, 0xc0, 0xc3,
+    ];
+    let b_sn8 = v2::compile_block(0x4000, &sn_pos8, mt_cfg, false);
+    assert!(
+        b_sn8.code.contains(&0x7200_1f3f) && b_sn8.code.contains(&0x5a81_0420),
+        "select_neg 8-bit expected tst w25,#0xff + csneg w0,w1,w1,eq, got {:08x?}",
+        b_sn8.code
+    );
+    // Positive 64-bit MOV/NEG/CMOVNE + 32-bit TEST:
+    let sn_pos64 = [
+        0x48, 0x89, 0xd1, 0x48, 0xf7, 0xd9, 0x85, 0xf6, 0x48, 0x0f, 0x45, 0xca, 0x31, 0xc0, 0xc3,
+    ];
+    let b_sn64 = v2::compile_block(0x4000, &sn_pos64, mt_cfg, false);
+    assert!(
+        b_sn64.code.contains(&0x6a19_033f) && b_sn64.code.contains(&0xda81_1420),
+        "select_neg 64-bit expected tst w25,w25 + csneg x0,x1,x1,ne, got {:08x?}",
+        b_sn64.code
+    );
+    // Negative controls: live flags after CMOV (`sete al`), 8-bit CMOVG, high-byte `test ah, ah`.
+    let sn_neg_live = [
+        0x89, 0xd1, 0xf7, 0xd9, 0x40, 0x84, 0xf6, 0x0f, 0x44, 0xca, 0x0f, 0x94, 0xc0, 0xc3,
+    ];
+    assert!(
+        !v2::compile_block(0x4000, &sn_neg_live, mt_cfg, false)
+            .code
+            .contains(&0x5a81_0420),
+        "select_neg must reject live flags after CMOV"
+    );
+    let sn_neg_8gt = [
+        0x89, 0xd1, 0xf7, 0xd9, 0x40, 0x84, 0xf6, 0x0f, 0x4f, 0xca, 0x31, 0xc0, 0xc3,
+    ];
+    assert!(
+        !v2::compile_block(0x4000, &sn_neg_8gt, mt_cfg, false)
+            .code
+            .contains(&0x7200_1f3f),
+        "select_neg must reject 8-bit TEST with CMOVG"
+    );
+    let sn_neg_ah = [
+        0x89, 0xd1, 0xf7, 0xd9, 0x84, 0xe4, 0x0f, 0x44, 0xca, 0x31, 0xc0, 0xc3,
+    ];
+    assert!(
+        !v2::compile_block(0x4000, &sn_neg_ah, mt_cfg, false)
+            .code
+            .contains(&0x5a81_0420),
+        "select_neg must reject high-byte AH"
+    );
+
+    // 6. `extract`: MOV D,S / SHR D,#k / AND D,#mask -> UBFX D,S,#k,#m.
+    // 32-bit: mov ecx, edx; shr ecx, 5; and ecx, 0x3f; xor eax, eax; ret -> ubfx w0, w1, #5, #6 (0x53052820)
+    let ext_pos32 = [0x89, 0xd1, 0xc1, 0xe9, 0x05, 0x83, 0xe1, 0x3f, 0x31, 0xc0, 0xc3];
+    let b_ext32 = v2::compile_block(0x4000, &ext_pos32, mt_cfg, false);
+    assert!(
+        b_ext32.code.contains(&0x5305_2820),
+        "extract 32-bit expected ubfx w0,w1,#5,#6 (0x53052820), got {:08x?}",
+        b_ext32.code
+    );
+    // 64-bit: mov rcx, rdx; shr rcx, 12; and rcx, 0xff; xor eax, eax; ret -> ubfx x0, x1, #12, #8 (0xd34c4c20)
+    let ext_pos64 = [
+        0x48, 0x89, 0xd1, 0x48, 0xc1, 0xe9, 0x0c, 0x48, 0x81, 0xe1, 0xff, 0x00, 0x00, 0x00, 0x31,
+        0xc0, 0xc3,
+    ];
+    let b_ext64 = v2::compile_block(0x4000, &ext_pos64, mt_cfg, false);
+    assert!(
+        b_ext64.code.contains(&0xd34c_4c20),
+        "extract 64-bit expected ubfx x0,x1,#12,#8 (0xd34c4c20), got {:08x?}",
+        b_ext64.code
+    );
+    // Negative controls: non-contiguous mask 0x5 (must fall back to lsr + separate and, NOT fused ubfx), live flags (`sete al`).
+    let ext_neg_mask = [0x89, 0xd1, 0xc1, 0xe9, 0x05, 0x83, 0xe1, 0x05, 0x31, 0xc0, 0xc3];
+    let b_ext_neg_mask = v2::compile_block(0x4000, &ext_neg_mask, mt_cfg, false);
+    assert!(
+        b_ext_neg_mask.code.contains(&0x5305_7c20),
+        "extract must reject non-contiguous mask 0x5 and keep lsr w0,w1,#5 (0x53057c20), got {:08x?}",
+        b_ext_neg_mask.code
+    );
+    let ext_neg_live = [
+        0x89, 0xd1, 0xc1, 0xe9, 0x05, 0x83, 0xe1, 0x3f, 0x0f, 0x94, 0xc0, 0xc3,
+    ];
+    assert!(
+        !v2::compile_block(0x4000, &ext_neg_live, mt_cfg, false)
+            .code
+            .contains(&0x5305_2820),
+        "extract must reject live flags after AND"
+    );
+
+    // 7. `select_zero`: XOR D,D / TEST A,A / CMOVcc D,X -> TST A,A / CSEL D,X,ZR,cc.
+    // Positive 8-bit TEST + CMOVNE (dead flags):
+    let sz_pos8 = [0x31, 0xc9, 0x40, 0x84, 0xf6, 0x0f, 0x45, 0xca, 0x31, 0xc0, 0xc3];
+    let b_sz8 = v2::compile_block(0x4000, &sz_pos8, mt_cfg, false);
+    assert!(
+        b_sz8.code.contains(&0x7200_1f3f) && b_sz8.code.contains(&0x1a9f_1020),
+        "select_zero 8-bit expected tst w25,#0xff + csel w0,w1,wzr,ne, got {:08x?}",
+        b_sz8.code
+    );
+    // Positive 32-bit TEST + CMOVG:
+    let sz_pos32_gt = [0x31, 0xc9, 0x85, 0xf6, 0x0f, 0x4f, 0xca, 0x31, 0xc0, 0xc3];
+    let b_sz32 = v2::compile_block(0x4000, &sz_pos32_gt, mt_cfg, false);
+    assert!(
+        b_sz32.code.contains(&0x6a19_033f) && b_sz32.code.contains(&0x1a9f_c020),
+        "select_zero 32-bit CMOVG expected tst w25,w25 + csel w0,w1,wzr,gt, got {:08x?}",
+        b_sz32.code
+    );
+    // Negative controls: 8-bit TEST + CMOVG, 8-bit TEST with live SF (`sets al`), high-byte AH.
+    let sz_neg_8gt = [0x31, 0xc9, 0x40, 0x84, 0xf6, 0x0f, 0x4f, 0xca, 0x31, 0xc0, 0xc3];
+    assert!(
+        !v2::compile_block(0x4000, &sz_neg_8gt, mt_cfg, false)
+            .code
+            .contains(&0x7200_1f3f),
+        "select_zero must reject 8-bit TEST with CMOVG"
+    );
+    let sz_neg_8live = [
+        0x31, 0xc9, 0x40, 0x84, 0xf6, 0x0f, 0x45, 0xca, 0x0f, 0x98, 0xc0, 0xc3,
+    ];
+    assert!(
+        !v2::compile_block(0x4000, &sz_neg_8live, mt_cfg, false)
+            .code
+            .contains(&0x7200_1f3f),
+        "select_zero must reject 8-bit TEST when SF/flags live after CMOV"
+    );
+    let sz_neg_ah = [0x31, 0xc9, 0x84, 0xe4, 0x0f, 0x45, 0xca, 0x31, 0xc0, 0xc3];
+    assert!(
+        !v2::compile_block(0x4000, &sz_neg_ah, mt_cfg, false)
+            .code
+            .contains(&0x1a9f_1020),
+        "select_zero must reject high-byte AH"
+    );
+}
+
+#[test]
+fn v2_wave9_transfer_div_liveness_and_ea() {
+    let mut mt_cfg = CharmConfig::default();
+    mt_cfg.dead_flags = true;
+    mt_cfg.reg_pinning = true;
+    mt_cfg.trace_fusion = true;
+    mt_cfg.has_lrcpc = true;
+    mt_cfg.has_lse = true;
+    mt_cfg.single_thread = false;
+    mt_cfg.escape_tso = true;
+    mt_cfg.max_trace_blocks = 8;
+    mt_cfg.max_trace_insns = 96;
+
+    let mut st_cfg = mt_cfg;
+    st_cfg.single_thread = true;
+
+    let compile_mt = |code: &[u8], is_unaligned: fn(u64) -> bool| {
+        let base = 0x4000u64;
+        v2::compile_trace_dedup(
+            base,
+            mt_cfg,
+            true,
+            |va, out| {
+                if va >= base && va < base + code.len() as u64 {
+                    let off = (va - base) as usize;
+                    let n = (code.len() - off).min(out.len());
+                    out[..n].copy_from_slice(&code[off..off + n]);
+                    n
+                } else {
+                    0
+                }
+            },
+            is_unaligned,
+            |_| false,
+            |_| false,
+            |_| false,
+        )
+    };
+
+    // 1. `arm64_may_write_gpr` fix: MT `stlr` must NOT clobber `EaCache` (`x12 = r8 + rdx`).
+    // mov eax, [r8+rdx]; mov [r9], eax; movzx eax, byte [r8+rdx+4]; ret
+    // R8=x2, RDX=x1, R9=x3. With EaCache preserved across `stlr w8, [x3]`, `[r8+rdx+4]`
+    // emits `add x12, x12, #4` (0x9100_118c) and ONLY ONE `add x12, x2, x1` (0x8b01_004c)!
+    let ea_stlr = [
+        0x41, 0x8b, 0x04, 0x10, 0x41, 0x89, 0x01, 0x41, 0x0f, 0xb6, 0x44, 0x10, 0x04, 0xc3,
+    ];
+    let b_ea = compile_mt(&ea_stlr, |_| false);
+    let add_base_idx = b_ea.code.iter().filter(|&&w| w == 0x8b01_004c).count();
+    assert_eq!(
+        add_base_idx, 1,
+        "MT stlr must preserve EaCache x12=r8+rdx (expected 1 `add x12,x2,x1`), got {:08x?}",
+        b_ea.code
+    );
+    assert!(
+        b_ea.code.contains(&0x9100_118c),
+        "second `[r8+rdx+4]` should emit `add x12, x12, #4` (0x9100118c), got {:08x?}",
+        b_ea.code
+    );
+
+    // 2. `[base + idx*scale + large_disp]` UImm12 folding + `BaseIdxDisp` EaCache reuse.
+    // mov rax, [r14+rcx*8+0xE60890]; mov rdx, [r14+rcx*8+0xE60898]; ret
+    // R14=x21, RCX=x0. 0xE60890 = (0xE60 << 12) + 0x890 (2192 = 274*8).
+    // 1st load: `add x12, x12, #0xE60, lsl #12` (0x9179_818c) + `ldr x8, [x12, #2192]` (0xf944_4988)
+    // 2nd load reuses x12 directly: `ldr x1, [x12, #2200]` (0xf944_4d81)!
+    let big_disp = [
+        0x49, 0x8b, 0x84, 0xce, 0x90, 0x08, 0xe6, 0x00, 0x49, 0x8b, 0x94, 0xce, 0x98, 0x08, 0xe6,
+        0x00, 0xc3,
+    ];
+    let b_disp = v2::compile_block(0x4000, &big_disp, st_cfg, false);
+    assert!(
+        b_disp.code.contains(&0x9179_818c)
+            && b_disp.code.contains(&0xf944_4988)
+            && b_disp.code.contains(&0xf944_4d81),
+        "large `[r14+rcx*8+disp]` should fold UImm12 and reuse x12 on adjacent load, got {:08x?}",
+        b_disp.code
+    );
+    assert_eq!(
+        b_disp.code.iter().filter(|&&w| w == 0x9179_818c).count(),
+        1,
+        "high disp `add x12, x12, #0xE60, lsl #12` should only be emitted once, got {:08x?}",
+        b_disp.code
+    );
+
+    // 3. `try_fuse_div_prep`: `CDQ; IDIV r32`, `CQO; IDIV r64`, `XOR EDX,EDX; DIV r32` + negatives.
+    // 3a. `cdq; idiv edi; ret` -> 32-bit `sdiv w9, w8, w26` (0x1ada_0d09), cold `movz w9, #0x8000, lsl #16` (0x52b0_0009) + `asr w1, w8, #31` (0x131f_7d01)
+    let div_cdq = [0x99, 0xf7, 0xff, 0xc3];
+    let b_cdq = compile_mt(&div_cdq, |_| false);
+    assert!(
+        b_cdq.code.contains(&0x1ada_0d09)
+            && b_cdq.code.contains(&0x52b0_0009)
+            && b_cdq.code.contains(&0x131f_7d01),
+        "cdq; idiv edi should emit fused 32-bit sdiv + cold INT_MIN/asr trap, got {:08x?}",
+        b_cdq.code
+    );
+    // 3b. `cqo; idiv rbx; ret` -> 64-bit `sdiv x9, x8, x27` (0x9adb_0d09), cold `movz x9, #0x8000, lsl #48` (0xd2f0_0009), NO 48-word restoring loop!
+    let div_cqo = [0x48, 0x99, 0x48, 0xf7, 0xfb, 0xc3];
+    let b_cqo = compile_mt(&div_cqo, |_| false);
+    assert!(
+        b_cqo.code.contains(&0x9adb_0d09) && b_cqo.code.contains(&0xd2f0_0009),
+        "cqo; idiv rbx should emit fused 64-bit sdiv + cold INT64_MIN trap, got {:08x?}",
+        b_cqo.code
+    );
+    assert!(
+        b_cqo.code.len() <= 24,
+        "cqo; idiv rbx must eliminate the 128-bit restoring cold loop (len={}), got {:08x?}",
+        b_cqo.code.len(),
+        b_cqo.code
+    );
+    // 3c. `xor edx, edx; div edi; ret` -> 32-bit `udiv w9, w8, w26` (0x1ada_0909), cold `mov x1, xzr` (0xaa1f_03e1) + lazy logic store!
+    let div_xor = [0x31, 0xd2, 0xf7, 0xf7, 0xc3];
+    let b_xor = compile_mt(&div_xor, |_| false);
+    assert!(
+        b_xor.code.contains(&0x1ada_0909) && b_xor.code.contains(&0xaa1f_03e1),
+        "xor edx,edx; div edi should emit fused 32-bit udiv + cold RDX zeroing, got {:08x?}",
+        b_xor.code
+    );
+    // 3d. `cdq; idiv eax; ret` (divisor == RAX is safe!)
+    let div_rax = [0x99, 0xf7, 0xf8, 0xc3];
+    let b_drax = compile_mt(&div_rax, |_| false);
+    assert!(
+        b_drax.code.contains(&0x1ac8_0d09),
+        "cdq; idiv eax should emit fused `sdiv w9, w8, w8` (0x1ac80d09), got {:08x?}",
+        b_drax.code
+    );
+    // 3e. Negative controls: divisor == EDX (`cdq; idiv edx`), wrong xor reg (`xor eax, eax; div edi`), mem divisor (`cdq; idiv dword [rcx]`).
+    let div_neg_rdx = [0x99, 0xf7, 0xfa, 0xc3];
+    assert!(
+        !compile_mt(&div_neg_rdx, |_| false).code.contains(&0x52b0_0009),
+        "cdq; idiv edx must NOT fuse"
+    );
+    let div_neg_eax = [0x31, 0xc0, 0xf7, 0xf7, 0xc3];
+    assert!(
+        !compile_mt(&div_neg_eax, |_| false).code.contains(&0x1ada_0909),
+        "xor eax,eax; div edi must NOT fuse"
+    );
+    let div_neg_mem = [0x99, 0xf7, 0x39, 0xc3];
+    assert!(
+        !compile_mt(&div_neg_mem, |_| false).code.contains(&0x52b0_0009),
+        "cdq; idiv [rcx] must NOT fuse"
+    );
+
+    // 4. `proven_mod16` MT alignment proof + negative control (`is_unaligned`).
+    // mov [rbx+0x11c], eax; cmp edx, ecx; cmovl edx, ecx; mov [rbx+0x11c], edx; xor eax, eax; ret
+    // Second `[rbx+0x11c]` is proven non-faulting when first store is aligned -> `cmp edx, ecx`
+    // does NOT emit `stur x9, [x16, #-128]` (0xf818_0209)!
+    let mod16_seq = [
+        0x89, 0x83, 0x1c, 0x01, 0x00, 0x00, 0x39, 0xca, 0x0f, 0x4c, 0xd1, 0x89, 0x93, 0x1c, 0x01,
+        0x00, 0x00, 0x31, 0xc0, 0xc3,
+    ];
+    let b_m16_ok = compile_mt(&mod16_seq, |_| false);
+    assert!(
+        !b_m16_ok.code.contains(&0xf818_0209),
+        "proven_mod16 MT repeat store should eliminate dead lazy-flag store on cmp, got {:08x?}",
+        b_m16_ok.code
+    );
+    let b_m16_unaligned = compile_mt(&mod16_seq, |_| true);
+    assert!(
+        b_m16_unaligned.code.contains(&0xf818_0209),
+        "unaligned first store must NOT prove mod16 alignment (lazy-flag store must stay!), got {:08x?}",
+        b_m16_unaligned.code
+    );
+
+    // 5. `loop_hdr_cf_bridge`: `mov eax, ecx; inc ecx; cdq; idiv edi; cmp ecx, eax; jl 0x4000; ret`
+    // Entry bridge flushes lazy flags ONCE before loop header; `inc ecx` packs `OVR_CF_ONLY`
+    // (`movk x9, #0xc000, lsl #48` = 0xf2f8_0009, `cset x10, lo` = 0x9a9f_27ea) with ZERO `blr`
+    // inside the loop body (`0xd63f_0140` only appears in entry bridge before `mov w8, w0`)!
+    let cf_loop = [
+        0x89, 0xc8, // 0x4000: mov eax, ecx
+        0xff, 0xc1, // 0x4002: inc ecx
+        0x99, // 0x4004: cdq
+        0xf7, 0xff, // 0x4005: idiv edi
+        0x39, 0xc1, // 0x4007: cmp ecx, eax
+        0x7c, 0xf5, // 0x4009: jl 0x4000
+        0xc3, // 0x400b: ret
+    ];
+    let b_cf = compile_mt(&cf_loop, |_| false);
+    let mov_w8_w0 = b_cf
+        .code
+        .iter()
+        .position(|&w| w == 0x2a00_03e8)
+        .expect("loop header `mov w8, w0`");
+    let blr_pos = b_cf
+        .code
+        .iter()
+        .position(|&w| w == 0xd63f_0140)
+        .expect("entry CF bridge `blr x10`");
+    assert!(
+        blr_pos < mov_w8_w0,
+        "CF bridge `blr x10` must be BEFORE loop header `mov w8, w0`, got {:08x?}",
+        b_cf.code
+    );
+    assert!(
+        !b_cf.code[mov_w8_w0..b_cf.cold_offset / 4].contains(&0xd63f_0140),
+        "loop body must contain ZERO `blr x10` calls, got {:08x?}",
+        &b_cf.code[mov_w8_w0..b_cf.cold_offset / 4]
+    );
+    assert!(
+        b_cf.code[mov_w8_w0..b_cf.cold_offset / 4].contains(&0xf2f8_0009)
+            && b_cf.code[mov_w8_w0..b_cf.cold_offset / 4].contains(&0x9a9f_27ea),
+        "loop header `inc ecx` MUST pack OVR_CF_ONLY from live NZCV.C on every iteration, got {:08x?}",
+        &b_cf.code[mov_w8_w0..b_cf.cold_offset / 4]
+    );
+    // Negative control: faulting `mov eax, [rsi]` at k=0 before `inc ecx` must NOT emit CF bridge!
+    let cf_loop_fault = [
+        0x8b, 0x06, // 0x4000: mov eax, [rsi] (can fault!)
+        0xff, 0xc1, // 0x4002: inc ecx
+        0x99, // 0x4004: cdq
+        0xf7, 0xff, // 0x4005: idiv edi
+        0x39, 0xc1, // 0x4007: cmp ecx, eax
+        0x7c, 0xf5, // 0x4009: jl 0x4000
+        0xc3, // 0x400b: ret
+    ];
+    let b_cf_neg = compile_mt(&cf_loop_fault, |_| false);
+    assert!(
+        b_cf_neg.code[0] != 0xf858_0209,
+        "faulting k=0 before inc must NOT hoist CF bridge before offsets[0], got {:08x?}",
+        &b_cf_neg.code[..12.min(b_cf_neg.code.len())]
+    );
+
+    // 6. `ras_checked_in` forward CFG propagation + negative control.
+    // Two sequential direct calls (non-inlined): only 1 `mov x9, sp` (0x9100_03e9)!
+    let two_calls = [
+        0xe8, 0xfb, 0x0f, 0x00, 0x00, // 0x4000: call 0x5000
+        0xe8, 0xf6, 0x10, 0x00, 0x00, // 0x4005: call 0x5100
+        0xc3, // 0x400a: ret
+    ];
+    let b_ras = compile_mt(&two_calls, |_| false);
+    let ras_chks = b_ras.code[..b_ras.cold_offset / 4]
+        .iter()
+        .filter(|&&w| w == 0x9100_03e9)
+        .count();
+    assert_eq!(
+        ras_chks, 1,
+        "dominated second CALL should reuse RAS guard (expected 1 `mov x9, sp`), got {:08x?}",
+        &b_ras.code[..b_ras.cold_offset / 4]
+    );
+    // Negative control: `test eax, eax; je +5; call 0x5000; call 0x5100; ret` (2nd call NOT dominated!)
+    let two_calls_join = [
+        0x85, 0xc0, // 0x4000: test eax, eax
+        0x74, 0x05, // 0x4002: je 0x4009 (skips 1st call!)
+        0xe8, 0xf7, 0x0f, 0x00, 0x00, // 0x4004: call 0x5000
+        0xe8, 0xf2, 0x10, 0x00, 0x00, // 0x4009: call 0x5100
+        0xc3,
+    ];
+    let b_ras_join = compile_mt(&two_calls_join, |_| false);
+    let ras_chks_join = b_ras_join.code[..b_ras_join.cold_offset / 4]
+        .iter()
+        .filter(|&&w| w == 0x9100_03e9)
+        .count();
+    assert_eq!(
+        ras_chks_join, 2,
+        "non-dominated second CALL must keep its own RAS guard (expected 2 `mov x9, sp`), got {:08x?}",
+        &b_ras_join.code[..b_ras_join.cold_offset / 4]
+    );
+
+    // 7. `direct_exits` deduplication: two branches to the same external RIP share ONE cold stub!
+    let dedup_exits = [
+        0x83, 0xf8, 0x01, // 0x4000: cmp eax, 1
+        0x0f, 0x84, 0xf7, 0x4f, 0x00, 0x00, // 0x4003: je 0x9000
+        0x83, 0xf8, 0x02, // 0x4009: cmp eax, 2
+        0x0f, 0x84, 0xee, 0x4f, 0x00, 0x00, // 0x400c: je 0x9000
+        0xc3, // 0x4012: ret
+    ];
+    let b_dedup = compile_mt(&dedup_exits, |_| false);
+    let mov_9000 = b_dedup.code[b_dedup.cold_offset / 4..]
+        .iter()
+        .filter(|&&w| w == 0xd292_0006) // mov x6, #0x9000
+        .count();
+    assert_eq!(
+        mov_9000, 1,
+        "duplicate direct_exits to 0x9000 must share 1 cold stub, got cold {:08x?}",
+        &b_dedup.code[b_dedup.cold_offset / 4..]
+    );
+
+    // 8. 16-bit `CMOVcc` `zext` preservation + 8/16-bit reg-dest `emit_alu` (`lazy_before_write` + `direct_lsr_dst`).
+    // movzx eax, word [rdi]; movzx ecx, word [rdi+2]; cmp cx, ax; cmovb ax, cx; sub ax, r15w; mov [rdi], ax; jne 0x9000; ret
+    let cmov16_sub = [
+        0x0f, 0xb7, 0x07, // movzx eax, word [rdi]
+        0x0f, 0xb7, 0x4f, 0x02, // movzx ecx, word [rdi+2]
+        0x66, 0x39, 0xc1, // cmp cx, ax
+        0x66, 0x0f, 0x42, 0xc1, // cmovb ax, cx
+        0x66, 0x44, 0x29, 0xf8, // sub ax, r15w
+        0x66, 0x89, 0x07, // mov [rdi], ax
+        0x0f, 0x85, 0xe5, 0x4f, 0x00, 0x00, // jne 0x9000
+        0xc3,
+    ];
+    let b_c16 = v2::compile_block(0x4000, &cmov16_sub, st_cfg, false);
+    assert!(
+        b_c16.code.contains(&0x5310_7d48),
+        "16-bit cmovb + sub ax, r15w should emit direct `lsr w8, w10, #16` (0x53107d48), got {:08x?}",
+        b_c16.code
+    );
+    assert!(
+        !b_c16.code.contains(&0xd340_3d06) && !b_c16.code.contains(&0xb340_3d48),
+        "16-bit reg-dest sub must omit both `ubfx x6, x8, #0, #16` and `bfxil x8, x10, #0, #16`, got {:08x?}",
+        b_c16.code
+    );
+    // Negative control: without `movzx`, upper 48 bits of RAX are unknown -> `bfxil x8, x10, #0, #16` MUST remain!
+    let cmov16_neg = [
+        0x66, 0x39, 0xc1, // cmp cx, ax
+        0x66, 0x0f, 0x42, 0xc1, // cmovb ax, cx
+        0x66, 0x44, 0x29, 0xf8, // sub ax, r15w
+        0x66, 0x89, 0x07, // mov [rdi], ax
+        0x0f, 0x85, 0xec, 0x4f, 0x00, 0x00, // jne 0x9000
+        0xc3,
+    ];
+    let b_c16_neg = v2::compile_block(0x4000, &cmov16_neg, st_cfg, false);
+    assert!(
+        b_c16_neg.code.contains(&0xb340_3d48),
+        "unknown upper bits of RAX must keep `bfxil x8, x10, #0, #16` (0xb3403d48), got {:08x?}",
+        b_c16_neg.code
+    );
+    // Negative control (SEH): `sub word [rdi], r15w; jne 0x9000; ret` -> lazy store MUST stay AFTER `strh`!
+    let sub16_mem = [
+        0x66, 0x44, 0x29, 0x3f, // sub word [rdi], r15w
+        0x0f, 0x85, 0xf6, 0x4f, 0x00, 0x00, // jne 0x9000
+        0xc3,
+    ];
+    let b_s16m = v2::compile_block(0x4000, &sub16_mem, st_cfg, false);
+    let strh_pos = b_s16m
+        .code
+        .iter()
+        .position(|&w| w == 0x7900_034a) // strh w10, [x26]
+        .expect("strh w10, [x26]");
+    let lazy_pos = b_s16m
+        .code
+        .iter()
+        .position(|&w| w == 0xf818_0209) // stur x9, [x16, #-128]
+        .expect("lazy op store");
+    assert!(
+        lazy_pos > strh_pos,
+        "mem_dest 16-bit sub MUST emit lazy-flag store AFTER strh for SEH precision, got {:08x?}",
+        b_s16m.code
+    );
+}
+
+#[test]
+fn v2_wave9_review_regression_guards() {
+    let mut mt_cfg = CharmConfig::default();
+    mt_cfg.dead_flags = true;
+    mt_cfg.reg_pinning = true;
+    mt_cfg.trace_fusion = true;
+    mt_cfg.has_lrcpc = true;
+    mt_cfg.has_lse = true;
+    mt_cfg.single_thread = false;
+    mt_cfg.escape_tso = true;
+    mt_cfg.max_trace_blocks = 12;
+    mt_cfg.max_trace_insns = 96;
+
+    let mut st_cfg = mt_cfg;
+    st_cfg.single_thread = true;
+
+    let compile_with = |cfg: CharmConfig, base: u64, code: &[u8]| {
+        v2::compile_trace_dedup(
+            base,
+            cfg,
+            true,
+            |va, out| {
+                if va >= base && va < base + code.len() as u64 {
+                    let off = (va - base) as usize;
+                    let n = (code.len() - off).min(out.len());
+                    out[..n].copy_from_slice(&code[off..off + n]);
+                    n
+                } else {
+                    0
+                }
+            },
+            |_| false,
+            |_| false,
+            |_| false,
+            |_| false,
+        )
+    };
+
+    // Blocker #1: FEAT_LRCPC2 `EaCache::BaseIdxDisp` must record `ea_disp = 0` when `mem_addr`
+    // returns `Addr::SImm9 { base: x12, simm9: disp }` so a subsequent `!force_base` op
+    // (`movups xmm0, [r8+rdx+16]`) applies `+16` instead of `delta = 0`!
+    let mut lrcpc2_cfg = mt_cfg;
+    lrcpc2_cfg.has_lrcpc2 = true;
+    // mov eax, [r8+rdx+16]; movups xmm0, [r8+rdx+16]; ret
+    let lrcpc2_seq = [
+        0x41, 0x8b, 0x44, 0x10, 0x10, 0x41, 0x0f, 0x10, 0x44, 0x10, 0x10, 0xc3,
+    ];
+    let b_lr2 = compile_with(lrcpc2_cfg, 0x4000, &lrcpc2_seq);
+    assert!(
+        !b_lr2.code.contains(&0x3dc0_0180),
+        "FEAT_LRCPC2 must NOT emit zero-offset `ldr q0, [x12]` for `[r8+rdx+16]`, got {:08x?}",
+        b_lr2.code
+    );
+    assert!(
+        b_lr2.code.contains(&0x3dc0_0580) || b_lr2.code.contains(&0x3c41_0180),
+        "FEAT_LRCPC2 `movups xmm0, [r8+rdx+16]` must apply +16 offset on x12, got {:08x?}",
+        b_lr2.code
+    );
+
+    // Blocker #2: `POP RSP` must invalidate `RSP`'s page-span proof!
+    // mov [rsp], eax; pop rsp; cmp edx, ecx; mov [rsp+8], edx; xor eax, eax; ret
+    let pop_rsp_seq = [
+        0x89, 0x04, 0x24, // mov [rsp], eax (establishes w_span[RSP] = [0, 4))
+        0x5c, // pop rsp (overwrites RSP with unknown pointer!)
+        0x39, 0xca, // cmp edx, ecx (must stay live across potentially-faulting `[rsp+8]`!)
+        0x89, 0x54, 0x24, 0x08, // mov [rsp+8], edx
+        0x31, 0xc0, // xor eax, eax
+        0xc3,
+    ];
+    let b_prsp = compile_with(st_cfg, 0x4000, &pop_rsp_seq);
+    assert!(
+        !b_prsp.flag_recipes.is_empty() || b_prsp.code.contains(&0xf818_0209),
+        "pop rsp must invalidate RSP span so subsequent `[rsp+8]` preserves cmp flags, got {:08x?}",
+        b_prsp.code
+    );
+
+    // Blocker #3a: `leaf_entry_push[k].is_some()` with a proven-mapped `[rdi]` memory op must
+    // NOT suppress `mf = true` for `leaf_entry_push`'s stack store when `w_span[RSP]` is empty!
+    // 0x4000: mov eax, [rdi]; cmp edx, ecx; call 0x4010; ret
+    // 0x4010: mov eax, [rdi]; xor ecx, ecx; ret (read-only leaf -> needs_push = true!)
+    let mut leaf_mem_buf = [0x90u8; 32];
+    let caller_a = [
+        0x8b, 0x07, // 0x4000: mov eax, [rdi] (r_span[RDI] = [0, 4), w_span[RSP] empty!)
+        0x39, 0xca, // 0x4002: cmp edx, ecx
+        0xe8, 0x07, 0x00, 0x00, 0x00, // 0x4004: call 0x4010
+        0xc3, // 0x4009: ret
+    ];
+    let leaf_a = [
+        0x8b, 0x07, // 0x4010: mov eax, [rdi] (leaf_entry_push!)
+        0x31, 0xc9, // 0x4012: xor ecx, ecx
+        0xc3, // 0x4014: ret
+    ];
+    leaf_mem_buf[..caller_a.len()].copy_from_slice(&caller_a);
+    leaf_mem_buf[0x10..0x10 + leaf_a.len()].copy_from_slice(&leaf_a);
+    let b_leaf_a = compile_with(st_cfg, 0x4000, &leaf_mem_buf);
+    assert!(
+        b_leaf_a.insn_map.iter().any(|&(_, ip, _)| ip == 0x4010),
+        "test setup: leaf 0x4010 must be inlined (got insn_map {:x?})",
+        b_leaf_a.insn_map
+    );
+    assert!(
+        !b_leaf_a.flag_recipes.is_empty() || b_leaf_a.code.contains(&0xf818_0209),
+        "leaf_entry_push with proven `[rdi]` load must keep push faulting and preserve cmp flags, got {:08x?}",
+        b_leaf_a.code
+    );
+
+    // Blocker #3b: `leaf_entry_push[k].is_some()` on a memory-writing leaf (`mov [rdi], eax`)
+    // where caller already proved `w_span[RDI] = [0, 4)` must still keep `leaf_entry_push`
+    // faulting when `w_span[RSP]` is empty!
+    let mut leaf_wr_buf = [0x90u8; 32];
+    let caller_b = [
+        0x89, 0x07, // 0x4000: mov [rdi], eax (w_span[RDI] = [0, 4), w_span[RSP] empty!)
+        0x39, 0xca, // 0x4002: cmp edx, ecx
+        0xe8, 0x07, 0x00, 0x00, 0x00, // 0x4004: call 0x4010
+        0xc3, // 0x4009: ret
+    ];
+    let leaf_b = [
+        0x89, 0x07, // 0x4010: mov [rdi], eax (leaf_entry_push!)
+        0x31, 0xc9, // 0x4012: xor ecx, ecx
+        0xc3, // 0x4014: ret
+    ];
+    leaf_wr_buf[..caller_b.len()].copy_from_slice(&caller_b);
+    leaf_wr_buf[0x10..0x10 + leaf_b.len()].copy_from_slice(&leaf_b);
+    let b_leaf_b = compile_with(st_cfg, 0x4000, &leaf_wr_buf);
+    assert!(
+        b_leaf_b.insn_map.iter().any(|&(_, ip, _)| ip == 0x4010),
+        "test setup: leaf 0x4010 must be inlined (got insn_map {:x?})",
+        b_leaf_b.insn_map
+    );
+    assert!(
+        !b_leaf_b.flag_recipes.is_empty() || b_leaf_b.code.contains(&0xf818_0209),
+        "leaf_entry_push with proven `[rdi]` store must keep push faulting and preserve cmp flags, got {:08x?}",
+        b_leaf_b.code
+    );
+
+    // Blocker #4: `proven_mod16` must NOT be populated by non-alignment-faulting instructions (`fld`).
+    // fld qword ptr [rdi]; cmp edx, ecx; cmovl edx, ecx; add eax, [rdi]; xor eax, eax; ret
+    let fld_add = [
+        0xdd, 0x07, // fld qword ptr [rdi] (plain VLDR, never alignment-faults!)
+        0x39, 0xca, // cmp edx, ecx
+        0x0f, 0x4c, 0xd1, // cmovl edx, ecx
+        0x03, 0x07, // add eax, [rdi] (MT LDAPR w -> CAN alignment-fault!)
+        0x31, 0xc0, // xor eax, eax
+        0xc3,
+    ];
+    let b_fld = compile_with(mt_cfg, 0x4000, &fld_add);
+    assert!(
+        !b_fld.flag_recipes.is_empty() || b_fld.code.contains(&0xf818_0209),
+        "`fld [rdi]` must NOT populate proven_mod16 for following MT `add eax, [rdi]`, got {:08x?}",
+        b_fld.code
+    );
+
+    // Blocker #5: `ras_checked_in` fixpoint must converge past 8 blocks without exiting early.
+    // Build a 10-block chain where block 0 can jump past call_1 via a chain of backward-indexed
+    // blocks (`call_1` at block 0, `call_2` after 9 intermediate hops) so an unguarded path
+    // from block 0 reaches `call_2` -> BOTH calls must keep `mov x9, sp` (0x9100_03e9)!
+    let ras_chain = [
+        0x85, 0xc0, // 0x4000: test eax, eax
+        0x74, 0x05, // 0x4002: je 0x4009 (unguarded path skips call_1!)
+        0xe8, 0xf7, 0x0f, 0x00, 0x00, // 0x4004: call 0x5000 (call_1)
+        0x85, 0xc9, 0x74, 0x00, // 0x4009: test ecx, ecx; je +0
+        0x85, 0xd2, 0x74, 0x00, // 0x400d: test edx, edx; je +0
+        0x85, 0xdb, 0x74, 0x00, // 0x4011: test ebx, ebx; je +0
+        0x85, 0xf6, 0x74, 0x00, // 0x4015: test esi, esi; je +0
+        0x85, 0xff, 0x74, 0x00, // 0x4019: test edi, edi; je +0
+        0x85, 0xc0, 0x74, 0x00, // 0x401d: test eax, eax; je +0
+        0x85, 0xc9, 0x74, 0x00, // 0x4021: test ecx, ecx; je +0
+        0x85, 0xd2, 0x74, 0x00, // 0x4025: test edx, edx; je +0
+        0x85, 0xdb, 0x74, 0x00, // 0x4029: test ebx, ebx; je +0
+        0xe8, 0xd2, 0x10, 0x00, 0x00, // 0x402d: call 0x5104 (call_2)
+        0xc3,
+    ];
+    let b_ras10 = compile_with(mt_cfg, 0x4000, &ras_chain);
+    let ras_chks = b_ras10.code[..b_ras10.cold_offset / 4]
+        .iter()
+        .filter(|&&w| w == 0x9100_03e9)
+        .count();
+    assert_eq!(
+        ras_chks, 2,
+        "10-hop unguarded path must reach call_2 and keep 2 RAS guards, got {:08x?}",
+        &b_ras10.code[..b_ras10.cold_offset / 4]
+    );
+
+    // Final Review Fix #1: `ADC`/`SBB` with live flags falls back to hex-spell plain `LDR`+`DMB`
+    // and must NOT populate `proven_mod16` for a following MT `LDAPR` (`add eax, [rdi]`)!
+    // adc eax, [rdi]; jc +0; cmp edx, ecx; cmovl edx, ecx; add eax, [rdi]; xor eax, eax; ret
+    let adc_add = [
+        0x13, 0x07, // adc eax, [rdi] (falls back to hex-spell when CF is live!)
+        0x72, 0x00, // jc +0 (makes ADC's CF live -> mask != 0!)
+        0x39, 0xca, // cmp edx, ecx
+        0x0f, 0x4c, 0xd1, // cmovl edx, ecx
+        0x03, 0x07, // add eax, [rdi] (MT LDAPR w -> CAN alignment-fault!)
+        0x31, 0xc0, // xor eax, eax
+        0xc3,
+    ];
+    let b_adc = compile_with(mt_cfg, 0x4000, &adc_add);
+    assert!(
+        !b_adc.flag_recipes.is_empty() || b_adc.code.contains(&0xf818_0209),
+        "`adc eax, [rdi]` with live flags must NOT populate proven_mod16 for following MT `add`, got {:08x?}",
+        b_adc.code
+    );
+
+    // Final Review Fix #2: Multi-predecessor join immediately after `call_1` must load
+    // `ras_checked_in[k]` unconditionally so unguarded jumps to `call_2` keep their RAS guard!
+    let ras_post_call_join = [
+        0x85, 0xc0, // 0x4000: test eax, eax
+        0x74, 0x09, // 0x4002: je 0x400d (unguarded path #1 to call_2!)
+        0x85, 0xc9, // 0x4004: test ecx, ecx
+        0x74, 0x05, // 0x4006: je 0x400d (unguarded path #2 to call_2!)
+        0xe8, 0xf3, 0x0f, 0x00, 0x00, // 0x4008: call 0x5000 (call_1 right before call_2!)
+        0xe8, 0xee, 0x10, 0x00, 0x00, // 0x400d: call 0x5100 (call_2: multi-pred join!)
+        0xc3,
+    ];
+    let b_ras_join2 = compile_with(mt_cfg, 0x4000, &ras_post_call_join);
+    let ras_chks_join2 = b_ras_join2.code[..b_ras_join2.cold_offset / 4]
+        .iter()
+        .filter(|&&w| w == 0x9100_03e9)
+        .count();
+    assert_eq!(
+        ras_chks_join2, 2,
+        "multi-pred join immediately after call_1 must NOT elide call_2's RAS guard, got {:08x?}",
+        &b_ras_join2.code[..b_ras_join2.cold_offset / 4]
+    );
+
+    // Final Review Fix #3: Pure non-faulting inlined leaf (`InlinedRet::Unchecked { needs_pop: false }`)
+    // leaves RSP unchanged and must NOT shift `w_span[RSP]` by +8 (which would falsely shift `[rsp+8]` to `[rsp]`)!
+    // 0x4000: mov [rsp+8], eax; call 0x4020; cmp edx, ecx; mov [rsp], edx; xor eax, eax; ret
+    // 0x4020: inc r8d; ret
+    let mut pure_leaf_buf = [0x90u8; 40];
+    let caller_p = [
+        0x89, 0x44, 0x24, 0x08, // 0x4000: mov [rsp+8], eax (w_span[RSP] = [8, 12))
+        0xe8, 0x17, 0x00, 0x00, 0x00, // 0x4004: call 0x4020 (pure leaf -> needs_pop = false!)
+        0x39, 0xca, // 0x4009: cmp edx, ecx
+        0x89, 0x14, 0x24, // 0x400b: mov [rsp], edx (unproven `[rsp]` -> MUST stay faulting!)
+        0x31, 0xc0, // 0x400e: xor eax, eax
+        0xc3, // 0x4010: ret
+    ];
+    let leaf_p = [
+        0x41, 0xff, 0xc0, // 0x4020: inc r8d (pure non-faulting leaf!)
+        0xc3, // 0x4023: ret
+    ];
+    pure_leaf_buf[..caller_p.len()].copy_from_slice(&caller_p);
+    pure_leaf_buf[0x20..0x20 + leaf_p.len()].copy_from_slice(&leaf_p);
+    let b_pure = compile_with(st_cfg, 0x4000, &pure_leaf_buf);
+    assert!(
+        b_pure.insn_map.iter().any(|&(_, ip, _)| ip == 0x4020),
+        "test setup: pure leaf 0x4020 must be inlined (got insn_map {:x?})",
+        b_pure.insn_map
+    );
+    assert!(
+        !b_pure.flag_recipes.is_empty() || b_pure.code.contains(&0xf818_0209),
+        "InlinedRet::Unchecked(needs_pop=false) must NOT shift w_span[RSP] by +8 onto `[rsp]`, got {:08x?}",
+        b_pure.code
+    );
+}

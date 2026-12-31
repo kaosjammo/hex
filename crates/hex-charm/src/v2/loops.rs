@@ -118,35 +118,6 @@ fn match_or_acc(i: &I, tmp_reg: u8) -> Option<(u8, u8)> {
     Some((r0.full_register().number() as u8, w as u8))
 }
 
-fn writes_mem_op(i: &I) -> bool {
-    if matches!(
-        i.mnemonic(),
-        Maskmovq | Maskmovdqu | Vmaskmovdqu | Movdir64b | Enqcmd | Enqcmds
-    ) {
-        return true;
-    }
-    if matches!(
-        i.mnemonic(),
-        Nop | Lea
-            | Cmp
-            | Test
-            | Bt
-            | Prefetch
-            | Prefetchw
-            | Prefetchwt1
-            | Prefetchnta
-            | Prefetcht0
-            | Prefetcht1
-            | Prefetcht2
-    ) {
-        return false;
-    }
-    i.is_stack_instruction()
-        || i.is_string_instruction()
-        || i.op0_kind() == OpKind::Memory
-        || (matches!(i.mnemonic(), Xchg | Xadd) && i.op1_kind() == OpKind::Memory)
-}
-
 /// Analyze whether trace `t` contains a provably-private preheader feeding the exact
 /// 7-instruction bit-set reduction loop (`movzx ecx, byte [ptr]; mov tmp, 1; shl tmp, cl;
 /// {inc ptr, or acc, tmp}; cmp ptr, lim; jne head`).
@@ -195,8 +166,8 @@ pub(super) fn analyze_priv_stack_fold(
             if t.unsupported == Some(im.ip())
                 || t.leaf_entry_push[m].is_some()
                 || t.inlined_ret[m].is_some()
-                || spec_fp_in_win[m]
-                || spec_fp_start[m].is_some()
+                || spec_fp_in_win.get(m).copied().unwrap_or(false)
+                || spec_fp_start.get(m).copied().flatten().is_some()
                 || im.has_lock_prefix()
                 || (m > head && unique_pred[m] != Some(((m - 1) as u16, false)))
                 || (m < tail
@@ -331,7 +302,7 @@ pub(super) fn analyze_priv_stack_fold(
         let mut lim_bad = false;
         for p in (block_start..head).rev() {
             let ip = &t.insns[p];
-            if liveness::clobbers_gpr(ip, hex_state::RSP as u8) {
+            if t.meta[p].clobbers_gpr(hex_state::RSP as u8) {
                 break;
             }
             let match_rsp_lea = |reg: u8| -> Option<i64> {
@@ -352,14 +323,14 @@ pub(super) fn analyze_priv_stack_fold(
             if ptr_lea.is_none() && !ptr_bad {
                 if let Some(d) = match_rsp_lea(ptr_reg) {
                     ptr_lea = Some((p, d));
-                } else if liveness::clobbers_gpr(ip, ptr_reg) {
+                } else if t.meta[p].clobbers_gpr(ptr_reg) {
                     ptr_bad = true;
                 }
             }
             if lim_lea.is_none() && !lim_bad {
                 if let Some(d) = match_rsp_lea(lim_reg) {
                     lim_lea = Some((p, d));
-                } else if liveness::clobbers_gpr(ip, lim_reg) {
+                } else if t.meta[p].clobbers_gpr(lim_reg) {
                     lim_bad = true;
                 }
             }
@@ -382,10 +353,10 @@ pub(super) fn analyze_priv_stack_fold(
         let mut mem_ok = true;
         for p in (block_start..head).rev() {
             let ip = &t.insns[p];
-            if liveness::clobbers_gpr(ip, hex_state::RSP as u8) {
+            if t.meta[p].clobbers_gpr(hex_state::RSP as u8) {
                 break;
             }
-            if !writes_mem_op(ip) {
+            if !t.meta[p].writes_mem() {
                 continue;
             }
             // Refuse any opaque/non-RSP store that could alias `[rsp + lo .. rsp + hi)`.
@@ -462,15 +433,16 @@ pub(super) fn analyze_priv_stack_fold(
                 let mut clean_tail = true;
                 for p in pre_start..head {
                     let ip = &t.insns[p];
-                    if liveness::clobbers_gpr(ip, hex_state::RSP as u8)
+                    let mp = t.meta[p];
+                    if mp.clobbers_gpr(hex_state::RSP as u8)
                         || ip.has_lock_prefix()
-                        || ip.is_stack_instruction()
-                        || ip.is_string_instruction()
+                        || mp.is_stack()
+                        || mp.is_string()
                     {
                         clean_tail = false;
                         break;
                     }
-                    if writes_mem_op(ip) {
+                    if mp.writes_mem() {
                         let ok_rsp = ip.op0_kind() == OpKind::Memory
                             && ip.segment_prefix() == Register::None
                             && ip.memory_base() == Register::RSP
@@ -523,20 +495,21 @@ pub(super) fn analyze_priv_stack_fold(
                         rbp_off = rbp_off.and_then(|o| o.checked_add(n));
                         continue;
                     }
-                    if liveness::clobbers_gpr(ip, hex_state::RBP as u8) {
+                    let mp = t.meta[p];
+                    if mp.clobbers_gpr(hex_state::RBP as u8) {
                         rbp_off = None;
                     }
                     if let Some((_, fsz)) = frame {
-                        if liveness::clobbers_gpr(ip, hex_state::RSP as u8)
+                        if mp.clobbers_gpr(hex_state::RSP as u8)
                             || ip.has_lock_prefix()
-                            || ip.is_stack_instruction()
-                            || ip.is_string_instruction()
+                            || mp.is_stack()
+                            || mp.is_string()
                         {
                             frame = None;
                             rbp_off = None;
                             continue;
                         }
-                        if writes_mem_op(ip) {
+                        if mp.writes_mem() {
                             let sz = ip.memory_size().size() as i64;
                             let eff_d = if ip.op0_kind() == OpKind::Memory
                                 && ip.segment_prefix() == Register::None
@@ -562,7 +535,7 @@ pub(super) fn analyze_priv_stack_fold(
                                 frame = None;
                             }
                         }
-                    } else if liveness::clobbers_gpr(ip, hex_state::RSP as u8) {
+                    } else if mp.clobbers_gpr(hex_state::RSP as u8) {
                         rbp_off = None;
                     }
                 }
@@ -884,8 +857,8 @@ pub(super) fn analyze_strip_mine_loop(
             let im = &t.insns[m];
             if t.leaf_entry_push[m].is_some()
                 || t.inlined_ret[m].is_some()
-                || spec_fp_in_win[m]
-                || spec_fp_start[m].is_some()
+                || spec_fp_in_win.get(m).copied().unwrap_or(false)
+                || spec_fp_start.get(m).copied().flatten().is_some()
                 || im.has_lock_prefix()
                 || (m > head
                     && (publish_alt[m] || unique_pred[m] != Some(((m - 1) as u16, false))))
@@ -922,7 +895,7 @@ pub(super) fn analyze_strip_mine_loop(
                     continue;
                 }
                 // `bound` must be loop-invariant across `head..(tail - 1)`.
-                if (head..(tail - 1)).any(|m| liveness::clobbers_gpr(&t.insns[m], lr)) {
+                if (head..(tail - 1)).any(|m| t.meta[m].clobbers_gpr(lr)) {
                     continue;
                 }
                 SmBound::Reg(lr)
@@ -979,14 +952,7 @@ pub(super) fn analyze_strip_mine_loop(
             if im.mnemonic() == Nop {
                 continue;
             }
-            let mut touches_ptr = false;
-            for r in 0..16u8 {
-                if (ptr_mask & (1u16 << r)) != 0 && liveness::clobbers_gpr(im, r) {
-                    touches_ptr = true;
-                    break;
-                }
-            }
-            if !touches_ptr {
+            if (ptr_mask & t.meta[m].gpr_write) == 0 {
                 continue;
             }
             let Some((r, rw, st)) = match_iv_step(im) else {

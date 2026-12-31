@@ -4,7 +4,366 @@ use crate::CharmConfig;
 use crate::liveness::SmallArr;
 use alloc::vec::Vec;
 use hex_spell::arm64::Asm;
-use iced_x86::{Decoder, DecoderOptions, Instruction as I, Mnemonic::*};
+use iced_x86::{Decoder, DecoderOptions, Instruction as I, Mnemonic::*, OpKind};
+
+pub(crate) const META_MAY_FAULT: u8 = 1 << 0;
+pub(crate) const META_WRITES_MEM: u8 = 1 << 1;
+pub(crate) const META_READS_MEM: u8 = 1 << 2;
+pub(crate) const META_IS_BRANCH: u8 = 1 << 3;
+pub(crate) const META_IS_CALL: u8 = 1 << 4;
+pub(crate) const META_IS_STACK: u8 = 1 << 5;
+pub(crate) const META_IS_STRING: u8 = 1 << 6;
+pub(crate) const META_HAS_MEM_OP: u8 = 1 << 7;
+
+/// Precomputed per-instruction metadata computed once during `Trace` decode.
+/// Eliminates repeated `iced_x86::Instruction` operand / `rflags_*` / `clobbers_gpr` scans
+/// across `analyse_v2`, `compile_trace_into_scratch`, and loop passes.
+#[derive(Copy, Clone, Default, Debug, PartialEq, Eq)]
+pub(crate) struct InsnMeta {
+    /// Bitmask of GPRs (0..15) written or implicitly clobbered (exact parity with `clobbers_gpr`).
+    pub gpr_write: u16,
+    /// Bitmask of GPRs (0..15) read (explicit register operands, mem base/index, implicit stack/string).
+    pub gpr_read: u16,
+    /// Bitmask of XMM/YMM regs (0..15) written.
+    pub xmm_write: u16,
+    /// Bitmask of XMM/YMM regs (0..15) read.
+    pub xmm_read: u16,
+    /// Arithmetic flags written (`liveness::writes(i) & ALL`).
+    pub flags_write: u16,
+    /// Arithmetic flags killed (`liveness::kills(i) & ALL`).
+    pub flags_kill: u16,
+    /// Arithmetic flags read (`i.rflags_read() & ALL`).
+    pub flags_read: u16,
+    /// Packed boolean flags (`META_*`).
+    pub bits: u8,
+}
+
+impl InsnMeta {
+    #[inline(always)]
+    pub(crate) fn compute(i: &I) -> (Self, bool, bool, bool) {
+        let m = i.mnemonic();
+        let op_cnt = i.op_count();
+        let is_stack = i.is_stack_instruction();
+        let is_string = i.is_string_instruction();
+        let is_call = m == Call;
+        let is_branch = i.is_jmp_short_or_near() || conditional(i);
+
+        let mut gpr_write = 0u16;
+        let mut gpr_read = 0u16;
+        let mut xmm_write = 0u16;
+        let mut xmm_read = 0u16;
+        let mut has_mem_op = false;
+        let mut is_xmm_op = matches!(
+            m,
+            Vzeroall
+                | Vzeroupper
+                | Fxsave
+                | Fxsave64
+                | Fxrstor
+                | Fxrstor64
+                | Xsave
+                | Xsave64
+                | Xsaveopt
+                | Xsaveopt64
+                | Xsavec
+                | Xsavec64
+                | Xrstor
+                | Xrstor64
+                | Ldmxcsr
+                | Vldmxcsr
+                | Stmxcsr
+                | Vstmxcsr
+        );
+        let is_aes = matches!(
+            m,
+            Aesenc | Aesenclast | Aesdec | Aesdeclast | Aesimc | Aeskeygenassist
+        );
+
+        let op0_kind = if op_cnt > 0 { i.op0_kind() } else { OpKind::NearBranch64 };
+        if op_cnt > 0 {
+            if op0_kind == OpKind::Register {
+                let r0 = i.op0_register();
+                if r0.is_gpr() {
+                    let bit = 1u16 << r0.full_register().number();
+                    if matches!(m, Cmp | Test | Bt) {
+                        gpr_read |= bit;
+                    } else {
+                        gpr_write |= bit;
+                        if !matches!(
+                            m,
+                            Mov | Movzx | Movsx | Movsxd | Lea | Pop | Seto | Setno | Setb
+                                | Setae | Sete | Setne | Setbe | Seta | Sets | Setns | Setp
+                                | Setnp | Setl | Setge | Setle | Setg | Tzcnt | Lzcnt | Popcnt
+                                | Bsf | Bsr | Mulx
+                        ) {
+                            gpr_read |= bit;
+                        }
+                    }
+                } else if r0.is_xmm() || r0.is_ymm() {
+                    is_xmm_op = true;
+                    let n = r0.number();
+                    if n < 16 {
+                        let bit = 1u16 << n;
+                        if matches!(m, Ucomiss | Ucomisd | Comiss | Comisd | Vucomiss | Vucomisd | Vcomiss | Vcomisd | Ptest | Vptest | Vtestps | Vtestpd) {
+                            xmm_read |= bit;
+                        } else {
+                            xmm_write |= bit;
+                            if op_cnt < 3
+                                && !matches!(
+                                    m,
+                                    Movaps | Movapd | Movups | Movupd | Movdqa | Movdqu | Movd
+                                        | Movq | Movss | Movsd | Pshufd | Pshufhw | Pshuflw
+                                        | Cvtsi2ss | Cvtsi2sd | Cvtss2sd | Cvtsd2ss | Cvtpd2ps
+                                        | Cvtps2pd | Cvtdq2ps | Cvtdq2pd | Cvtps2dq | Cvttps2dq
+                                        | Cvtpd2dq | Cvttpd2dq | Movsldup | Movshdup | Movddup
+                                )
+                            {
+                                xmm_read |= bit;
+                            }
+                        }
+                    }
+                }
+            } else if op0_kind == OpKind::Memory {
+                has_mem_op = true;
+            }
+            for op in 1..op_cnt {
+                match i.op_kind(op) {
+                    OpKind::Register => {
+                        let r = i.op_register(op);
+                        if r.is_gpr() {
+                            let bit = 1u16 << r.full_register().number();
+                            gpr_read |= bit;
+                            if op == 1 && matches!(m, Xchg | Xadd | Mulx) {
+                                gpr_write |= bit;
+                            }
+                        } else if r.is_xmm() || r.is_ymm() {
+                            is_xmm_op = true;
+                            let n = r.number();
+                            if n < 16 {
+                                xmm_read |= 1u16 << n;
+                            }
+                        }
+                    }
+                    OpKind::Memory => {
+                        has_mem_op = true;
+                    }
+                    _ => {}
+                }
+            }
+        }
+        if has_mem_op {
+            if i.memory_base().is_gpr() {
+                gpr_read |= 1u16 << i.memory_base().full_register().number();
+            }
+            if i.memory_index().is_gpr() {
+                gpr_read |= 1u16 << i.memory_index().full_register().number();
+            }
+        }
+        if is_stack {
+            gpr_write |= 1u16 << hex_state::RSP;
+            gpr_read |= 1u16 << hex_state::RSP;
+        }
+        if is_string {
+            let sbits = (1u16 << hex_state::RSI)
+                | (1u16 << hex_state::RDI)
+                | (1u16 << hex_state::RCX);
+            gpr_write |= sbits;
+            gpr_read |= sbits;
+        }
+        match m {
+            Leave => {
+                gpr_write |= (1u16 << hex_state::RSP) | (1u16 << hex_state::RBP);
+                gpr_read |= 1u16 << hex_state::RBP;
+            }
+            Cbw | Cwde | Cdqe | Cmpxchg | Lahf | Xlatb => {
+                gpr_write |= 1u16 << hex_state::RAX;
+                gpr_read |= 1u16 << hex_state::RAX;
+            }
+            Cwd | Cdq | Cqo => {
+                gpr_write |= 1u16 << hex_state::RDX;
+                gpr_read |= 1u16 << hex_state::RAX;
+            }
+            Mul | Imul if op_cnt == 1 => {
+                gpr_write |= (1u16 << hex_state::RAX) | (1u16 << hex_state::RDX);
+                gpr_read |= 1u16 << hex_state::RAX;
+            }
+            Div | Idiv => {
+                let b = (1u16 << hex_state::RAX) | (1u16 << hex_state::RDX);
+                gpr_write |= b;
+                gpr_read |= b;
+            }
+            Rdtsc => {
+                gpr_write |= (1u16 << hex_state::RAX) | (1u16 << hex_state::RDX);
+            }
+            Xgetbv => {
+                gpr_write |= (1u16 << hex_state::RAX) | (1u16 << hex_state::RDX);
+                gpr_read |= 1u16 << hex_state::RCX;
+            }
+            Cmpxchg8b | Cmpxchg16b => {
+                gpr_write |= (1u16 << hex_state::RAX) | (1u16 << hex_state::RDX);
+                gpr_read |= (1u16 << hex_state::RAX)
+                    | (1u16 << hex_state::RBX)
+                    | (1u16 << hex_state::RCX)
+                    | (1u16 << hex_state::RDX);
+            }
+            Rdtscp => {
+                gpr_write |= (1u16 << hex_state::RAX)
+                    | (1u16 << hex_state::RDX)
+                    | (1u16 << hex_state::RCX);
+            }
+            Cpuid => {
+                gpr_write |= (1u16 << hex_state::RAX)
+                    | (1u16 << hex_state::RBX)
+                    | (1u16 << hex_state::RCX)
+                    | (1u16 << hex_state::RDX);
+                gpr_read |= (1u16 << hex_state::RAX) | (1u16 << hex_state::RCX);
+            }
+            Mulx => {
+                gpr_read |= 1u16 << hex_state::RDX;
+            }
+            Pcmpestri | Vpcmpestri => {
+                gpr_write |= 1u16 << hex_state::RCX;
+                gpr_read |= (1u16 << hex_state::RAX) | (1u16 << hex_state::RDX);
+            }
+            Pcmpistri | Vpcmpistri => {
+                gpr_write |= 1u16 << hex_state::RCX;
+            }
+            Loop | Loope | Loopne => {
+                gpr_write |= 1u16 << hex_state::RCX;
+                gpr_read |= 1u16 << hex_state::RCX;
+            }
+            _ => {}
+        }
+
+        let flags_write = crate::liveness::writes(i) as u16;
+        let flags_kill = if flags_write != 0 {
+            crate::liveness::kills(i) as u16
+        } else {
+            0
+        };
+        let flags_read = match m {
+            Mov | Movzx | Movsx | Movsxd | Lea | Push | Pop | Leave | Nop | Fnop | Endbr64
+            | Endbr32 | Call | Ret | Jmp | Add | Sub | Cmp | Neg | And | Or | Xor | Test | Inc
+            | Dec | Not | Bswap | Movss | Movsd | Movups | Movupd | Movaps | Movapd | Movdqu
+            | Movdqa | Movd | Movq | Pxor | Xorps | Xorpd | Por | Orps | Orpd | Pand | Andps
+            | Andpd | Paddb | Paddw | Paddd | Paddq | Psubb | Psubw | Psubd | Psubq | Pshufd
+            | Addss | Addsd | Subss | Subsd | Mulss | Mulsd | Divss | Divsd | Cvtsi2ss
+            | Cvtsi2sd | Cvtss2sd | Cvtsd2ss | Cvtss2si | Cvtsd2si | Cvttss2si | Cvttsd2si
+            | Pause | Prefetcht0 | Prefetcht1 | Prefetcht2 | Prefetchnta | Prefetchw => 0,
+            _ => (i.rflags_read() & crate::liveness::ALL) as u16,
+        };
+
+        let may_fault =
+            is_stack || is_string || matches!(m, Div | Idiv) || (m != Lea && has_mem_op);
+        let writes_mem = matches!(
+            m,
+            Maskmovq | Maskmovdqu | Vmaskmovdqu | Movdir64b | Enqcmd | Enqcmds
+        ) || (!matches!(
+            m,
+            Nop | Lea
+                | Cmp
+                | Test
+                | Bt
+                | Prefetch
+                | Prefetchw
+                | Prefetchwt1
+                | Prefetchnta
+                | Prefetcht0
+                | Prefetcht1
+                | Prefetcht2
+        ) && (is_stack
+            || is_string
+            || op0_kind == OpKind::Memory
+            || (matches!(m, Xchg | Xadd) && op_cnt > 1 && i.op1_kind() == OpKind::Memory)));
+        let reads_mem = has_mem_op
+            && !matches!(
+                m,
+                Nop | Lea
+                    | Prefetch
+                    | Prefetchw
+                    | Prefetchwt1
+                    | Prefetchnta
+                    | Prefetcht0
+                    | Prefetcht1
+                    | Prefetcht2
+            )
+            && (op0_kind != OpKind::Memory
+                || !matches!(
+                    m,
+                    Mov | Movaps | Movapd | Movups | Movupd | Movdqa | Movdqu | Movss | Movsd
+                        | Movntps | Movntpd | Movntdq | Movnti | Seto | Setno | Setb | Setae
+                        | Sete | Setne | Setbe | Seta | Sets | Setns | Setp | Setnp | Setl
+                        | Setge | Setle | Setg
+                ));
+
+        let mut bits = 0u8;
+        if may_fault {
+            bits |= META_MAY_FAULT;
+        }
+        if writes_mem {
+            bits |= META_WRITES_MEM;
+        }
+        if reads_mem {
+            bits |= META_READS_MEM;
+        }
+        if is_branch {
+            bits |= META_IS_BRANCH;
+        }
+        if is_call {
+            bits |= META_IS_CALL;
+        }
+        if is_stack {
+            bits |= META_IS_STACK;
+        }
+        if is_string {
+            bits |= META_IS_STRING;
+        }
+        if has_mem_op {
+            bits |= META_HAS_MEM_OP;
+        }
+        let is_ip_rel = has_mem_op && i.is_ip_rel_memory_operand();
+        (
+            Self {
+                gpr_write,
+                gpr_read,
+                xmm_write,
+                xmm_read,
+                flags_write,
+                flags_kill,
+                flags_read,
+                bits,
+            },
+            is_xmm_op,
+            is_aes,
+            is_ip_rel,
+        )
+    }
+
+    #[inline(always)]
+    pub(crate) fn clobbers_gpr(self, reg: u8) -> bool {
+        (self.gpr_write & (1u16 << reg)) != 0
+    }
+    #[inline(always)]
+    pub(crate) fn may_fault(self) -> bool {
+        (self.bits & META_MAY_FAULT) != 0
+    }
+    #[inline(always)]
+    pub(crate) fn writes_mem(self) -> bool {
+        (self.bits & META_WRITES_MEM) != 0
+    }
+    #[inline(always)]
+    pub(crate) fn is_stack(self) -> bool {
+        (self.bits & META_IS_STACK) != 0
+    }
+    #[inline(always)]
+    pub(crate) fn is_string(self) -> bool {
+        (self.bits & META_IS_STRING) != 0
+    }
+    #[inline(always)]
+    pub(crate) fn has_mem_op(self) -> bool {
+        (self.bits & META_HAS_MEM_OP) != 0
+    }
+}
 
 /// Compact stack-backed growable list (zero heap alloc for `<= N` elements).
 pub(crate) struct StackVec<T: Copy, const N: usize> {
@@ -212,6 +571,14 @@ pub(crate) struct Trace {
     pub has_ro_call: bool,
     /// True if the region has zero internal branch targets and every fall-through is sequential.
     pub is_linear: bool,
+    /// Precomputed per-instruction bitmask metadata (1:1 with `insns`).
+    pub meta: Vec<InsnMeta>,
+    /// True if any instruction touches XMM/YMM registers or MXCSR/XSTATE.
+    pub has_xmm: bool,
+    /// True if any instruction is an AES-NI instruction.
+    pub has_aes: bool,
+    /// True if any instruction has a RIP-relative memory operand.
+    pub has_ip_rel_mem: bool,
 }
 
 impl Trace {
@@ -239,6 +606,7 @@ impl Trace {
     pub(crate) fn clear(&mut self) {
         self.insns.clear();
         self.x87_ops.clear();
+        self.meta.clear();
         self.unsupported = None;
         self.written = 0;
         self.blocks = 0;
@@ -253,6 +621,26 @@ impl Trace {
         self.has_flag_writer = false;
         self.has_ro_call = false;
         self.is_linear = false;
+        self.has_xmm = false;
+        self.has_aes = false;
+        self.has_ip_rel_mem = false;
+    }
+    pub(crate) fn populate_meta(&mut self) {
+        self.meta.clear();
+        self.meta.reserve(self.insns.len());
+        let mut any_xmm = false;
+        let mut any_aes = false;
+        let mut any_ip_rel = false;
+        for i in &self.insns {
+            let (m, is_xmm, is_aes, is_ip_rel) = InsnMeta::compute(i);
+            any_xmm |= is_xmm;
+            any_aes |= is_aes;
+            any_ip_rel |= is_ip_rel;
+            self.meta.push(m);
+        }
+        self.has_xmm = any_xmm;
+        self.has_aes = any_aes;
+        self.has_ip_rel_mem = any_ip_rel;
     }
     pub(crate) fn trim_if_oversized(&mut self) {
         fn trim_vec<T>(v: &mut Vec<T>, max_cap: usize, target: usize) {
@@ -263,6 +651,7 @@ impl Trace {
         }
         trim_vec(&mut self.insns, 256, 128);
         trim_vec(&mut self.x87_ops, 256, 128);
+        trim_vec(&mut self.meta, 256, 128);
         self.labels.trim_if_oversized();
         trim_vec(&mut self.target_idx, 256, 128);
         trim_vec(&mut self.fall_idx, 256, 128);
@@ -1036,6 +1425,7 @@ impl Trace {
                 };
             }
         }
+        self.populate_meta();
     }
 
     /// Multi-block CFG region decoder for RUNE v2 with small read-only leaf CALL inlining
@@ -1567,6 +1957,7 @@ impl Trace {
             }
         }
         trace.is_linear = linear;
+        trace.populate_meta();
     }
 
     /// Peek up to 10 straight-line instructions at each direct external exit target
