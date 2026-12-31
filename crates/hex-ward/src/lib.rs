@@ -2605,6 +2605,12 @@ unsafe fn publish_inner(
             (0, pad_gates)
         };
     let alt_specs = &alt_specs_stack[..alt_specs_len];
+    for &(alt_rip, _, _) in alt_specs {
+        debug_assert!(
+            unique_pages.contains(&(alt_rip >> 12)),
+            "alt entry RIP {alt_rip:#x} page missing from primary unique_pages"
+        );
+    }
     let encoded_ranges = EncodedRanges::encode(
         ranges,
         (entry.guest_rip, entry.guest_len),

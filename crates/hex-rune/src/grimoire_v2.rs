@@ -665,6 +665,88 @@ pub fn mark_dirty_range(addr: usize, len: usize) {
     }
 }
 
+#[cfg(any(test, target_arch = "arm64ec"))]
+struct SpinLock<T> {
+    locked: AtomicBool,
+    data: core::cell::UnsafeCell<T>,
+}
+#[cfg(any(test, target_arch = "arm64ec"))]
+unsafe impl<T: Send> Sync for SpinLock<T> {}
+#[cfg(any(test, target_arch = "arm64ec"))]
+impl<T> SpinLock<T> {
+    const fn new(v: T) -> Self {
+        Self {
+            locked: AtomicBool::new(false),
+            data: core::cell::UnsafeCell::new(v),
+        }
+    }
+    fn lock(&self) -> SpinGuard<'_, T> {
+        while self
+            .locked
+            .compare_exchange_weak(false, true, Ordering::Acquire, Ordering::Relaxed)
+            .is_err()
+        {
+            core::hint::spin_loop();
+        }
+        SpinGuard(self)
+    }
+    fn try_lock(&self) -> Option<SpinGuard<'_, T>> {
+        self.locked
+            .compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed)
+            .ok()
+            .map(|_| SpinGuard(self))
+    }
+}
+#[cfg(any(test, target_arch = "arm64ec"))]
+struct SpinGuard<'a, T>(&'a SpinLock<T>);
+#[cfg(any(test, target_arch = "arm64ec"))]
+impl<T> core::ops::Deref for SpinGuard<'_, T> {
+    type Target = T;
+    fn deref(&self) -> &T {
+        unsafe { &*self.0.data.get() }
+    }
+}
+#[cfg(any(test, target_arch = "arm64ec"))]
+impl<T> core::ops::DerefMut for SpinGuard<'_, T> {
+    fn deref_mut(&mut self) -> &mut T {
+        unsafe { &mut *self.0.data.get() }
+    }
+}
+#[cfg(any(test, target_arch = "arm64ec"))]
+impl<T> Drop for SpinGuard<'_, T> {
+    fn drop(&mut self) {
+        self.0.locked.store(false, Ordering::Release);
+    }
+}
+
+// Non-blocking release protocol used by `maybe_release_view()`: Wine can re-enter
+// `NotifyMemoryFree -> maybe_release_view()` synchronously on the same thread that
+// holds `STREAM` or `REC`, so every lock acquisition must use `try_lock()` and all
+// heap drops must occur outside both locks.
+#[cfg(any(test, target_arch = "arm64ec"))]
+fn try_close_view_nonblocking<S, R, D>(
+    view_closing: &AtomicBool,
+    stream: &SpinLock<Option<S>>,
+    rec: &SpinLock<R>,
+    trim_rec: impl FnOnce(&mut R) -> D,
+) -> bool {
+    let Some(mut guard) = stream.try_lock() else {
+        return false;
+    };
+    if view_closing
+        .compare_exchange(false, true, Ordering::SeqCst, Ordering::Relaxed)
+        .is_err()
+    {
+        return false;
+    }
+    let old_stream = guard.take();
+    drop(guard);
+    drop(old_stream);
+    let dropped_rec = rec.try_lock().map(|mut r| trim_rec(&mut r));
+    drop(dropped_rec);
+    true
+}
+
 #[cfg(target_arch = "arm64ec")]
 mod runtime_cache {
     use super::*;
@@ -674,55 +756,7 @@ mod runtime_cache {
         runtime::{log, peb},
     };
     use alloc::format;
-    use core::cell::UnsafeCell;
     use core::sync::atomic::Ordering::*;
-
-    struct SpinLock<T> {
-        locked: AtomicBool,
-        data: UnsafeCell<T>,
-    }
-    unsafe impl<T: Send> Sync for SpinLock<T> {}
-    impl<T> SpinLock<T> {
-        const fn new(v: T) -> Self {
-            Self {
-                locked: AtomicBool::new(false),
-                data: UnsafeCell::new(v),
-            }
-        }
-        fn lock(&self) -> SpinGuard<'_, T> {
-            while self
-                .locked
-                .compare_exchange_weak(false, true, Acquire, Relaxed)
-                .is_err()
-            {
-                core::hint::spin_loop();
-            }
-            SpinGuard(self)
-        }
-        fn try_lock(&self) -> Option<SpinGuard<'_, T>> {
-            self.locked
-                .compare_exchange(false, true, Acquire, Relaxed)
-                .ok()
-                .map(|_| SpinGuard(self))
-        }
-    }
-    struct SpinGuard<'a, T>(&'a SpinLock<T>);
-    impl<T> core::ops::Deref for SpinGuard<'_, T> {
-        type Target = T;
-        fn deref(&self) -> &T {
-            unsafe { &*self.0.data.get() }
-        }
-    }
-    impl<T> core::ops::DerefMut for SpinGuard<'_, T> {
-        fn deref_mut(&mut self) -> &mut T {
-            unsafe { &mut *self.0.data.get() }
-        }
-    }
-    impl<T> Drop for SpinGuard<'_, T> {
-        fn drop(&mut self) {
-            self.0.locked.store(false, Release);
-        }
-    }
 
     #[repr(C)]
     struct Unicode {
@@ -1264,6 +1298,7 @@ mod runtime_cache {
             return None;
         }
         let mut closed_now = false;
+        let mut old_stream = None;
         let res = {
             let mut guard = STREAM.lock();
             if let Some(s) = guard.as_mut() {
@@ -1274,7 +1309,7 @@ mod runtime_cache {
                     let total = ENTRY_COUNT.load(Relaxed);
                     if total >= 500 && hits * 100 >= total * 98 {
                         VIEW_CLOSING.store(true, Release);
-                        *guard = None;
+                        old_stream = guard.take();
                         closed_now = true;
                     }
                 }
@@ -1283,6 +1318,7 @@ mod runtime_cache {
                 None
             }
         };
+        drop(old_stream);
         if closed_now {
             trim_recorder_after_close();
         }
@@ -1299,8 +1335,9 @@ mod runtime_cache {
         Some(res)
     }
 
-    fn trim_recorder_after_close() {
-        let mut rec = REC.lock();
+    fn trim_recorder_locked(rec: &mut RecordState) -> (Vec<u8>, Option<Vec<(u32, u32, u32)>>) {
+        let mut old_buf = Vec::new();
+        let mut old_records = None;
         if !rec.buf.is_empty() && !rec.spill_failed {
             if rec.spill_file.is_none() {
                 rec.spill_file = open_spill_file(&rec.nt_path);
@@ -1311,15 +1348,25 @@ mod runtime_cache {
             if let Some(ref f) = rec.spill_file {
                 if write_exact_at(f.0, rec.spilled_bytes as usize, &rec.buf) {
                     rec.spilled_bytes = rec.spilled_bytes.saturating_add(rec.buf.len() as u64);
-                    rec.buf = Vec::new();
+                    old_buf = core::mem::take(&mut rec.buf);
                 } else {
                     rec.spill_failed = true;
                 }
             }
         } else if rec.buf.is_empty() && rec.buf.capacity() > 0 {
-            rec.buf = Vec::new();
+            old_buf = core::mem::take(&mut rec.buf);
         }
-        rec.records.shrink_to_fit();
+        if rec.records.capacity() > rec.records.len() {
+            let mut shrunk = Vec::with_capacity(rec.records.len());
+            shrunk.extend_from_slice(&rec.records);
+            old_records = Some(core::mem::replace(&mut rec.records, shrunk));
+        }
+        (old_buf, old_records)
+    }
+
+    fn trim_recorder_after_close() {
+        let dropped = REC.try_lock().map(|mut rec| trim_recorder_locked(&mut rec));
+        drop(dropped);
     }
 
     /// Release the streamed `.grim` reader (~320 KiB dir+window) and spill/shrink
@@ -1354,15 +1401,7 @@ mod runtime_cache {
             drop(old_tmp);
             return;
         }
-        if VIEW_CLOSING
-            .compare_exchange(false, true, SeqCst, Relaxed)
-            .is_err()
-        {
-            return;
-        }
-        let old_stream = STREAM.lock().take();
-        drop(old_stream);
-        trim_recorder_after_close();
+        let _ = try_close_view_nonblocking(&VIEW_CLOSING, &STREAM, &REC, trim_recorder_locked);
     }
 
     pub fn record_trace(
@@ -2060,5 +2099,91 @@ mod tests {
                 "must reject treg={bad_reg}"
             );
         }
+    }
+
+    #[test]
+    fn reentrant_maybe_release_view_never_deadlocks_or_drops_under_lock() {
+        struct AssertUnlockedOnDrop {
+            lock_flag: &'static AtomicBool,
+            dropped: &'static AtomicBool,
+        }
+        impl Drop for AssertUnlockedOnDrop {
+            fn drop(&mut self) {
+                assert!(
+                    !self.lock_flag.load(Ordering::Acquire),
+                    "buffer dropped while holding SpinLock"
+                );
+                self.dropped.store(true, Ordering::Release);
+            }
+        }
+
+        static STREAM_1: SpinLock<Option<AssertUnlockedOnDrop>> = SpinLock::new(None);
+        static REC_1: SpinLock<Option<AssertUnlockedOnDrop>> = SpinLock::new(None);
+        static STREAM_DROPPED_1: AtomicBool = AtomicBool::new(false);
+        static REC_DROPPED_1: AtomicBool = AtomicBool::new(false);
+
+        // Case 1: STREAM already held on current thread (re-entrant NotifyMemoryFree during lookup).
+        let view_closing = AtomicBool::new(false);
+        *STREAM_1.lock() = Some(AssertUnlockedOnDrop {
+            lock_flag: &STREAM_1.locked,
+            dropped: &STREAM_DROPPED_1,
+        });
+        *REC_1.lock() = Some(AssertUnlockedOnDrop {
+            lock_flag: &REC_1.locked,
+            dropped: &REC_DROPPED_1,
+        });
+        {
+            let _held = STREAM_1.lock();
+            assert!(!try_close_view_nonblocking(
+                &view_closing,
+                &STREAM_1,
+                &REC_1,
+                |r| r.take()
+            ));
+            assert!(!view_closing.load(Ordering::Acquire));
+            assert!(!STREAM_DROPPED_1.load(Ordering::Acquire));
+            assert!(!REC_DROPPED_1.load(Ordering::Acquire));
+        }
+
+        // Case 2: REC already held on current thread -> STREAM closes & drops outside lock, REC skipped.
+        {
+            let _held_rec = REC_1.lock();
+            assert!(try_close_view_nonblocking(
+                &view_closing,
+                &STREAM_1,
+                &REC_1,
+                |r| r.take()
+            ));
+            assert!(view_closing.load(Ordering::Acquire));
+            assert!(STREAM_DROPPED_1.load(Ordering::Acquire));
+            assert!(!REC_DROPPED_1.load(Ordering::Acquire));
+        }
+        assert!(STREAM_1.lock().is_none());
+        let leftover = REC_1.lock().take();
+        drop(leftover);
+
+        // Case 3: Both unlocked -> both STREAM and REC extracted & dropped strictly outside locks.
+        static STREAM_2: SpinLock<Option<AssertUnlockedOnDrop>> = SpinLock::new(None);
+        static REC_2: SpinLock<Option<AssertUnlockedOnDrop>> = SpinLock::new(None);
+        static STREAM_DROPPED_2: AtomicBool = AtomicBool::new(false);
+        static REC_DROPPED_2: AtomicBool = AtomicBool::new(false);
+        let view_closing2 = AtomicBool::new(false);
+        *STREAM_2.lock() = Some(AssertUnlockedOnDrop {
+            lock_flag: &STREAM_2.locked,
+            dropped: &STREAM_DROPPED_2,
+        });
+        *REC_2.lock() = Some(AssertUnlockedOnDrop {
+            lock_flag: &REC_2.locked,
+            dropped: &REC_DROPPED_2,
+        });
+        assert!(try_close_view_nonblocking(
+            &view_closing2,
+            &STREAM_2,
+            &REC_2,
+            |r| r.take()
+        ));
+        assert!(view_closing2.load(Ordering::Acquire));
+        assert!(STREAM_DROPPED_2.load(Ordering::Acquire));
+        assert!(REC_DROPPED_2.load(Ordering::Acquire));
     }
 }
