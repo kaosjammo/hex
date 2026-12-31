@@ -3922,3 +3922,142 @@ fn v2_wave9_review_regression_guards() {
         b_pure.code
     );
 }
+
+#[test]
+fn v2_unified_v040_cross_branch_soundness_guards() {
+    let strict_cfg = CharmConfig {
+        strict_fp_nan: true,
+        single_thread: true,
+        ..CharmConfig::default()
+    };
+    let compile_with = |cfg: CharmConfig, base: u64, code: &[u8], ro: bool| {
+        v2::compile_trace_dedup(
+            base,
+            cfg,
+            true,
+            |va, out| {
+                if va >= base && va < base + code.len() as u64 {
+                    let off = (va - base) as usize;
+                    let n = (code.len() - off).min(out.len());
+                    out[..n].copy_from_slice(&code[off..off + n]);
+                    n
+                } else {
+                    0
+                }
+            },
+            |_| false,
+            move |_| ro,
+            |_| false,
+            |_| false,
+        )
+    };
+
+    // 1. Register-only waiting x87 (`fwait`) and MMX (`paddd mm0, mm1`) can raise #MF
+    // without a memory operand, so `InsnMeta::may_fault` MUST preserve preceding live flags!
+    // cmp eax, ebx; fwait; xor eax, eax; ret
+    let fwait_code = [
+        0x39, 0xd8, // cmp eax, ebx
+        0x9b, // fwait (waiting x87, no mem operand)
+        0x31, 0xc0, // xor eax, eax (kills flags after fwait)
+        0xc3, // ret
+    ];
+    let b_fwait = compile_with(strict_cfg, 0x4000, &fwait_code, false);
+    assert!(
+        !b_fwait.flag_recipes.is_empty() || b_fwait.code.contains(&0xf818_0209),
+        "fwait must be treated as may_fault so cmp flags survive #MF: {:08x?}",
+        b_fwait.code
+    );
+
+    // cmp eax, ebx; paddd mm0, mm1; xor eax, eax; ret
+    let mmx_code = [
+        0x39, 0xd8, // cmp eax, ebx
+        0x0f, 0xfe, 0xc1, // paddd mm0, mm1 (MMX, no mem operand)
+        0x31, 0xc0, // xor eax, eax
+        0xc3, // ret
+    ];
+    let b_mmx = compile_with(strict_cfg, 0x4000, &mmx_code, false);
+    assert!(
+        !b_mmx.flag_recipes.is_empty() || b_mmx.code.contains(&0xf818_0209),
+        "register-only MMX op must be treated as may_fault so cmp flags survive #MF: {:08x?}",
+        b_mmx.code
+    );
+
+    // 2. RIP-relative RO MMX load must NOT set `ro_safe` (can still raise #MF):
+    // cmp eax, ebx; movq mm0, [rip+0x10]; xor eax, eax; ret
+    let mmx_ro_code = [
+        0x39, 0xd8, // cmp eax, ebx
+        0x0f, 0x6f, 0x05, 0x10, 0x00, 0x00, 0x00, // movq mm0, [rip+0x10]
+        0x31, 0xc0, // xor eax, eax
+        0xc3, // ret
+    ];
+    let b_mmx_ro = compile_with(strict_cfg, 0x4000, &mmx_ro_code, true);
+    assert!(
+        !b_mmx_ro.flag_recipes.is_empty() || b_mmx_ro.code.contains(&0xf818_0209),
+        "RIP-relative RO MMX load must NOT clear may_fault via ro_safe: {:08x?}",
+        b_mmx_ro.code
+    );
+
+    // 3. `ScalarMiss::emit` cold path clobbers `x9` (`T2`, `ea_extra[1]`) and `x10` (`T3`, `mem_cache`).
+    // Verify `addsd xmm0, xmm0` (hot path writes only T0/T1, cold path writes T2=x9) invalidates
+    // `ea_extra[1]` (x9) so a subsequent `[rsi + 0x1000]` cannot reuse stale `x9`, and `x87::scalar_pair`
+    // invalidates `mem_cache` T3 (`x10`) so a subsequent `[rsp + 8]` reloads from stack!
+    let ea_x9_code = [
+        // mov eax, [rsi + 0x1000]  -> materialises EA (rsi+0x1000) into x9 (`ea_extra[1]`)
+        0x8b, 0x86, 0x00, 0x10, 0x00, 0x00,
+        // mov ecx, [rdi + 0x2000]  -> keeps rsi+0x1000 in ea_extra while moving ea_cache to rdi
+        0x8b, 0x8f, 0x00, 0x20, 0x00, 0x00,
+        // addsd xmm0, xmm0         -> strict scalar_binary (lhs==rhs) emits ScalarMiss that writes x9!
+        0xf2, 0x0f, 0x58, 0xc0,
+        // add eax, [rsi + 0x1000]  -> MUST NOT reuse x9 from before addsd!
+        0x03, 0x86, 0x00, 0x10, 0x00, 0x00,
+        0xc3, // ret
+    ];
+    let b_ea = compile_with(strict_cfg, 0x4000, &ea_x9_code, false);
+    let add_off = b_ea
+        .insn_map
+        .iter()
+        .find(|&&(_, ip, _)| ip == 0x4010)
+        .map(|&(off, _, _)| off as usize / 4)
+        .expect("add eax, [rsi+0x1000] in insn_map");
+    let ret_off = b_ea
+        .insn_map
+        .iter()
+        .find(|&&(_, ip, _)| ip == 0x4016)
+        .map(|&(off, _, _)| off as usize / 4)
+        .expect("ret in insn_map");
+    let add_words = &b_ea.code[add_off..ret_off];
+    assert!(
+        !add_words.contains(&0xb940_0126),
+        "add eax, [rsi+0x1000] after strict addsd xmm0,xmm0 must NOT reuse clobbered x9: {:08x?}",
+        add_words
+    );
+
+    // Verify `x87::scalar_pair` invalidates `mem_cache` T3 (`x10`)!
+    // add dword ptr [rsp+8], eax; addsd xmm0, xmm1; addsd xmm0, xmm2; mov ecx, [rsp+8]; ret
+    let t3_code = [
+        0x01, 0x44, 0x24, 0x08, // add [rsp+8], eax -> populates mem_cache T3 (x10)
+        0xf2, 0x0f, 0x58, 0xc1, // addsd xmm0, xmm1 (scalar_pair -> cold path writes x10!)
+        0xf2, 0x0f, 0x58, 0xc2, // addsd xmm0, xmm2
+        0x8b, 0x4c, 0x24, 0x08, // mov ecx, [rsp+8] -> MUST reload from [x15, #8], NOT mov w1, w10!
+        0xc3, // ret
+    ];
+    let b_t3 = compile_with(strict_cfg, 0x4000, &t3_code, false);
+    let mov_off = b_t3
+        .insn_map
+        .iter()
+        .find(|&&(_, ip, _)| ip == 0x400c)
+        .map(|&(off, _, _)| off as usize / 4)
+        .expect("mov ecx, [rsp+8] in insn_map");
+    let t3_ret_off = b_t3
+        .insn_map
+        .iter()
+        .find(|&&(_, ip, _)| ip == 0x4010)
+        .map(|&(off, _, _)| off as usize / 4)
+        .expect("ret in insn_map");
+    let mov_words = &b_t3.code[mov_off..t3_ret_off];
+    assert!(
+        !mov_words.contains(&0x2a0a_03e1),
+        "mov ecx, [rsp+8] after scalar_pair must NOT reuse clobbered x10 (T3): {:08x?}",
+        mov_words
+    );
+}

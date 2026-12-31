@@ -5639,7 +5639,11 @@ pub fn compile_trace_into_scratch(
                 ro_load[idx] = true;
                 let align_ok = !matches!(ins.mnemonic(), Movaps | Movapd | Movdqa)
                     || (ins.memory_displacement64() & 15) == 0;
-                if align_ok && !matches!(ins.mnemonic(), Call | Jmp) {
+                if align_ok
+                    && !matches!(ins.mnemonic(), Call | Jmp)
+                    && !handles_mmx(ins)
+                    && !x87::waits(ins.mnemonic())
+                {
                     ro_safe[idx] = true;
                 }
             }
@@ -7004,6 +7008,7 @@ pub fn compile_trace_into_scratch(
         let mut emitted_map = false;
         let mut handled_lazy_update = false;
         let mut handled_t3_update = false;
+        let scalar_misses_before = scalar_misses.len();
         let k_start = k;
 
         if t.unsupported == Some(i.ip()) {
@@ -9556,6 +9561,12 @@ pub fn compile_trace_into_scratch(
             && mem_cache.has_t3()
             && a.code[start..].iter().any(|&w| arm64_may_write_gpr(w, 10))
         {
+            mem_cache.kill_reg(16);
+        }
+        // `ScalarMiss::emit` cold paths write T2 (`x9`, clobbering `ea_extra[1]`) and
+        // T3 (`x10`, clobbering `mem_cache` T3 forwarding) off the hot path before resuming.
+        if scalar_misses.len() > scalar_misses_before {
+            ea_extra = EA_EXTRA_EMPTY;
             mem_cache.kill_reg(16);
         }
         if !handled_lazy_update && lazy_clear {

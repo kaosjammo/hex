@@ -232,6 +232,9 @@ impl InsnMeta {
                 gpr_write |= 1u16 << hex_state::RCX;
                 gpr_read |= 1u16 << hex_state::RCX;
             }
+            Maskmovq | Maskmovdqu | Vmaskmovdqu => {
+                gpr_read |= 1u16 << hex_state::RDI;
+            }
             _ => {}
         }
 
@@ -253,8 +256,12 @@ impl InsnMeta {
             _ => (i.rflags_read() & crate::liveness::ALL) as u16,
         };
 
-        let may_fault =
-            is_stack || is_string || matches!(m, Div | Idiv) || (m != Lea && has_mem_op);
+        let may_fault = is_stack
+            || is_string
+            || matches!(m, Div | Idiv)
+            || (m != Lea && has_mem_op)
+            || crate::v2::x87_waits(m)
+            || crate::v2::handles_mmx(i);
         let writes_mem = matches!(
             m,
             Maskmovq | Maskmovdqu | Vmaskmovdqu | Movdir64b | Enqcmd | Enqcmds
