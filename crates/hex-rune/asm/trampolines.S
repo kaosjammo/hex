@@ -195,6 +195,7 @@ DispatchJump:
 #include "../../hex-charm/src/v2/entry.S"
 
 // Direct native ARM64EC bridge for NtQueryPerformanceCounter(&local, NULL).
+// Runs with InSimulation == 1 on the emulator stack (matching other ntdll helpers).
 // Preserves all JIT callee-saved state (x11, x15, x16, x17, x18, x19-x29, x30, sp, q6-q13).
 // Returns x9 = performance counter value, w10 = NTSTATUS (0 on success).
 .globl "#hex_v2_fast_qpc"
@@ -208,15 +209,10 @@ DispatchJump:
     stp q10, q11, [sp, #0x70]
     stp q12, q13, [sp, #0x90]
     str xzr, [sp, #0xb0]
-    ldr x11, [x18, #0x1788]
-    strb wzr, [x11]
     add x0, sp, #0xb0
     bl "#hex_rune_query_perf_counter"
     mov w10, w0
     ldr x9, [sp, #0xb0]
-    ldr x11, [x18, #0x1788]
-    mov w12, #1
-    strb w12, [x11]
     ldp q12, q13, [sp, #0x90]
     ldp q10, q11, [sp, #0x70]
     ldp q8,  q9,  [sp, #0x50]

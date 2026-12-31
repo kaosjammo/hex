@@ -610,9 +610,7 @@ fn try_compile_static_crt_entry(
         host_len,
     };
     let mut ranges = alloc::vec![(rip, m.guest_len)];
-    if let Some(extra) = m.extra_range {
-        ranges.push(extra);
-    }
+    ranges.extend_from_slice(m.extras());
     if !unsafe { hex_ward::publish_v2(entry, ticket, ranges, &[], cfg.ibc) } {
         return StaticCrtOutcome::Retry;
     }
