@@ -5,7 +5,7 @@
 //!    (`RtlAddVectoredExceptionHandler`) so hosts without `FEAT_LSE2` (e.g. Tensor G2)
 //!    run 99.95% of ordered memory accesses as single-instruction hardware `LDAPR`/`STLR`
 //!    and transparently recompile any unaligned site once on first trap.
-use core::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering::Relaxed};
+use core::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering::{self, Relaxed}};
 
 const UNALIGNED_SLOTS: usize = 4096;
 const BLOOM_WORDS: usize = 512; // 4 KiB (32,768 bits) L1d-resident pre-filter
@@ -22,12 +22,15 @@ static RO_BASE: [AtomicU64; RO_SLOTS] = [const { AtomicU64::new(0) }; RO_SLOTS];
 static RO_END: [AtomicU64; RO_SLOTS] = [const { AtomicU64::new(0) }; RO_SLOTS];
 static RO_NEXT: AtomicU64 = AtomicU64::new(0);
 static RO_USED: AtomicUsize = AtomicUsize::new(0);
+static RO_MRU0: AtomicUsize = AtomicUsize::new(0);
+static RO_MRU1: AtomicUsize = AtomicUsize::new(0);
 
 const RW_SLOTS: usize = 64;
 static RW_BASE: [AtomicU64; RW_SLOTS] = [const { AtomicU64::new(0) }; RW_SLOTS];
 static RW_END: [AtomicU64; RW_SLOTS] = [const { AtomicU64::new(0) }; RW_SLOTS];
 static RW_NEXT: AtomicU64 = AtomicU64::new(0);
 static RW_USED: AtomicUsize = AtomicUsize::new(0);
+static RW_MRU: AtomicUsize = AtomicUsize::new(0);
 
 #[repr(C)]
 struct MemoryBasicInformation {
@@ -236,35 +239,35 @@ pub fn unaligned_count() -> u64 {
 pub fn invalidate_ro_cache_range(addr: u64, size: usize) {
     if addr == 0 || size == 0 {
         for i in 0..RO_SLOTS {
-            RO_END[i].store(0, Relaxed);
+            RO_END[i].store(0, Ordering::Release);
             RO_BASE[i].store(0, Relaxed);
         }
         for i in 0..RW_SLOTS {
-            RW_END[i].store(0, Relaxed);
+            RW_END[i].store(0, Ordering::Release);
             RW_BASE[i].store(0, Relaxed);
         }
         return;
     }
     let end = addr.saturating_add(size as u64);
     for i in 0..RO_SLOTS {
-        let slot_end = RO_END[i].load(Relaxed);
+        let slot_end = RO_END[i].load(Ordering::Acquire);
         if slot_end == 0 {
             continue;
         }
         let base = RO_BASE[i].load(Relaxed);
         if base < end && addr < slot_end {
-            RO_END[i].store(0, Relaxed);
+            RO_END[i].store(0, Ordering::Release);
             RO_BASE[i].store(0, Relaxed);
         }
     }
     for i in 0..RW_SLOTS {
-        let slot_end = RW_END[i].load(Relaxed);
+        let slot_end = RW_END[i].load(Ordering::Acquire);
         if slot_end == 0 {
             continue;
         }
         let base = RW_BASE[i].load(Relaxed);
         if base < end && addr < slot_end {
-            RW_END[i].store(0, Relaxed);
+            RW_END[i].store(0, Ordering::Release);
             RW_BASE[i].store(0, Relaxed);
         }
     }
@@ -305,67 +308,87 @@ pub fn query_allocation_extent(base: u64) -> Option<usize> {
     (total > 0).then_some(total)
 }
 
+#[inline(always)]
+fn check_ro_slot(i: usize, addr: u64) -> Option<(u64, u64)> {
+    let end = RO_END[i].load(Ordering::Acquire);
+    if end == 0 {
+        return None;
+    }
+    let base = RO_BASE[i].load(Relaxed);
+    if addr >= base && addr < end && RO_END[i].load(Ordering::Acquire) == end {
+        Some((base, end))
+    } else {
+        None
+    }
+}
+
+#[inline(always)]
+fn check_rw_slot(i: usize, addr: u64) -> bool {
+    let end = RW_END[i].load(Ordering::Acquire);
+    if end == 0 {
+        return false;
+    }
+    let base = RW_BASE[i].load(Relaxed);
+    addr >= base && addr < end && RW_END[i].load(Ordering::Acquire) == end
+}
+
 /// Return the cached `(base, end)` span if `addr` lies in a committed read-only region.
 #[inline]
 pub fn ro_span_of(addr: u64) -> Option<(u64, u64)> {
     if addr < 0x10000 {
         return None;
     }
-    let used = RO_USED.load(Relaxed).min(RO_SLOTS);
+    let used = RO_USED.load(Ordering::Acquire).min(RO_SLOTS);
+    if used == 0 {
+        return None;
+    }
+    let m0 = RO_MRU0.load(Relaxed);
+    if m0 < used
+        && let Some(span) = check_ro_slot(m0, addr)
+    {
+        return Some(span);
+    }
+    let m1 = RO_MRU1.load(Relaxed);
+    if m1 < used
+        && m1 != m0
+        && let Some(span) = check_ro_slot(m1, addr)
+    {
+        return Some(span);
+    }
     for i in 0..used {
-        let end = RO_END[i].load(Relaxed);
-        if end == 0 {
+        if i == m0 || i == m1 {
             continue;
         }
-        let base = RO_BASE[i].load(Relaxed);
-        if addr >= base && addr < end && RO_END[i].load(Relaxed) == end {
-            return Some((base, end));
+        if let Some(span) = check_ro_slot(i, addr) {
+            RO_MRU1.store(m0, Relaxed);
+            RO_MRU0.store(i, Relaxed);
+            return Some(span);
         }
     }
     None
 }
 
-/// Fast lock-free direct copy for addresses inside a cached committed read-only
-/// (`PAGE_READONLY` / `PAGE_EXECUTE_READ`) region, avoiding `NtReadVirtualMemory` syscalls.
-#[inline]
-pub fn read_ro_fast(addr: u64, buf: &mut [u8]) -> Option<usize> {
-    if buf.is_empty() {
+/// Return the `(base, end)` span if `addr` lies in a committed, non-guard
+/// `PAGE_READONLY` or `PAGE_EXECUTE_READ` region, probing via `NtQueryVirtualMemory`
+/// once on cache miss.
+pub fn ro_span_of_or_probe(addr: u64) -> Option<(u64, u64)> {
+    if addr < 0x10000 {
         return None;
     }
-    let (_, end) = ro_span_of(addr)?;
-    let n = buf.len().min((end - addr) as usize);
-    unsafe {
-        core::ptr::copy_nonoverlapping(addr as *const u8, buf.as_mut_ptr(), n);
+    if let Some(span) = ro_span_of(addr) {
+        return Some(span);
     }
-    Some(n)
-}
-
-/// Returns `true` if `addr` lies in a committed, non-guard `PAGE_READONLY` or
-/// `PAGE_EXECUTE_READ` virtual memory region.
-pub fn is_readonly(addr: u64) -> bool {
-    if addr < 0x10000 {
-        return false;
-    }
-    let ro_used = RO_USED.load(Relaxed).min(RO_SLOTS);
-    for i in 0..ro_used {
-        let end = RO_END[i].load(Relaxed);
-        if end == 0 {
-            continue;
+    let rw_used = RW_USED.load(Ordering::Acquire).min(RW_SLOTS);
+    if rw_used > 0 {
+        let rm = RW_MRU.load(Relaxed);
+        if rm < rw_used && check_rw_slot(rm, addr) {
+            return None;
         }
-        let base = RO_BASE[i].load(Relaxed);
-        if addr >= base && addr < end && RO_END[i].load(Relaxed) == end {
-            return true;
-        }
-    }
-    let rw_used = RW_USED.load(Relaxed).min(RW_SLOTS);
-    for i in 0..rw_used {
-        let end = RW_END[i].load(Relaxed);
-        if end == 0 {
-            continue;
-        }
-        let base = RW_BASE[i].load(Relaxed);
-        if addr >= base && addr < end && RW_END[i].load(Relaxed) == end {
-            return false;
+        for i in 0..rw_used {
+            if i != rm && check_rw_slot(i, addr) {
+                RW_MRU.store(i, Relaxed);
+                return None;
+            }
         }
     }
     let mut mbi = core::mem::MaybeUninit::<MemoryBasicInformation>::zeroed();
@@ -381,7 +404,7 @@ pub fn is_readonly(addr: u64) -> bool {
         )
     };
     if status < 0 || ret_len < 48 {
-        return false;
+        return None;
     }
     let mbi = unsafe { mbi.assume_init() };
     let base = mbi.base_address;
@@ -392,32 +415,78 @@ pub fn is_readonly(addr: u64) -> bool {
         && matches!(mbi.protect & 0xff, 0x02 | 0x20);
     if end > base {
         if is_ro {
+            let ro_used = RO_USED.load(Ordering::Acquire).min(RO_SLOTS);
+            for i in 0..ro_used {
+                if RO_END[i].load(Ordering::Acquire) == end && RO_BASE[i].load(Relaxed) == base {
+                    let prev = RO_MRU0.load(Relaxed);
+                    if prev != i {
+                        RO_MRU1.store(prev, Relaxed);
+                        RO_MRU0.store(i, Relaxed);
+                    }
+                    return Some((base, end));
+                }
+            }
             let slot = (RO_NEXT.fetch_add(1, Relaxed) as usize) & (RO_SLOTS - 1);
-            RO_END[slot].store(0, Relaxed);
+            RO_END[slot].store(0, Ordering::Release);
             RO_BASE[slot].store(base, Relaxed);
-            RO_END[slot].store(end, Relaxed);
+            RO_END[slot].store(end, Ordering::Release);
             let next_used = (slot + 1).min(RO_SLOTS);
             let mut cur = RO_USED.load(Relaxed);
             while next_used > cur {
-                match RO_USED.compare_exchange_weak(cur, next_used, Relaxed, Relaxed) {
+                match RO_USED.compare_exchange_weak(cur, next_used, Ordering::Release, Relaxed) {
                     Ok(_) => break,
                     Err(c) => cur = c,
                 }
             }
+            let prev = RO_MRU0.load(Relaxed);
+            if prev != slot {
+                RO_MRU1.store(prev, Relaxed);
+                RO_MRU0.store(slot, Relaxed);
+            }
+            return Some((base, end));
         } else {
+            let rw_used = RW_USED.load(Ordering::Acquire).min(RW_SLOTS);
+            for i in 0..rw_used {
+                if RW_END[i].load(Ordering::Acquire) == end && RW_BASE[i].load(Relaxed) == base {
+                    RW_MRU.store(i, Relaxed);
+                    return None;
+                }
+            }
             let slot = (RW_NEXT.fetch_add(1, Relaxed) as usize) & (RW_SLOTS - 1);
-            RW_END[slot].store(0, Relaxed);
+            RW_END[slot].store(0, Ordering::Release);
             RW_BASE[slot].store(base, Relaxed);
-            RW_END[slot].store(end, Relaxed);
+            RW_END[slot].store(end, Ordering::Release);
             let next_used = (slot + 1).min(RW_SLOTS);
             let mut cur = RW_USED.load(Relaxed);
             while next_used > cur {
-                match RW_USED.compare_exchange_weak(cur, next_used, Relaxed, Relaxed) {
+                match RW_USED.compare_exchange_weak(cur, next_used, Ordering::Release, Relaxed) {
                     Ok(_) => break,
                     Err(c) => cur = c,
                 }
             }
+            RW_MRU.store(slot, Relaxed);
         }
     }
-    is_ro
+    None
+}
+
+/// Fast lock-free direct copy for committed read-only regions, probing once on cache miss.
+#[inline]
+pub fn read_ro_or_probe(addr: u64, buf: &mut [u8]) -> Option<usize> {
+    if buf.is_empty() {
+        return None;
+    }
+    let (_, end) = ro_span_of_or_probe(addr)?;
+    let n = buf.len().min((end - addr) as usize);
+    unsafe {
+        core::ptr::copy_nonoverlapping(addr as *const u8, buf.as_mut_ptr(), n);
+    }
+    Some(n)
+}
+
+/// Returns `true` if `addr` lies in a committed, non-guard `PAGE_READONLY` or
+/// `PAGE_EXECUTE_READ` virtual memory region.
+#[inline]
+pub fn is_readonly(addr: u64) -> bool {
+    ro_span_of_or_probe(addr).is_some()
 }

@@ -48,6 +48,14 @@ if [[ $engine == v2 ]]; then
     grep -Fq 'PASS_PIC_INDIRECT' "$out/pic_indirect_off.out"
     ! grep -Fq 'pic_sites=' "$out/pic_indirect_off.log"
     echo 'PASS: 1-3 way indirect PIC, megamorphic freeze, RAS overflow, flag preservation, SMC unlink/relink, SEH priority, MT stress, and HEX_INDIRECT_PIC=0 toggle'
+    x86_64-w64-mingw32-clang -O2 crates/hex-rune/tests/crt_qpc.c -o "$out/crt_qpc.exe"
+    WINEDEBUG=-all timeout -k 5 90 scripts/run-hex-wine.sh "$out/crt_qpc.exe" \
+        >"$out/crt_qpc.out" 2>"$out/crt_qpc.log"
+    grep -Fq 'PASS_CRT_QPC' "$out/crt_qpc.out"
+    HEX_CRT_INTRINSICS=0 WINEDEBUG=-all timeout -k 5 90 scripts/run-hex-wine.sh "$out/crt_qpc.exe" \
+        >"$out/crt_qpc_off.out" 2>"$out/crt_qpc_off.log"
+    grep -Fq 'PASS_CRT_QPC' "$out/crt_qpc_off.out"
+    echo 'PASS: inline QPC/QPF, static MSVC CRT stubs, IAT/SMC revocation, SEH #AV, MT stress, and HEX_CRT_INTRINSICS=0 opt-out'
 elif [[ $engine != stage2 && $engine != spell && ${HEX_CHARM_REGPIN:-1} == 1 && ${HEX_CHARM_TRACE:-1} == 1 ]]; then
     test "$(grep -Ec '^\[HEX\] fault pins=\[([0-9]+, ){3}(20|21|22|25|26|27),' "$out/fault.log")" -eq 12
     echo 'PASS: all 12 faults recovered pinned RBX'

@@ -242,16 +242,7 @@ unsafe extern "system" {
 pub fn read(mut addr: u64, mut buf: &mut [u8]) -> usize {
     let mut total = 0;
     while !buf.is_empty() {
-        if let Some(n) = crate::tso_guard::read_ro_fast(addr, buf) {
-            total += n;
-            addr = addr.wrapping_add(n as u64);
-            buf = &mut buf[n..];
-            continue;
-        }
-        // Populate the RO cache once per section so subsequent reads of .text/.rdata hit fast.
-        if crate::tso_guard::is_readonly(addr)
-            && let Some(n) = crate::tso_guard::read_ro_fast(addr, buf)
-        {
+        if let Some(n) = crate::tso_guard::read_ro_or_probe(addr, buf) {
             total += n;
             addr = addr.wrapping_add(n as u64);
             buf = &mut buf[n..];
@@ -428,10 +419,8 @@ fn translate(rip: u64, cfg: config::Config) -> Translation {
     let mut start = 0u64;
     let mut n = 0usize;
     let mut last_non_ec_page = rip >> 12;
-    let mut last_ro = crate::tso_guard::ro_span_of(rip).unwrap_or((0, 0));
-    if last_ro.0 == 0 && crate::tso_guard::is_readonly(rip) {
-        last_ro = crate::tso_guard::ro_span_of(rip).unwrap_or((0, 0));
-    }
+    let mut ro0 = crate::tso_guard::ro_span_of_or_probe(rip).unwrap_or((0, 0));
+    let mut ro1 = (0u64, 0u64);
     let read_guest = |ip: u64, out: &mut [u8]| {
         let page = ip >> 12;
         if page != last_non_ec_page {
@@ -440,8 +429,16 @@ fn translate(rip: u64, cfg: config::Config) -> Translation {
             }
             last_non_ec_page = page;
         }
-        if ip >= last_ro.0 && ip < last_ro.1 {
-            let avail = (last_ro.1 - ip) as usize;
+        if ip >= ro0.0 && ip < ro0.1 {
+            let avail = (ro0.1 - ip) as usize;
+            if avail >= out.len() {
+                unsafe {
+                    core::ptr::copy_nonoverlapping(ip as *const u8, out.as_mut_ptr(), out.len());
+                }
+                return out.len();
+            }
+        } else if ip >= ro1.0 && ip < ro1.1 {
+            let avail = (ro1.1 - ip) as usize;
             if avail >= out.len() {
                 unsafe {
                     core::ptr::copy_nonoverlapping(ip as *const u8, out.as_mut_ptr(), out.len());
@@ -449,7 +446,8 @@ fn translate(rip: u64, cfg: config::Config) -> Translation {
                 return out.len();
             }
         } else if let Some(span) = crate::tso_guard::ro_span_of(ip) {
-            last_ro = span;
+            ro1 = ro0;
+            ro0 = span;
             let avail = (span.1 - ip) as usize;
             if avail >= out.len() {
                 unsafe {
@@ -507,12 +505,135 @@ fn translate(rip: u64, cfg: config::Config) -> Translation {
     }
 }
 
+enum StaticCrtOutcome {
+    NotMatched,
+    Retry,
+    Compiled(CompiledEntry),
+}
+
+fn try_compile_static_crt_entry(
+    rip: u64,
+    ticket: u64,
+    epoch: u64,
+    cfg: config::Config,
+) -> StaticCrtOutcome {
+    if !cfg.crt_intrinsics
+        || !cfg.ibc
+        || cfg.profile
+        || cfg.hot
+        || !crate::tso_guard::is_readonly(rip)
+    {
+        return StaticCrtOutcome::NotMatched;
+    }
+    let read_mem = |addr: u64, out: &mut [u8]| -> usize {
+        if let Some((_, hi)) = crate::tso_guard::ro_span_of(addr) {
+            let avail = (hi - addr) as usize;
+            if avail >= out.len() {
+                unsafe {
+                    core::ptr::copy_nonoverlapping(addr as *const u8, out.as_mut_ptr(), out.len());
+                }
+                return out.len();
+            }
+        }
+        read(addr, out)
+    };
+    let Some(m) = crate::crt_inline::match_static_crt(
+        rip,
+        read_mem,
+        crate::tso_guard::is_readonly,
+        |iat_target| {
+            if iat_target == 0 || !ec(iat_target) {
+                return crate::crt_inline::StaticQpcIat::None;
+            }
+            match classify_ec_export(iat_target) {
+                EcExportKind::QueryPerfCounter => crate::crt_inline::StaticQpcIat::Counter,
+                EcExportKind::QueryPerfFrequency => crate::crt_inline::StaticQpcIat::Frequency,
+                _ => crate::crt_inline::StaticQpcIat::None,
+            }
+        },
+    ) else {
+        return StaticCrtOutcome::NotMatched;
+    };
+    let order_mem = !effective_single_thread(cfg) && !cfg.charm.v2_diag_no_barriers;
+    let code = match m.kind {
+        crate::crt_inline::StaticCrtKind::QueryPerfCounterWrapper => {
+            if crate::crt_inline::wine_qpc_frequency().is_none() {
+                return StaticCrtOutcome::NotMatched;
+            }
+            crate::crt_inline::compile_inline_qpc_wrapper_stub(
+                crate::crt_inline::fast_qpc_trampoline(),
+                order_mem,
+            )
+        }
+        crate::crt_inline::StaticCrtKind::QueryPerfFrequencyWrapper => {
+            let Some(freq) = crate::crt_inline::wine_qpc_frequency() else {
+                return StaticCrtOutcome::NotMatched;
+            };
+            crate::crt_inline::compile_inline_qpf_wrapper_stub(freq, order_mem)
+        }
+        crate::crt_inline::StaticCrtKind::Memcmp => {
+            hex_charm::v2::compile_inline_memcmp_stub(order_mem)
+        }
+        crate::crt_inline::StaticCrtKind::Memcpy => {
+            hex_charm::v2::compile_inline_memcpy_stub(order_mem)
+        }
+        crate::crt_inline::StaticCrtKind::Memset => {
+            hex_charm::v2::compile_inline_memset_stub(order_mem)
+        }
+        crate::crt_inline::StaticCrtKind::Strlen => {
+            hex_charm::v2::compile_inline_strlen_stub(order_mem)
+        }
+        crate::crt_inline::StaticCrtKind::Strcmp => {
+            hex_charm::v2::compile_inline_strcmp_stub(order_mem)
+        }
+    };
+    let host_start = match hex_ward::try_emit(&code) {
+        Ok(addr) => addr,
+        Err(hex_ward::EmitError::Retry) => return StaticCrtOutcome::Retry,
+        Err(reason) => fatal(format_args!("JIT allocation failed {reason:?}")),
+    };
+    let host_len = code.len() * 4;
+    let map = [hex_curse::UnwindEntry {
+        host_offset: 0,
+        guest_rip: rip,
+        guest_len: m.guest_len.min(15) as u8,
+    }];
+    assert!(
+        hex_curse::register_trace(host_start, host_len, epoch, &map, hex_state::V2_GPRS),
+        "invalid static CRT stub map"
+    );
+    let entry = CompiledEntry {
+        instructions: 1,
+        guest_rip: rip,
+        guest_len: m.guest_len,
+        host_start,
+        host_len,
+    };
+    let mut ranges = alloc::vec![(rip, m.guest_len)];
+    if let Some(extra) = m.extra_range {
+        ranges.push(extra);
+    }
+    if !unsafe { hex_ward::publish_v2(entry, ticket, ranges, &[], cfg.ibc) } {
+        return StaticCrtOutcome::Retry;
+    }
+    crate::jit_map::record(host_start, host_len, 0, 0, rip, 1, 1);
+    COMPILED.fetch_add(1, Relaxed);
+    BYTES.fetch_add(host_len as u64, Relaxed);
+    GUEST.fetch_add(m.guest_len as u64, Relaxed);
+    StaticCrtOutcome::Compiled(entry)
+}
+
 fn compile_v2_fast(
     rip: u64,
     ticket: u64,
     epoch: u64,
     cfg: config::Config,
 ) -> Option<CompiledEntry> {
+    match try_compile_static_crt_entry(rip, ticket, epoch, cfg) {
+        StaticCrtOutcome::Compiled(entry) => return Some(entry),
+        StaticCrtOutcome::Retry => return None,
+        StaticCrtOutcome::NotMatched => {}
+    }
     let st = effective_single_thread(cfg);
     let t = unsafe { &mut *profile::local() };
     t.last_compile_turn = t.turns;
@@ -528,10 +649,11 @@ fn compile_v2_fast(
             let mut start = 0u64;
             let mut n = 0usize;
             let mut last_non_ec_page = rip >> 12;
-            let mut last_ro = crate::tso_guard::ro_span_of(rip).unwrap_or((0, 0));
-            if last_ro.0 == 0 && crate::tso_guard::is_readonly(rip) {
-                last_ro = crate::tso_guard::ro_span_of(rip).unwrap_or((0, 0));
+            let mut ro0 = crate::tso_guard::ro_span_of(rip).unwrap_or((0, 0));
+            if ro0.0 == 0 && crate::tso_guard::is_readonly(rip) {
+                ro0 = crate::tso_guard::ro_span_of(rip).unwrap_or((0, 0));
             }
+            let mut ro1 = (0u64, 0u64);
             let read_guest = |ip: u64, out: &mut [u8]| {
                 let page = ip >> 12;
                 if page != last_non_ec_page {
@@ -540,8 +662,20 @@ fn compile_v2_fast(
                     }
                     last_non_ec_page = page;
                 }
-                if ip >= last_ro.0 && ip < last_ro.1 {
-                    let avail = (last_ro.1 - ip) as usize;
+                if ip >= ro0.0 && ip < ro0.1 {
+                    let avail = (ro0.1 - ip) as usize;
+                    if avail >= out.len() {
+                        unsafe {
+                            core::ptr::copy_nonoverlapping(
+                                ip as *const u8,
+                                out.as_mut_ptr(),
+                                out.len(),
+                            );
+                        }
+                        return out.len();
+                    }
+                } else if ip >= ro1.0 && ip < ro1.1 {
+                    let avail = (ro1.1 - ip) as usize;
                     if avail >= out.len() {
                         unsafe {
                             core::ptr::copy_nonoverlapping(
@@ -553,7 +687,8 @@ fn compile_v2_fast(
                         return out.len();
                     }
                 } else if let Some(span) = crate::tso_guard::ro_span_of(ip) {
-                    last_ro = span;
+                    ro1 = ro0;
+                    ro0 = span;
                     let avail = (span.1 - ip) as usize;
                     if avail >= out.len() {
                         unsafe {
@@ -895,6 +1030,8 @@ fn compile(rip: u64, ticket: u64, epoch: u64, cfg: config::Config) -> Option<Com
 enum EcExportKind {
     Other,
     ThreadCreate,
+    QueryPerfCounter,
+    QueryPerfFrequency,
     Memcpy,
     Memset,
     Memcmp,
@@ -916,6 +1053,15 @@ enum EcExportKind {
     Llround,
 }
 
+#[inline]
+fn is_ec_continuation(pc: u64) -> bool {
+    let mut hint = [0u8; 4];
+    pc >= 4
+        && (pc & 3) == 0
+        && read(pc - 4, &mut hint) == 4
+        && u32::from_le_bytes(hint) == 0xd63f_0200
+}
+
 fn classify_ec_export(pc: u64) -> EcExportKind {
     let read_u32_at = |addr: u64| -> Option<u32> {
         let mut b = [0u8; 4];
@@ -924,10 +1070,6 @@ fn classify_ec_export(pc: u64) -> EcExportKind {
     let read_u64_at = |addr: u64| -> Option<u64> {
         let mut b = [0u8; 8];
         (read(addr, &mut b) == 8).then(|| u64::from_le_bytes(b))
-    };
-    let read_u16_at = |addr: u64| -> Option<u16> {
-        let mut b = [0u8; 2];
-        (read(addr, &mut b) == 2).then(|| u16::from_le_bytes(b))
     };
     let peb_addr = crate::runtime::peb() as u64;
     let Some(ldr) = read_u64_at(peb_addr.wrapping_add(0x18)) else {
@@ -969,10 +1111,9 @@ fn classify_ec_export(pc: u64) -> EcExportKind {
         return EcExportKind::Other;
     }
     let target_rva = (pc - mod_base) as u32;
-    // ARM64X PE DLLs (e.g., Hangover Wine's ucrtbase.dll / kernel32.dll) point their in-memory
-    // Export Table at `.hexpthk` fast-forward thunks, while x86-64 code calls the ARM64EC body
-    // (`#func`). Reverse-lookup `target_rva` in `IMAGE_ARM64EC_METADATA.RedirectionMetadata`
-    // to recover the `.hexpthk` export RVA so export-name matching actually succeeds!
+    let mut chunk = [0u8; 4096];
+    // ARM64X PE DLLs point their Export Table at `.hexpthk` fast-forward thunks while x86-64
+    // code calls the ARM64EC body (`#func`). Reverse-lookup `target_rva` in RedirectionMetadata.
     let mut alt_rvas = [0u32; 8];
     let mut alt_len = 0usize;
     let lc_rva = read_u32_at(mod_base.wrapping_add(lfanew as u64 + 0xd8)).unwrap_or(0);
@@ -989,30 +1130,83 @@ fn classify_ec_export(pc: u64) -> EcExportKind {
             let redir_cnt = read_u32_at(chpe_va.wrapping_add(0x34)).unwrap_or(0).min(16384);
             if redir_rva != 0 && redir_cnt > 0 {
                 let redir_base = mod_base.wrapping_add(redir_rva as u64);
-                for ri in 0..redir_cnt {
-                    let off = redir_base.wrapping_add((ri as u64) * 8);
-                    let Some(dst) = read_u32_at(off.wrapping_add(4)) else {
-                        break;
-                    };
-                    if dst == target_rva {
-                        if let Some(src) = read_u32_at(off)
-                            && src != 0
-                            && alt_len < alt_rvas.len()
-                        {
-                            alt_rvas[alt_len] = src;
-                            alt_len += 1;
+                let mut ri = 0u32;
+                while ri < redir_cnt && alt_len < alt_rvas.len() {
+                    let batch = (redir_cnt - ri).min(512) as usize;
+                    let want = batch * 8;
+                    let got = read(redir_base.wrapping_add((ri as u64) * 8), &mut chunk[..want]);
+                    let entries = got / 8;
+                    for j in 0..entries {
+                        let base = j * 8;
+                        let dst = u32::from_le_bytes([
+                            chunk[base + 4],
+                            chunk[base + 5],
+                            chunk[base + 6],
+                            chunk[base + 7],
+                        ]);
+                        if dst == target_rva {
+                            let src = u32::from_le_bytes([
+                                chunk[base],
+                                chunk[base + 1],
+                                chunk[base + 2],
+                                chunk[base + 3],
+                            ]);
+                            if src != 0 && alt_len < alt_rvas.len() {
+                                alt_rvas[alt_len] = src;
+                                alt_len += 1;
+                            }
                         }
                     }
+                    if entries < batch {
+                        break;
+                    }
+                    ri += entries as u32;
                 }
             }
         }
     }
     let exp = mod_base.wrapping_add(exp_rva as u64);
+    let num_funcs = read_u32_at(exp.wrapping_add(0x14)).unwrap_or(0).min(32768);
     let num_names = read_u32_at(exp.wrapping_add(0x18)).unwrap_or(0).min(8192);
     let funcs_rva = read_u32_at(exp.wrapping_add(0x1c)).unwrap_or(0);
     let names_rva = read_u32_at(exp.wrapping_add(0x20)).unwrap_or(0);
     let ords_rva = read_u32_at(exp.wrapping_add(0x24)).unwrap_or(0);
-    if funcs_rva == 0 || names_rva == 0 || ords_rva == 0 {
+    if num_funcs == 0 || num_names == 0 || funcs_rva == 0 || names_rva == 0 || ords_rva == 0 {
+        return EcExportKind::Other;
+    }
+    // Scan AddressOfFunctions in 4 KiB chunks first; skip AddressOfNameOrdinals entirely on miss.
+    let mut target_ords = [0u16; 16];
+    let mut ord_len = 0usize;
+    let funcs_base = mod_base.wrapping_add(funcs_rva as u64);
+    let mut fi = 0u32;
+    while fi < num_funcs && ord_len < target_ords.len() {
+        let batch = (num_funcs - fi).min(1024) as usize;
+        let got = read(funcs_base.wrapping_add((fi as u64) * 4), &mut chunk[..batch * 4]);
+        let entries = got / 4;
+        for j in 0..entries {
+            let base = j * 4;
+            let fn_rva = u32::from_le_bytes([
+                chunk[base],
+                chunk[base + 1],
+                chunk[base + 2],
+                chunk[base + 3],
+            ]);
+            if fn_rva == target_rva || alt_rvas[..alt_len].contains(&fn_rva) {
+                let ord = fi + j as u32;
+                if let Ok(ord16) = u16::try_from(ord)
+                    && ord_len < target_ords.len()
+                {
+                    target_ords[ord_len] = ord16;
+                    ord_len += 1;
+                }
+            }
+        }
+        if entries < batch {
+            break;
+        }
+        fi += entries as u32;
+    }
+    if ord_len == 0 {
         return EcExportKind::Other;
     }
     let mut name_buf = [0u8; 48];
@@ -1020,15 +1214,20 @@ fn classify_ec_export(pc: u64) -> EcExportKind {
         hay.windows(needle.len())
             .any(|w| w.iter().zip(needle).all(|(&a, &b)| a.to_ascii_lowercase() == b))
     };
-    for idx in 0..num_names {
-        let Some(ord) = read_u16_at(mod_base.wrapping_add(ords_rva as u64 + (idx as u64) * 2)) else {
-            break;
-        };
-        let Some(fn_rva) = read_u32_at(mod_base.wrapping_add(funcs_rva as u64 + (ord as u64) * 4)) else {
-            continue;
-        };
-        if fn_rva == target_rva || alt_rvas[..alt_len].contains(&fn_rva) {
-            let Some(name_rva) = read_u32_at(mod_base.wrapping_add(names_rva as u64 + (idx as u64) * 4)) else {
+    let ords_base = mod_base.wrapping_add(ords_rva as u64);
+    let names_base = mod_base.wrapping_add(names_rva as u64);
+    let mut idx = 0u32;
+    while idx < num_names {
+        let batch = (num_names - idx).min(2048) as usize;
+        let got = read(ords_base.wrapping_add((idx as u64) * 2), &mut chunk[..batch * 2]);
+        let entries = got / 2;
+        for j in 0..entries {
+            let ord = u16::from_le_bytes([chunk[j * 2], chunk[j * 2 + 1]]);
+            if !target_ords[..ord_len].contains(&ord) {
+                continue;
+            }
+            let Some(name_rva) = read_u32_at(names_base.wrapping_add(((idx + j as u32) as u64) * 4))
+            else {
                 continue;
             };
             let n = read(mod_base.wrapping_add(name_rva as u64), &mut name_buf);
@@ -1036,6 +1235,12 @@ fn classify_ec_export(pc: u64) -> EcExportKind {
             let raw = &name_buf[..end];
             let s = raw.strip_prefix(b"_o_").unwrap_or(raw);
             let kind = match s {
+                b"QueryPerformanceCounter" | b"RtlQueryPerformanceCounter" => {
+                    EcExportKind::QueryPerfCounter
+                }
+                b"QueryPerformanceFrequency" | b"RtlQueryPerformanceFrequency" => {
+                    EcExportKind::QueryPerfFrequency
+                }
                 b"memcpy" | b"memmove" => EcExportKind::Memcpy,
                 b"memset" => EcExportKind::Memset,
                 b"memcmp" => EcExportKind::Memcmp,
@@ -1068,6 +1273,10 @@ fn classify_ec_export(pc: u64) -> EcExportKind {
                 return kind;
             }
         }
+        if entries < batch {
+            break;
+        }
+        idx += entries as u32;
     }
     EcExportKind::Other
 }
@@ -1096,6 +1305,23 @@ fn compile_ec_stub_entry(
     let fp_ok = cfg.crt_intrinsics && !effective_daz_active();
     let code = if cfg.crt_intrinsics {
         match kind {
+            EcExportKind::QueryPerfCounter
+                if crate::crt_inline::wine_qpc_frequency().is_some() =>
+            {
+                crate::crt_inline::compile_inline_qpc_stub(
+                    crate::crt_inline::fast_qpc_trampoline(),
+                    f,
+                    entry_thunk,
+                    order_mem,
+                )
+            }
+            EcExportKind::QueryPerfFrequency => {
+                if let Some(freq) = crate::crt_inline::wine_qpc_frequency() {
+                    crate::crt_inline::compile_inline_qpf_stub(freq, f, entry_thunk, order_mem)
+                } else {
+                    hex_charm::v2::compile_ec_stub(f, entry_thunk)
+                }
+            }
             EcExportKind::Memcpy => hex_charm::v2::compile_inline_memcpy_stub(order_mem),
             EcExportKind::Memset => hex_charm::v2::compile_inline_memset_stub(order_mem),
             EcExportKind::Memcmp => hex_charm::v2::compile_inline_memcmp_stub(order_mem),
@@ -1169,6 +1395,7 @@ fn compile_ec_stub_entry(
     if !unsafe { hex_ward::publish_v2(entry, ticket, alloc::vec![(f, 4)], &[], cfg.ibc) } {
         return None;
     }
+    crate::jit_map::record(host_start, host_len, 0, 0, f, 1, 1);
     COMPILED.fetch_add(1, Relaxed);
     BYTES.fetch_add(host_len as u64, Relaxed);
     Some(entry)
@@ -1305,8 +1532,15 @@ unsafe extern "C" fn hex_rune_dispatch(raw: *mut GuestState, source: u64) -> ! {
                 Err(ticket) => {
                     if (cfg.v2 || cfg.ibc) && ec(rip) {
                         if cfg.v2 {
-                            let need_classify =
-                                effective_single_thread(cfg) || (cfg.ibc && !cfg.profile);
+                            if is_ec_continuation(rip) {
+                                if let Some((train_pc, _)) = t.pending_pic.take() {
+                                    hex_ward::pic_note_unpatchable(train_pc);
+                                }
+                                t.leave();
+                                transfer(state);
+                            }
+                            let need_classify = effective_single_thread(cfg)
+                                || (cfg.ibc && !cfg.profile && cfg.crt_intrinsics);
                             let ec_kind = if need_classify {
                                 classify_ec_export(rip)
                             } else {

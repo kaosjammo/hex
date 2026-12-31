@@ -15,6 +15,8 @@ mod context;
 #[cfg(any(test, target_arch = "arm64ec"))]
 mod cpu;
 #[cfg(any(test, target_arch = "arm64ec"))]
+mod crt_inline;
+#[cfg(any(test, target_arch = "arm64ec"))]
 mod grimoire_v2;
 #[cfg(any(test, target_arch = "arm64ec"))]
 mod jit_map;
