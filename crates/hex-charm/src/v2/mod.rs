@@ -6542,6 +6542,8 @@ pub fn compile_trace_into_scratch(
             ea_cache = emit::EaCache::None;
             ea_extra = EA_EXTRA_EMPTY;
             mem_cache.clear();
+            xmm_all_zero = 0;
+            v14_spilled = None;
         }
         if let Some(ref lp) = aes_2x_loop
             && k == lp.tail_jcc + 1
@@ -6554,6 +6556,8 @@ pub fn compile_trace_into_scratch(
             mem_cache.clear();
             zext = [0u8; 16];
             aligned16_mask = 0;
+            xmm_all_zero = 0;
+            v14_spilled = None;
         }
         if cfg.loop_align >= 16
             && pfl_phase == 0
@@ -6579,6 +6583,8 @@ pub fn compile_trace_into_scratch(
             // can target offsets[k] and keep a previous proof alive.
             grid_start = Some(start);
             a.emit(0x9e6703ee); // fmov d14,xzr
+            xmm_all_zero = 0;
+            v14_spilled = None;
         }
         if let Some((sk, ref lp)) = scaled_loop
             && k == sk
@@ -6593,6 +6599,8 @@ pub fn compile_trace_into_scratch(
             prev_store = None;
             zext = [0u8; 16];
             aligned16_mask = 0;
+            xmm_all_zero = 0;
+            v14_spilled = None;
         } else if let Some((fk, ref lp)) = fp_loop
             && k == fk
             && pfl_phase == 0
@@ -6606,6 +6614,8 @@ pub fn compile_trace_into_scratch(
             prev_store = None;
             zext = [0u8; 16];
             aligned16_mask = 0;
+            xmm_all_zero = 0;
+            v14_spilled = None;
         }
         if pfl_phase == 0 {
             offsets[k] = a.pos();
@@ -6658,6 +6668,8 @@ pub fn compile_trace_into_scratch(
             t0_mem = None;
             prev_store = None;
             aligned16_mask = 0;
+            xmm_all_zero = 0;
+            v14_spilled = None;
             if !linear {
                 out_zext[psf.tail] = zext;
                 out_nzcv[psf.tail] = cur_nzcv;
@@ -6690,6 +6702,8 @@ pub fn compile_trace_into_scratch(
                 t0_mem = None;
                 prev_store = None;
                 aligned16_mask = 0;
+                xmm_all_zero = 0;
+                v14_spilled = None;
             }
             if k == zs.head {
                 zs_order_mem = order_this;
@@ -6728,6 +6742,8 @@ pub fn compile_trace_into_scratch(
                     ea_extra = EA_EXTRA_EMPTY;
                     mem_cache.clear();
                     aligned16_mask = 0;
+                    xmm_all_zero = 0;
+                    v14_spilled = None;
                 }
                 zs_scalar_pos = a.pos();
             }
@@ -6745,6 +6761,8 @@ pub fn compile_trace_into_scratch(
             prev_store = None;
             aligned16_mask = 0;
             zext = [0u8; 16];
+            xmm_all_zero = 0;
+            v14_spilled = None;
         }
         if !peel_entry_phase && loop_peel && k == 0 {
             loops::emit_loop_align_nops(&mut a, cfg.loop_align);
@@ -6775,6 +6793,7 @@ pub fn compile_trace_into_scratch(
         let start = a.pos();
         if let Some(save_mask) = spec_fp_start[k] {
             emit_spec_fp_save(&mut a, save_mask, xmm_remap);
+            v14_spilled = None;
         }
         if !peel_entry_phase {
             guest_len += i.len();
@@ -8617,6 +8636,8 @@ pub fn compile_trace_into_scratch(
             && i.op0_register().is_xmm()
             && i.op1_register().is_xmm()
             && i.op0_register() != i.op1_register()
+            && emit::xmm_host(i.op0_register(), xmm_remap).is_some()
+            && emit::xmm_host(i.op1_register(), xmm_remap).is_some()
             && t.fall_idx[k] == Some(k + 1)
             && t.fall_idx[k + 1] == Some(k + 2)
             && (linear || (!joins[k + 1] && !joins[k + 2]))
@@ -9570,6 +9591,8 @@ pub fn compile_trace_into_scratch(
         }
         if let Some(end) = spec_fp_end[k] {
             let nan_start = a.pos();
+            // `emit_fp_nan_checks` may clobber `v14` even when `clobbered_nzcv` is false (4xf32 path).
+            v14_spilled = None;
             // Keep the original NZCV liveness contract on both paths.
             let deferred = scalar_misses
                 .last_mut()
@@ -9765,6 +9788,8 @@ pub fn compile_trace_into_scratch(
             }
             if let Some(br) = peel_skip.take() {
                 a.patch(br);
+                xmm_all_zero = 0;
+                v14_spilled = None;
                 if loop_peel_len > 1 {
                     lazy_clear = false;
                     zext = [0u8; 16];
@@ -9774,8 +9799,6 @@ pub fn compile_trace_into_scratch(
                     t0_mem = None;
                     prev_store = None;
                     aligned16_mask = 0;
-                    xmm_all_zero = 0;
-                    v14_spilled = None;
                     xmm_alias = [0xffu8; 16];
                 }
             }

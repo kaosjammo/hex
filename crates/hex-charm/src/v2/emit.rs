@@ -6778,9 +6778,22 @@ fn emit_simd_fast(
                 && let Some(v) = dst_host
             {
                 let idx = imm & 3;
+                let src_v = if i.op1_register().is_xmm()
+                    && ctx.xmm_alias[dst_num] == i.op1_register().number() as u8
+                {
+                    if let Some(sv) = xmm_host(i.op1_register(), ctx.xmm_remap) {
+                        sv
+                    } else {
+                        v
+                    }
+                } else {
+                    v
+                };
                 if idx != 0 {
                     let imm5 = (idx << 3) | 4;
-                    a.emit(0x5e00_0400 | (imm5 << 16) | (v << 5) | v); // mov s_v, v_v.s[idx]
+                    a.emit(0x5e00_0400 | (imm5 << 16) | (src_v << 5) | v); // mov s_v, v_src.s[idx]
+                } else if src_v != v {
+                    a.emit(0x1e20_4000 | (src_v << 5) | v); // fmov s_v, s_src
                 }
                 return Outcome::keep();
             }
@@ -6870,9 +6883,9 @@ fn emit_simd_fast(
                     if let Some(d) = xmm_host(i.op0_register(), ctx.xmm_remap) {
                         a.emit(0x1e604000 | (s << 5) | d);
                     } else {
-                        if s != 14 {
-                            a.emit(0x1e604000 | (s << 5) | 14);
-                        }
+                        // Always emit `fmov d14, d_s` even when `s == 14` (e.g. `v14_spilled` hit)
+                        // so bits 127:64 of `q14` are architecturally zeroed before the 128-bit store!
+                        a.emit(0x1e604000 | (s << 5) | 14);
                         a.vstr_uimm(14, 17, off::xmm(i.op0_register().number()), 128);
                     }
                     Outcome::keep()

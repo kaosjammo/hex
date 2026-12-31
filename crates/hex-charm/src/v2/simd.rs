@@ -50,7 +50,7 @@ pub(super) fn update_v14_spilled(state: &mut Option<u8>, words: &[u32], allow_lo
                     // Pure GPR load/store: only invalidate if writing through `x17` (`Ctx`).
                     if rn == 17 {
                         let is_uimm_ldr = (w & 0x3f40_0000) == 0x3940_0000;
-                        let is_ldur = (w & 0x3f20_0c00) == 0x3840_0000;
+                        let is_ldur = (w & 0x3f60_0c00) == 0x3840_0000;
                         if !(is_uimm_ldr || is_ldur) {
                             *state = None;
                         }
@@ -79,11 +79,12 @@ pub(super) fn update_v14_spilled(state: &mut Option<u8>, words: &[u32], allow_lo
                 // FCMP/FCMPE write NZCV only.
                 let is_fcmp = (w & 0xff20_fc07) == 0x1e20_2000;
                 // Scalar FP->GPR moves/converts and vector UMOV write GPR only.
-                let is_fp_to_gpr = (w & 0x7f3f_fc00) == 0x1e26_0000 // fmov w, s
-                    || (w & 0x7f3f_fc00) == 0x1e66_0000 // fmov x, d
+                // Mask opcode[2:1] (`0x7f3e_fc00`) so SCVTF/UCVTF/FMOV(GPR->FP) are NOT matched!
+                let is_fp_to_gpr = (w & 0xffff_fc00) == 0x1e26_0000 // fmov w, s
+                    || (w & 0xffff_fc00) == 0x9e66_0000 // fmov x, d
                     || (w & 0xbfe0_fc00) == 0x0e00_3c00 // umov w/x, v.lane
-                    || (w & 0x7f38_fc00) == 0x1e38_0000 // fcvtzs w/x, s/d
-                    || (w & 0x7f38_fc00) == 0x1e20_0000; // fcvtns w/x, s/d
+                    || (w & 0x7f3e_fc00) == 0x1e38_0000 // fcvtzs/fcvtzu w/x, s/d
+                    || (w & 0x7f3e_fc00) == 0x1e20_0000; // fcvtns/fcvtnu w/x, s/d
                 if !(is_fcmp || is_fp_to_gpr) && (w & 31) == 14 {
                     *state = None;
                 }
@@ -338,6 +339,7 @@ pub(super) fn try_fuse_movmskps_test_je(
         || i1.op0_kind() != OpKind::Register
         || i1.op1_kind() != OpKind::Register
         || i1.op0_register() != i1.op1_register()
+        || emit::is_high_byte(i1.op0_register())
         || i1.op0_register().full_register() != i0.op0_register().full_register()
     {
         return None;
@@ -866,5 +868,199 @@ mod tests {
         let (w7, _) = compile_x86(&movmsk_loop, true);
         assert!(w7.contains(&0xf201_013f), "expected tst x9, #0x8000000080000000");
         assert!(!w7.iter().any(|&w| (w & 0xffff_fc00) == 0x6f21_0400), "must not emit serial ushr");
+    }
+
+    #[test]
+    fn wave10_review_regression_guards() {
+        // Finding #1: SCVTF / UCVTF / FMOV(GPR->FP) writing v14 and STUR to [x17] MUST invalidate
+        // `v14_spilled`, while true FP->GPR ops (FMOV w/x<-s/d, FCVTZS/FCVTNS) and LDUR [x17] preserve it.
+        for &clobber in &[
+            0x1e22_000eu32, // scvtf s14, w0
+            0x9e62_000eu32, // scvtf d14, x0
+            0x1e23_000eu32, // ucvtf s14, w0
+            0x1e27_00ceu32, // fmov s14, w6
+            0x9e67_00ceu32, // fmov d14, x6
+            0xf801_0226u32, // stur x6, [x17, #0x10]
+        ] {
+            let mut st = Some(14);
+            update_v14_spilled(&mut st, &[clobber], false);
+            assert_eq!(st, None, "word {clobber:#010x} must invalidate v14_spilled");
+        }
+        for &preserve in &[
+            0x1e26_000eu32, // fmov w14, s0
+            0x9e66_000eu32, // fmov x14, d0
+            0x1e38_000eu32, // fcvtzs w14, s0
+            0x9e60_000eu32, // fcvtns x14, d0
+            0xf841_0226u32, // ldur x6, [x17, #0x10]
+        ] {
+            let mut st = Some(15);
+            update_v14_spilled(&mut st, &[preserve], false);
+            assert_eq!(st, Some(15), "word {preserve:#010x} must preserve v14_spilled");
+        }
+
+        // Finding #1 end-to-end trace: spilled xmm14 -> cvtsi2ss xmm0, eax (emits scvtf s14, w8)
+        // -> ucomiss xmm3, xmm14 MUST reload xmm14 instead of reading clobbered s14!
+        let mut t1 = alloc::vec::Vec::new();
+        for r in 0..14u8 {
+            if r < 8 {
+                t1.extend_from_slice(&[0xf3, 0x0f, 0x58, 0xc0 | (r << 3)]);
+            } else {
+                t1.extend_from_slice(&[0xf3, 0x44, 0x0f, 0x58, 0xc0 | ((r - 8) << 3)]);
+            }
+        }
+        t1.extend_from_slice(&[
+            0x45, 0x0f, 0x28, 0xf7, // movaps xmm14, xmm15 (loads xmm15 into q14, stores xmm14 -> v14_spilled=Some(14))
+            0xf3, 0x0f, 0x2a, 0xc0, // cvtsi2ss xmm0, eax (upper 96 live -> scvtf s14, w8; mov v0.s[0], v14.s[0])
+            0x41, 0x0f, 0x2e, 0xde, // ucomiss xmm3, xmm14 (MUST reload xmm14!)
+            0xc3,
+        ]);
+        let (w_t1, hot_t1) = compile_x86(&t1, false);
+        assert!(
+            !w_t1[..hot_t1].contains(&0x1e2e_2060),
+            "ucomiss xmm3, xmm14 must NOT read clobbered s14 after scvtf s14"
+        );
+
+        // Finding #2: `movq xmm14, xmm15` when `v14_spilled == Some(15)` MUST emit `fmov d14, d14`
+        // to zero upper 64 bits before storing 128-bit `q14` to `xmm14`!
+        let mut t2 = alloc::vec::Vec::new();
+        for r in 0..14u8 {
+            if r < 8 {
+                t2.extend_from_slice(&[0xf3, 0x0f, 0x58, 0xc0 | (r << 3)]);
+            } else {
+                t2.extend_from_slice(&[0xf3, 0x44, 0x0f, 0x58, 0xc0 | ((r - 8) << 3)]);
+            }
+        }
+        t2.extend_from_slice(&[
+            0x44, 0x0f, 0x28, 0xf8, // movaps xmm15, xmm0 -> str q0 -> wait: use spilled chain to set v14_spilled=Some(15)
+            0x0f, 0x57, 0xf6, // xorps xmm6, xmm6
+            0x44, 0x0f, 0x28, 0xfe, // movaps xmm15, xmm6
+            0xf3, 0x44, 0x0f, 0x5c, 0xfa, // subss xmm15, xmm2 -> str q14, [x17, #0x1b0] (v14_spilled=Some(15))
+            0xf3, 0x45, 0x0f, 0x7e, 0xf7, // movq xmm14, xmm15 (hits v14_spilled=Some(15)!)
+            0xc3,
+        ]);
+        let (w_t2, hot_t2) = compile_x86(&t2, false);
+        assert!(
+            w_t2[..hot_t2].contains(&0x1e60_41ce),
+            "movq xmm14, xmm15 must emit fmov d14, d14 to zero upper 64 bits"
+        );
+
+        // Finding #3: `spec_fp_start` / `spec_fp_end` clobber `v14`; spilled xmm15 read afterwards
+        // MUST reload from `[x17, #0x1b0]` instead of reading stale `s14`.
+        let mut t3 = alloc::vec::Vec::new();
+        for r in 0..14u8 {
+            if r < 8 {
+                t3.extend_from_slice(&[0xf3, 0x0f, 0x58, 0xc0 | (r << 3)]);
+            } else {
+                t3.extend_from_slice(&[0xf3, 0x44, 0x0f, 0x58, 0xc0 | ((r - 8) << 3)]);
+            }
+        }
+        t3.extend_from_slice(&[
+            0x45, 0x0f, 0x28, 0xff, // movaps xmm15, xmm15 (loads/stores q14 -> v14_spilled=Some(15))
+            0x0f, 0x59, 0xc1, // mulps xmm0, xmm1 (spec_fp window start!)
+            0x0f, 0x58, 0xc2, // addps xmm0, xmm2
+            0x0f, 0x59, 0xc3, // mulps xmm0, xmm3
+            0x0f, 0x58, 0xc4, // addps xmm0, xmm4 (spec_fp window end -> emit_fp_nan_checks clobbers v14!)
+            0x41, 0x0f, 0x2e, 0xdf, // ucomiss xmm3, xmm15 (MUST reload xmm15!)
+            0xc3,
+        ]);
+        let (w_t3, hot_t3) = compile_x86(&t3, true);
+        assert!(
+            !w_t3[..hot_t3].contains(&0x1e2e_2060),
+            "ucomiss xmm3, xmm15 after spec_fp_end must NOT read clobbered s14"
+        );
+
+        // Finding #4: Dead `movaps` elision MUST NOT fire when `d` or `s` is spilled (xmm14/xmm15),
+        // AND when host-mapped with dead upper 96 bits `shufps` must read `s` (not stale `d`).
+        let mut t4 = alloc::vec::Vec::new();
+        for r in 0..14u8 {
+            if r < 8 {
+                t4.extend_from_slice(&[0xf3, 0x0f, 0x58, 0xc0 | (r << 3)]);
+            } else {
+                t4.extend_from_slice(&[0xf3, 0x44, 0x0f, 0x58, 0xc0 | ((r - 8) << 3)]);
+            }
+        }
+        t4.extend_from_slice(&[
+            0x45, 0x0f, 0x28, 0xf7, // movaps xmm14, xmm15 (BOTH spilled!)
+            0xf3, 0x0f, 0x58, 0xd3, // addss xmm2, xmm3
+            0x45, 0x0f, 0xc6, 0xf7, 0x00, // shufps xmm14, xmm15, 0x00
+            0xc3,
+        ]);
+        let (w_t4, hot_t4) = compile_x86(&t4, false);
+        assert!(
+            w_t4[..hot_t4].contains(&STR_Q14_XMM14),
+            "spilled movaps xmm14, xmm15 must NOT be elided"
+        );
+        // Host-mapped elided copy + dead upper-96 shufps $0x55 must read v8.s[1] (NOT stale v11.s[1])!
+        let t4_host = [
+            0x45, 0x0f, 0x28, 0xd8, // movaps xmm11, xmm8
+            0xf3, 0x45, 0x0f, 0x58, 0xd1, // addss xmm10, xmm9
+            0x45, 0x0f, 0xc6, 0xd8, 0x55, // shufps xmm11, xmm8, 0x55
+            0xf3, 0x44, 0x0f, 0x11, 0x1f, // movss [rdi], xmm11 (only reads lane 0 -> upper 96 dead? Wait: can_fault -> use ucomiss+overwrite!)
+            0xc3,
+        ];
+        let _ = compile_x86(&t4_host, false);
+        let t4_dead96 = [
+            0x45, 0x0f, 0x28, 0xd8, // movaps xmm11, xmm8
+            0xf3, 0x45, 0x0f, 0x58, 0xd1, // addss xmm10, xmm9
+            0x45, 0x0f, 0xc6, 0xd8, 0x55, // shufps xmm11, xmm8, 0x55
+            0x41, 0x0f, 0x2e, 0xc3, // ucomiss xmm0, xmm11 (reads only lane 0!)
+            0x45, 0x0f, 0x57, 0xdb, // xorps xmm11, xmm11 (kills upper 96 of xmm11!)
+            0xc3,
+        ];
+        let (w_t4d, hot_t4d) = compile_x86(&t4_dead96, false);
+        // Must read v8.s[1] (mov s11, v8.s[1] = 0x5e0c_050b or dup v11.4s, v8.s[1] = 0x4e0c_050b),
+        // NEVER mov s11, v11.s[1] (0x5e0c_056b)!
+        assert!(
+            !w_t4d[..hot_t4d].contains(&0x5e0c_056b),
+            "dead-upper-96 shufps after elided copy must NOT read stale dst lane"
+        );
+        assert!(
+            w_t4d[..hot_t4d].contains(&0x5e0c_050b) || w_t4d[..hot_t4d].contains(&0x4e0c_050b),
+            "dead-upper-96 shufps after elided copy must read src lane v8.s[1]"
+        );
+
+        // Finding #5: `movmskps eax, xmm0; test ah, ah; je loop` MUST NOT fuse!
+        let movmsk_ah = [
+            0x48, 0x83, 0xc1, 0x01, // add rcx, 1
+            0x0f, 0x50, 0xc0, // movmskps eax, xmm0
+            0x84, 0xe4, // test ah, ah
+            0x74, 0xf5, // je 0
+            0x48, 0x83, 0xc1, 0x01, // add rcx, 1
+            0xc3,
+        ];
+        let (w_ah, _) = compile_x86(&movmsk_ah, true);
+        assert!(
+            !w_ah.contains(&0xf201_013f),
+            "movmskps eax + test ah, ah + je must NOT fuse into tst #0x8000000080000000"
+        );
+
+        // Finding #6: `loop_peel_len == 1` must unconditionally reset `v14_spilled` / `xmm_all_zero`
+        // at the `peel_skip` join (even when `loop_peel_len == 1`).
+        // Loop starts at 0 with `movaps xmm15, [rsp]` (`rsp_invariant = true` -> `loop_peel_len == 1`,
+        // sets `v14_spilled = Some(15)`), followed by `add rcx, 1` (all-flag killer that preserves `v14`)
+        // and `ucomiss xmm3, xmm15` (would wrongly emit `fcmp s3, s14` if `peel_skip` did not reset!).
+        let mut peel1_spill = alloc::vec::Vec::new();
+        peel1_spill.extend_from_slice(&[
+            0x44, 0x0f, 0x28, 0x3c, 0x24, // 0: movaps xmm15, [rsp] (peeled len = 1!)
+            0x48, 0x83, 0xc1, 0x01, // 5: add rcx, 1 (kills ALL flags; preserves v14!)
+            0x41, 0x0f, 0x2e, 0xdf, // 9: ucomiss xmm3, xmm15 (must reload after peel_skip reset!)
+        ]);
+        for r in 0..14u8 {
+            if r < 8 {
+                peel1_spill.extend_from_slice(&[0xf3, 0x0f, 0x58, 0xc0 | (r << 3)]);
+            } else {
+                peel1_spill.extend_from_slice(&[0xf3, 0x44, 0x0f, 0x58, 0xc0 | ((r - 8) << 3)]);
+            }
+        }
+        peel1_spill.extend_from_slice(&[
+            0x48, 0x83, 0xf9, 0x08, // cmp rcx, 8
+        ]);
+        let rel = (0isize - (peel1_spill.len() as isize + 2)) as i8;
+        peel1_spill.extend_from_slice(&[0x75, rel as u8, 0xeb, 0x20]); // jne 0; jmp +0x20 (no ret!)
+        let (w_p1, hot_p1) = compile_x86(&peel1_spill, false);
+        assert!(
+            !w_p1[..hot_p1].contains(&0x1e2e_2060),
+            "peel_skip join (loop_peel_len == 1) must reset v14_spilled before ucomiss xmm3, xmm15"
+        );
     }
 }
