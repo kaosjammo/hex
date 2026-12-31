@@ -4721,9 +4721,10 @@ fn v2_wave10_review_regression_guards() {
         b_movups_u.flag_recipes,
         b_movups_u.code
     );
-    // `ldmxcsr [0x140005008]` can `#GP(0)` on reserved MXCSR bits -> MUST stay faulting!
+    // `ldmxcsr [0x140005008]` can `#GP(0)` on reserved MXCSR bits -> MUST stay faulting
+    // even when `rip_w_pages` IS populated by a prior store on the same page!
     let ldmxcsr_same_page = [
-        0x48, 0x8b, 0x05, 0xf9, 0x0f, 0x00, 0x00, // 0x4000: mov rax, [0x140005000]
+        0x48, 0x89, 0x05, 0xf9, 0x0f, 0x00, 0x00, // 0x4000: mov [0x140005000], rax (proves rip_w_pages!)
         0x39, 0xca, // 0x4007: cmp edx, ecx
         0x0f, 0xae, 0x15, 0xf8, 0x0f, 0x00, 0x00, // 0x4009: ldmxcsr [0x140005008]
         0x31, 0xc0,
@@ -4796,5 +4797,62 @@ fn v2_wave10_review_regression_guards() {
             .any(|&w| (w & 0xffff_fc00) == 0x889f_fc00),
         "HIGH-8 positive control: unpublished mulx result must keep [rsp+0x20] barrier-free, got {:08x?}",
         &b_pic.code[..b_pic.cold_offset / 4]
+    );
+
+    // Signoff Fix #1 (CRITICAL-4 bounded-index): `xchg dword ptr [rsp + rcx*2], eax` on private
+    // RSP with bounded `rcx` can STILL alignment-fault on odd `rcx` via `SWPAL`/`LDAXR` and MUST
+    // stay faulting! (Positive control: plain `mov dword ptr [rsp + rcx*2], eax` is non-faulting.)
+    let xchg_rsp_idx = [
+        0x89, 0x1c, 0x24, // mov [rsp], ebx (w_span[RSP] = [0, 4))
+        0x89, 0x5c, 0x24, 0x10, // mov [rsp+0x10], ebx (w_span[RSP] = [0, 0x14))
+        0x83, 0xe1, 0x03, // and ecx, 3 (gpr_max_u[RCX] = 3 -> [0..10) within [0..0x14))
+        0x44, 0x39, 0xc2, // cmp edx, r8d
+        0x87, 0x04, 0x4c, // xchg dword ptr [rsp+rcx*2], eax (atomic -> MUST stay faulting!)
+        0x31, 0xc0,
+        0xc3,
+    ];
+    let b_xri = compile_with(mt_cfg, 0x14000_4000, &xchg_rsp_idx);
+    assert!(
+        preserves_cmp_flags(&b_xri),
+        "bounded-index `xchg dword ptr [rsp+rcx*2], eax` must stay faulting, recipes={:?} code={:08x?}",
+        b_xri.flag_recipes,
+        b_xri.code
+    );
+    let mut mov_rsp_idx = xchg_rsp_idx;
+    mov_rsp_idx[13] = 0x89; // `mov dword ptr [rsp+rcx*2], eax` (plain private-RSP store -> non-faulting!)
+    let b_mri = compile_with(mt_cfg, 0x14000_4000, &mov_rsp_idx);
+    assert!(
+        !preserves_cmp_flags(&b_mri),
+        "positive control: bounded-index plain `mov [rsp+rcx*2], eax` should be non-faulting, recipes={:?} code={:08x?}",
+        b_mri.flag_recipes,
+        b_mri.code
+    );
+
+    // Signoff Fix #2 (CRITICAL-2 `emit_setcc`): `setp byte ptr [0x140005000]` flushes lazy flags
+    // via `resolve_cond` (`blr x10`) BEFORE `mem_addr` and MUST re-materialize `x12` after `blr`!
+    let setp_ea_flush = [
+        0x48, 0x8b, 0x05, 0xf9, 0x0f, 0x00, 0x00, // 0x4000: mov rax, [0x140005000] (sets EaCache::Const)
+        0x39, 0xca, // 0x4007: cmp edx, ecx
+        0x0f, 0x9a, 0x05, 0xf0, 0x0f, 0x00, 0x00, // 0x4009: setp byte ptr [0x140005000] (flushes via blr x10!)
+        0x31, 0xc0,
+        0xc3,
+    ];
+    let b_setp = compile_with(st_cfg, 0x14000_4000, &setp_ea_flush);
+    let hot_setp = &b_setp.code[..b_setp.cold_offset / 4];
+    let setp_blr = hot_setp
+        .iter()
+        .position(|&w| w == 0xd63f_0140)
+        .expect("setp after cmp must flush lazy flags via blr x10");
+    let setp_strb = hot_setp
+        .iter()
+        .position(|&w| w == 0x3900_0186) // strb w6, [x12]
+        .expect("setp [0x140005000] must emit strb w6, [x12]");
+    assert!(
+        setp_strb > setp_blr
+            && hot_setp[setp_blr + 1..setp_strb]
+                .iter()
+                .any(|&w| (w & 31) == 12),
+        "emit_setcc MUST re-materialize x12 AFTER `blr x10` flush and BEFORE `strb w6, [x12]`, got {:08x?}",
+        hot_setp
     );
 }

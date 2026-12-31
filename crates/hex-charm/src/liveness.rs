@@ -1642,7 +1642,7 @@ pub(crate) fn analyse_v2_into(
             && t.leaf_entry_push[k].is_none()
             && !i.is_string_instruction()
             && !i.is_stack_instruction()
-            && !i.has_lock_prefix()
+            && !atomic_k
             && !matches!(i.mnemonic(), Div | Idiv | Movaps | Movapd | Movdqa)
             && i.segment_prefix() == iced_x86::Register::None
             && i.memory_base().is_gpr64()

@@ -4675,8 +4675,13 @@ fn emit_cmov(
     }
 }
 
-fn emit_setcc(a: &mut Asm, i: &I, cur_nzcv: Option<Nzcv>, ctx: EmitCtx) -> Outcome {
+fn emit_setcc(a: &mut Asm, i: &I, cur_nzcv: Option<Nzcv>, mut ctx: EmitCtx) -> Outcome {
     let (cc, kept) = resolve_cond(a, i, cur_nzcv);
+    if !kept {
+        ctx.ea = EaCache::None;
+        ctx.ea_extra = [(10, None), (9, None)];
+        ctx.ea_extra_ok = false;
+    }
     match i.op0_kind() {
         OpKind::Register => {
             let r = i.op0_register();

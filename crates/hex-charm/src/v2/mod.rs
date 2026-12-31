@@ -7068,7 +7068,13 @@ pub fn compile_trace_into_scratch(
             || live.as_ref().is_some_and(|l| l.dec_t2_idx == Some(k as u16))
             || strip_mine.as_ref().is_some_and(|sm| k + 1 == sm.tail);
         let may_flush_before_mem = matches!(i.mnemonic(), Adc | Sbb | Adcx | Adox)
-            || (matches!(i.mnemonic(), Inc | Dec) && mask != 0 && (live_out & iced_x86::RflagsBits::CF) != 0);
+            || (matches!(i.mnemonic(), Inc | Dec) && mask != 0 && (live_out & iced_x86::RflagsBits::CF) != 0)
+            || (i.op0_kind() == OpKind::Memory
+                && matches!(
+                    i.mnemonic(),
+                    Setb | Setae | Seta | Setbe | Sete | Setne | Seto | Setno | Sets | Setns
+                        | Setp | Setnp | Setl | Setge | Setle | Setg
+                ));
         let rax_dead = matches!(i.mnemonic(), Mul | Imul)
             && i.op_count() == 1
             && hex_spell::width(i, 0) == 64
