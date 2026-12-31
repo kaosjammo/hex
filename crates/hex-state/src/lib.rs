@@ -96,15 +96,31 @@ pub struct GuestState {
     pub fpu_sw: u16, // +0x0b2
     /// x87 FPU tag word.
     pub fpu_tw: u16, // +0x0b4
-    pub _pad0: u16, // +0x0b6
+    // Compact fault-replay descriptor for a guarded x87 arithmetic step.
+    pub x87_replay: u16, // +0x0b6
     pub _pad1: u64, // +0x0b8
     /// 16 × 128-bit XMM registers (low 64, high 64).
     pub xmm: [[u64; 2]; 16], // +0x0c0 .. +0x1c0
     /// Upper 128-bit halves for YMM0..YMM15 (AVX).
     pub ymm_hi: [[u64; 2]; 16], // +0x1c0 .. +0x2c0
-    /// 8 × x87 stack registers (IEEE-754 f64 bit patterns for deterministic comparison).
+    /// 8 × x87 64-bit significands (paired with `x87_se` for binary80 state).
     pub x87_st: [u64; 8], // +0x2c0 .. +0x300
+    /// 8 × x87 16-bit sign + biased exponent halves.
+    pub x87_se: [u16; 8], // +0x300 .. +0x310
+    /// Staging buffer for x87 helper returns and deferred binary80 shadow values.
+    pub x87_result: [u64; 2], // +0x310 .. +0x320
+    /// Last x87 instruction pointer.
+    pub x87_ip: u64, // +0x320
+    /// Last x87 data operand pointer.
+    pub x87_dp: u64, // +0x328
+    /// Low 11 bits: last x87 opcode; bit 16: data pointer valid.
+    pub x87_info: u64, // +0x330
+    /// Pending x87/SIMD fault metadata for trap recovery.
+    pub x87_fault: u64, // +0x338 .. +0x340
 }
+
+// Host virtual address width used to canonicalise 64-bit x87 pointers in FXRSTOR64/context restore.
+pub const X87_POINTER_BITS: u32 = 48;
 
 impl Default for GuestState {
     fn default() -> Self {
@@ -120,11 +136,17 @@ impl Default for GuestState {
             fpu_cw: 0x027f,
             fpu_sw: 0,
             fpu_tw: 0xffff,
-            _pad0: 0,
+            x87_replay: 0,
             _pad1: 0,
             xmm: [[0; 2]; 16],
             ymm_hi: [[0; 2]; 16],
             x87_st: [0; 8],
+            x87_se: [0; 8],
+            x87_result: [0; 2],
+            x87_ip: 0,
+            x87_dp: 0,
+            x87_info: 0,
+            x87_fault: 0,
         }
     }
 }
@@ -145,9 +167,16 @@ pub mod offsets {
     pub const FPU_CW: usize = offset_of!(GuestState, fpu_cw);
     pub const FPU_SW: usize = offset_of!(GuestState, fpu_sw);
     pub const FPU_TW: usize = offset_of!(GuestState, fpu_tw);
+    pub const X87_REPLAY: usize = offset_of!(GuestState, x87_replay);
     pub const XMM: usize = offset_of!(GuestState, xmm);
     pub const YMM_HI: usize = offset_of!(GuestState, ymm_hi);
     pub const X87_ST: usize = offset_of!(GuestState, x87_st);
+    pub const X87_SE: usize = offset_of!(GuestState, x87_se);
+    pub const X87_RESULT: usize = offset_of!(GuestState, x87_result);
+    pub const X87_IP: usize = offset_of!(GuestState, x87_ip);
+    pub const X87_DP: usize = offset_of!(GuestState, x87_dp);
+    pub const X87_INFO: usize = offset_of!(GuestState, x87_info);
+    pub const X87_FAULT: usize = offset_of!(GuestState, x87_fault);
 
     pub const fn gpr(index: usize) -> usize {
         GPR + index * 8
@@ -170,10 +199,17 @@ pub mod offsets {
         assert!(EXIT_KIND == 0x0a0);
         assert!(MXCSR == 0x0a4);
         assert!(EXIT_AUX == 0x0a8);
+        assert!(X87_REPLAY == 0x0b6);
         assert!(XMM == 0x0c0);
         assert!(YMM_HI == 0x1c0);
         assert!(X87_ST == 0x2c0);
-        assert!(core::mem::size_of::<GuestState>() == 0x300);
+        assert!(X87_SE == 0x300);
+        assert!(X87_RESULT == 0x310);
+        assert!(X87_IP == 0x320);
+        assert!(X87_DP == 0x328);
+        assert!(X87_INFO == 0x330);
+        assert!(X87_FAULT == 0x338);
+        assert!(core::mem::size_of::<GuestState>() == 0x340);
     };
 }
 

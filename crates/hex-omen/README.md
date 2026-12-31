@@ -17,7 +17,7 @@ worker protocol with trusted input. The generated code has direct access to
 the process address space.
 
 Each request contains a little-endian 16-bit instruction byte count, the
-instruction bytes, the 768-byte GuestState and a 4 KiB scratch image. The
+instruction bytes, the 832-byte GuestState and a 4 KiB scratch image. The
 reply is the resulting state and scratch image. The native trampoline
 captures GPRs, XMM registers, RFLAGS and MXCSR. Landing pads record the
 actual next RIP. The case specifies the dispatcher exit expected for each

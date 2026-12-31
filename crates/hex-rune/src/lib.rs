@@ -21,6 +21,8 @@ mod jit_map;
 #[cfg(target_arch = "arm64ec")]
 #[macro_use]
 mod runtime;
+#[cfg(any(test, target_arch = "arm64ec"))]
+mod continuation;
 #[cfg(target_arch = "arm64ec")]
 mod dispatch;
 #[cfg(target_arch = "arm64ec")]

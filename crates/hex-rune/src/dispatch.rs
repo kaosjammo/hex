@@ -1,5 +1,5 @@
 use crate::{
-    config, context, cpu,
+    config, context, continuation, cpu,
     profile::{self, Phase::*},
     runtime::{area, fatal, teb},
 };
@@ -279,28 +279,71 @@ fn fail_at(reason: &str, rip: u64, len: usize) -> ! {
     ))
 }
 
-fn ec(pc: u64) -> bool {
+pub(crate) fn ec(pc: u64) -> bool {
     pc < 0x0000_8000_0000_0000 && unsafe { RtlIsEcCode(pc) != 0 }
 }
 
-fn transfer(state: &mut GuestState) -> ! {
-    let f = state.rip;
+// Hangover may omit x87 from the subsequent NtContinue. Sample the live
+// exception context on return from a nested guest callback, before Wine
+// releases it. Never follow a pointer supplied by the guest handler.
+unsafe fn callback_frame(state: &GuestState) -> Option<(usize, usize)> {
+    unsafe {
+        let frame = *((area() + 0x30) as *const usize);
+        if frame != core::ptr::from_ref(state) as usize {
+            return None;
+        }
+        let size = core::mem::size_of::<GuestState>();
+        let parent = *((frame + size) as *const usize);
+        // The trampoline allocates a 32 KiB stack and four link words.
+        if parent != frame + size + 32 + 0x8000 {
+            return None;
+        }
+        let ctx = *((parent + size + 8) as *const usize);
+        let rsp = state.gpr[RSP];
+        if rsp < (frame + size + 32) as u64 || ctx < rsp as usize || ctx > parent - 0x1a0 {
+            return None;
+        }
+        Some((parent, ctx))
+    }
+}
+
+unsafe fn finish_callback(state: &GuestState) {
+    unsafe {
+        let Some((parent, ctx)) = callback_frame(state) else {
+            return;
+        };
+        let mut image = [0; 0x1a0];
+        if read(ctx as u64, &mut image) == image.len() {
+            context::handler_return(&mut *(parent as *mut GuestState), &image);
+        }
+    }
+}
+
+const EC_RETURN: u32 = 0xd63f0200; // blr x16
+
+fn ec_hint(f: u64) -> u32 {
     let mut hint = [0; 4];
     if f < 4 || f & 3 != 0 || read(f - 4, &mut hint) != 4 {
         fail_at("invalid EC target", f, 15)
     }
-    let word = u32::from_le_bytes(hint);
-    if word == 0xd63f0200 {
+    u32::from_le_bytes(hint)
+}
+
+fn transfer(state: &mut GuestState, word: u32) -> ! {
+    let f = state.rip;
+    if word == EC_RETURN {
         if state.gpr[RSP] & 15 != 0 {
             fail_at("unaligned continuation", f, 15)
         }
         trace!("EC continuation rip={f:#x} rsp={:#x}", state.gpr[RSP]);
         unsafe {
             (*profile::local()).switch(Ec);
+            finish_callback(state);
             hex_rune_call_ec(state, 0, f)
         }
     }
     let entry = f.wrapping_add_signed((word & !3) as i32 as i64);
+    let mut hint = [0; 4];
     let mut ret = [0; 8];
     if entry == f
         || !ec(entry)
@@ -533,6 +576,9 @@ fn compile_v2_fast(
                 last_ro = crate::tso_guard::ro_span_of(rip).unwrap_or((0, 0));
             }
             let read_guest = |ip: u64, out: &mut [u8]| {
+                if ip != rip && continuation::is_import(ip) {
+                    return 0;
+                }
                 let page = ip >> 12;
                 if page != last_non_ec_page {
                     if ip != rip && ec(ip) {
@@ -588,7 +634,7 @@ fn compile_v2_fast(
                 read_guest,
                 crate::tso_guard::is_unaligned,
                 crate::tso_guard::is_readonly,
-                ec,
+                |ip| continuation::is_import(ip) || ec(ip),
                 hex_ward::contains,
             );
             if meta.guest_len == 0 && meta.unimplemented_rip.is_none() {
@@ -1078,16 +1124,9 @@ fn compile_ec_stub_entry(
     epoch: u64,
     cfg: config::Config,
     kind: EcExportKind,
+    word: u32,
 ) -> Option<CompiledEntry> {
     let mut hint = [0; 4];
-    if f < 4 || f & 3 != 0 || read(f - 4, &mut hint) != 4 {
-        return None;
-    }
-    let word = u32::from_le_bytes(hint);
-    if word == 0xd63f0200 {
-        // EC return continuation: handled via transfer() / hex_rune_call_ec.
-        return None;
-    }
     let entry_thunk = f.wrapping_add_signed((word & !3) as i32 as i64);
     if entry_thunk == f || !ec(entry_thunk) || read(entry_thunk, &mut hint) != 4 {
         return None;
@@ -1182,10 +1221,18 @@ unsafe extern "C" fn hex_rune_dispatch(raw: *mut GuestState, source: u64) -> ! {
     }
     let cfg = config::get();
     unsafe {
-        if source == 3 {
+        if matches!(source, 3 | 4) {
             let ctx = *((area() + 0x18) as *const *const u8);
-            raw.write(context::load(ctx, teb()));
-        } else if source == 0 {
+            let mut resumed = context::load(ctx, teb());
+            (*local).restores.enter(raw as usize, Some(&mut resumed));
+            if source == 4 {
+                context::resume_fault(&mut resumed, &mut *raw);
+            }
+            raw.write(resumed);
+        } else {
+            (*local).restores.enter(raw as usize, None);
+        }
+        if source == 0 {
             // Assembly has already captured the GPRs, RIP, GS and XMMs.
             // Initialise every other field before forming a typed reference.
             let gpr = core::ptr::addr_of!((*raw).gpr).read();
@@ -1264,7 +1311,7 @@ unsafe extern "C" fn hex_rune_dispatch(raw: *mut GuestState, source: u64) -> ! {
             }
             if !cfg.v2 && !cfg.ibc && ec(state.rip) {
                 t.leave();
-                transfer(state);
+                transfer(state, ec_hint(state.rip));
             }
         }
         t.turns = t.turns.wrapping_add(1);
@@ -1278,7 +1325,10 @@ unsafe extern "C" fn hex_rune_dispatch(raw: *mut GuestState, source: u64) -> ! {
         let rip = state.rip;
         let stamp = t.guard.as_ref().map_or(1, |g| g.epoch());
         let generation = hex_ward::generation();
-        if cfg.v2 && cfg.ibc && t.inline.is_none() {
+        // The v2 entry ABI always uses the header below the slots for lazy
+        // flags, floating-point checkpoints and nested return stacks. With
+        // inline caching disabled keep the slots empty so every probe misses.
+        if cfg.v2 && t.inline.is_none() {
             let ibc = hex_charm::v2::Ibc::default();
             let ptr = ibc.ptr() as usize;
             t.inline = Some(ibc);
@@ -1303,8 +1353,45 @@ unsafe extern "C" fn hex_rune_dispatch(raw: *mut GuestState, source: u64) -> ! {
             let entry = match hex_ward::lookup(rip) {
                 Ok(entry) => entry,
                 Err(ticket) => {
+                    if cfg.v2
+                        && let Some((target, capture)) = continuation::target(rip, state.gpr[RDX])
+                    {
+                        if let Some((train_pc, _)) = t.pending_pic.take() {
+                            hex_ward::pic_note_unpatchable(train_pc);
+                        }
+                        t.leave();
+                        if capture {
+                            let mut ctx = [0; 0x1a0];
+                            if read(state.gpr[RCX], &mut ctx) == ctx.len()
+                                && let Some(image) = context::Restore::capture(&ctx)
+                            {
+                                unsafe {
+                                    // A VEH can edit the interrupted RSP even on
+                                    // a copied context. Remember its destination
+                                    // only when the direct parent is a fault frame.
+                                    if callback_frame(state).is_some() {
+                                        let link = raw.add(1).cast::<u64>();
+                                        link.add(2).cast::<[u64; 2]>().write(image.destination());
+                                    }
+                                    (*local).restores.push(raw as usize, image);
+                                }
+                            }
+                        }
+                        state.rip = target;
+                        transfer(state, ec_hint(state.rip));
+                    }
                     if (cfg.v2 || cfg.ibc) && ec(rip) {
                         if cfg.v2 {
+                            // Callback returns have no exported name or cacheable
+                            // entry thunk. Skip the PE export walk on every fault.
+                            let word = ec_hint(rip);
+                            if word == EC_RETURN {
+                                if let Some((train_pc, _)) = t.pending_pic.take() {
+                                    hex_ward::pic_note_unpatchable(train_pc);
+                                }
+                                t.leave();
+                                transfer(state, word);
+                            }
                             let need_classify =
                                 effective_single_thread(cfg) || (cfg.ibc && !cfg.profile);
                             let ec_kind = if need_classify {
@@ -1320,7 +1407,7 @@ unsafe extern "C" fn hex_rune_dispatch(raw: *mut GuestState, source: u64) -> ! {
                             if cfg.ibc
                                 && !cfg.profile
                                 && let Some(stub) =
-                                    compile_ec_stub_entry(rip, ticket, stamp, cfg, ec_kind)
+                                    compile_ec_stub_entry(rip, ticket, stamp, cfg, ec_kind, word)
                             {
                                 stub
                             } else {
@@ -1328,14 +1415,14 @@ unsafe extern "C" fn hex_rune_dispatch(raw: *mut GuestState, source: u64) -> ! {
                                     hex_ward::pic_note_unpatchable(train_pc);
                                 }
                                 t.leave();
-                                transfer(state);
+                                transfer(state, word);
                             }
                         } else {
                             t.leave();
                             unsafe {
                                 ProcessPendingCrossProcessEmulatorWork();
                             }
-                            transfer(state);
+                            transfer(state, ec_hint(state.rip));
                         }
                     } else {
                         t.switch(Compile);
@@ -1378,14 +1465,14 @@ unsafe extern "C" fn hex_rune_dispatch(raw: *mut GuestState, source: u64) -> ! {
         t.switch(Exec);
         unsafe {
             if cfg.v2 {
-                let slots = t.inline.as_mut().map_or(core::ptr::null(), |cache| {
+                let cache = t.inline.as_mut().expect("v2 thread context");
+                if cfg.ibc {
                     cache.fill(rip, compiled.host_start);
-                    cache.ptr()
-                });
+                }
                 hex_charm::v2::hex_v2_enter(
                     state,
                     compiled.host_start + 4 * usize::from(cfg.ibc),
-                    slots,
+                    cache.ptr(),
                     cfg.charm.img_anchor,
                 );
             } else {
@@ -1467,6 +1554,9 @@ unsafe extern "C" fn hex_rune_dispatch(raw: *mut GuestState, source: u64) -> ! {
                     state.fpu_cw = 0x37f;
                     state.fpu_sw = 0;
                     state.fpu_tw = 0xffff;
+                    state.x87_ip = 0;
+                    state.x87_dp = 0;
+                    state.x87_info = 0;
                     state.rip = state.rip.wrapping_add(2);
                 } else {
                     fail_at("unimplemented", state.rip, state.exit_aux as usize)

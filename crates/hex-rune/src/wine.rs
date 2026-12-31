@@ -8,6 +8,7 @@ extern "system" fn ProcessInit() -> i32 {
     crate::config::init();
     if crate::config::get().v2 {
         crate::tso_guard::install_veh();
+        crate::continuation::init();
     }
     0
 }
@@ -85,6 +86,48 @@ unsafe extern "system" fn ResetToConsistentState(rec: *mut u8, guest: *mut u8, h
                 return;
             }
             let faulting_insn = (pc as *const u32).read_unaligned();
+            if persistent
+                && exc_code == 0xc000001d
+                && faulting_insn == hex_charm::v2::X87_PENDING_TRAP
+                && let Some(code) = context::pending_exception(&*active)
+            {
+                rec.cast::<u32>().write_unaligned(code);
+                rec.add(0x18).cast::<u32>().write_unaligned(0);
+            }
+            if persistent
+                && exc_code == 0xc000001d
+                && matches!(
+                    faulting_insn,
+                    hex_charm::v2::SIMD_INVALID_TRAP | hex_charm::v2::SIMD_INEXACT_TRAP
+                )
+            {
+                // The conversion staged the MMX transition and MXCSR, but
+                // the destination is still live with its original contents.
+                let code = if faulting_insn == hex_charm::v2::SIMD_INVALID_TRAP {
+                    0xc0000090 // EXCEPTION_FLT_INVALID_OPERATION
+                } else {
+                    0xc000008f // EXCEPTION_FLT_INEXACT_RESULT
+                };
+                rec.cast::<u32>().write_unaligned(code);
+                rec.add(0x18).cast::<u32>().write_unaligned(0);
+            }
+            if persistent
+                && exc_code == 0xc000001d
+                && faulting_insn == hex_charm::v2::FX_INVALID_TRAP
+            {
+                // #GP(0) from an unaligned SIMD operand or a reserved MXCSR bit.
+                rec.cast::<u32>().write_unaligned(0xc0000005);
+                rec.add(0x18).cast::<u32>().write_unaligned(2);
+                rec.add(0x20).cast::<u64>().write_unaligned(0);
+                rec.add(0x28).cast::<u64>().write_unaligned(u64::MAX);
+            }
+            if persistent
+                && exc_code == crate::tso_guard::STATUS_ACCESS_VIOLATION
+                && hex_charm::v2::x87_store_probe(faulting_insn)
+                && rec.add(0x18).cast::<u32>().read_unaligned() >= 2
+            {
+                rec.add(0x20).cast::<u64>().write_unaligned(1);
+            }
             let is_lrcpc2_insn = (faulting_insn & 0x3f20_0c00) == 0x1900_0000;
             let is_lrcpc_insn = persistent
                 && (exc_code == crate::tso_guard::STATUS_DATATYPE_MISALIGNMENT
@@ -111,10 +154,29 @@ unsafe extern "system" fn ResetToConsistentState(rec: *mut u8, guest: *mut u8, h
                     size >= 1 && (eff_addr & ((1u64 << size) - 1)) != 0
                 };
             if !is_lrcpc_insn {
+                let exc_code = rec.cast::<u32>().read_unaligned();
                 crate::runtime::log(format_args!(
                     "fault rip={rip:#x} exception={exc_code:#x} address={:#x}",
                     rec.add(0x28).cast::<u64>().read_unaligned()
                 ));
+            }
+            if persistent
+                && recipe.lhs_reg == hex_state::SCRATCH_T0
+                && recipe.op == hex_state::FlagOp::None
+            {
+                let first = host.add(8 + 8 * 6).cast::<u64>().read_unaligned();
+                let second = host.add(8 + 8 * 7).cast::<u64>().read_unaligned();
+                hex_charm::v2::capture_x87_fault(
+                    &mut *active.cast_mut(),
+                    recipe,
+                    faulting_insn,
+                    first,
+                    second,
+                );
+            }
+            if persistent && (*active).x87_fault != 0 {
+                let rsp = host.add(8 + 8 * 15).cast::<u64>().read_unaligned();
+                hex_charm::v2::recover_x87_location(&mut *active.cast_mut(), rip, rsp);
             }
             context::repair(rec, guest, active, rip);
             if persistent {
@@ -177,6 +239,11 @@ unsafe extern "system" fn ResetToConsistentState(rec: *mut u8, guest: *mut u8, h
                     guest.add(0x78 + 8 * g).cast::<u64>().write_unaligned(x);
                 }
             }
+            // BeginSimulation walks interrupted frames by guest RSP on a
+            // non-local return. The pinned value may have moved since entry.
+            if persistent {
+                (*active.cast_mut()).gpr[hex_state::RSP] = recovered_gpr[hex_state::RSP];
+            }
             let mut flags = (*active).rflags;
             if persistent {
                 let host_x16 = host.add(8 + 8 * 16).cast::<usize>().read();
@@ -223,8 +290,10 @@ unsafe extern "system" fn ResetToConsistentState(rec: *mut u8, guest: *mut u8, h
             }
             local.switch(crate::profile::Phase::Dispatch);
             local.leave();
-            // Mark this frame for reuse by the next BeginSimulation.
-            *((active as usize + 0x308) as *mut usize) = 1;
+            // A non-zero marker selects fault resume in BeginSimulation.
+            // Keep the original CONTEXT address for the handler's return.
+            *((active as usize + core::mem::size_of::<GuestState>() + 8) as *mut usize) =
+                if persistent { guest as usize } else { 1 };
             *(cpu as *mut u8) = 0;
         }
     }

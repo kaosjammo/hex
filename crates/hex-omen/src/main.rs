@@ -42,7 +42,7 @@ fn setup() {
 }
 // GuestState is repr(C), with explicit padding fields and only integers.
 // The two little-endian workers are built against exactly the same layout.
-const _: () = assert!(size_of::<GuestState>() == 768 && cfg!(target_endian = "little"));
+const _: () = assert!(size_of::<GuestState>() == 832 && cfg!(target_endian = "little"));
 fn write_state(out: &mut impl Write, s: &GuestState, mem: &Scratch) -> io::Result<()> {
     let bytes =
         unsafe { std::slice::from_raw_parts(ptr::from_ref(s).cast(), size_of::<GuestState>()) };
@@ -211,6 +211,9 @@ fn contended_lock_xadd() {
                 let handles: Vec<_> = (0..4)
                     .map(|_| {
                         scope.spawn(|| {
+                            // The entry shim writes lazy flags and return-stack
+                            // state into the header preceding this thread's IBC.
+                            let ibc = hex_charm::v2::Ibc::default();
                             let mut s = GuestState::default();
                             s.gpr[hex_state::RSI] = addr;
                             gate.wait();
@@ -224,7 +227,7 @@ fn contended_lock_xadd() {
                                             hex_charm::v2::hex_v2_enter(
                                                 &mut s,
                                                 CODE as usize,
-                                                ptr::null(),
+                                                ibc.ptr(),
                                                 0,
                                             );
                                         } else {

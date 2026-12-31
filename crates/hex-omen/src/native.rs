@@ -6,9 +6,11 @@ use hex_state::offsets as off;
 
 pub const TARGET: u64 = IP + 256;
 const RECORD: u64 = CODE + 4096;
-const HOST_SP: usize = 768;
-const HOST_MXCSR: usize = 776;
-const HOST_CW: usize = 780;
+const HOST_SP: usize = size_of::<GuestState>();
+const HOST_MXCSR: usize = HOST_SP + 8;
+const HOST_FX: usize = HOST_SP + 16;
+const GUEST_FX: usize = HOST_FX + 512;
+const ENV: usize = GUEST_FX + 512;
 struct Stub(Vec<u8>);
 impl Stub {
     fn here(&self) -> u64 {
@@ -62,11 +64,20 @@ impl Stub {
         self.rel(TARGET + 32)
     }
 }
-pub fn run(bytes: &[u8], mut state: GuestState, mut scratch: Scratch) -> (GuestState, Scratch) {
+pub fn run(bytes: &[u8], state: GuestState, scratch: Scratch) -> (GuestState, Scratch) {
+    capture(bytes, state, scratch, false)
+}
+pub fn capture(
+    bytes: &[u8],
+    mut state: GuestState,
+    mut scratch: Scratch,
+    x87: bool,
+) -> (GuestState, Scratch) {
     let mut a = Stub(Vec::new());
     a.bytes(&[0x53, 0x55, 0x41, 0x54, 0x41, 0x55, 0x41, 0x56, 0x41, 0x57]); // save non-volatiles
     a.field(&[0x48, 0x89, 0x25], HOST_SP);
-    a.field(&[0xd9, 0x3d], HOST_CW); // fnstcw
+    a.field(&[0x48, 0x0f, 0xae, 0x05], HOST_FX); // fxsave64
+    a.bytes(&[0xdb, 0xe3]); // fninit
     a.field(&[0xd9, 0x2d], off::FPU_CW); // fldcw
     a.field(&[0x0f, 0xae, 0x1d], HOST_MXCSR);
     a.field(&[0x0f, 0xae, 0x15], off::MXCSR);
@@ -94,7 +105,11 @@ pub fn run(bytes: &[u8], mut state: GuestState, mut scratch: Scratch) -> (GuestS
     a.field(&[0x0f, 0xae, 0x1d], off::MXCSR);
     a.field(&[0x0f, 0xae, 0x15], HOST_MXCSR);
     a.field(&[0xd9, 0x3d], off::FPU_CW);
-    a.field(&[0xd9, 0x2d], HOST_CW);
+    if x87 {
+        a.field(&[0x48, 0x0f, 0xae, 0x05], GUEST_FX);
+        a.field(&[0xd9, 0x35], ENV); // fnstenv, including the full tag word
+    }
+    a.field(&[0x48, 0x0f, 0xae, 0x0d], HOST_FX); // fxrstor64
     a.bytes(&[
         0x41, 0x5f, 0x41, 0x5e, 0x41, 0x5d, 0x41, 0x5c, 0x5d, 0x5b, 0xc3,
     ]);
@@ -107,6 +122,24 @@ pub fn run(bytes: &[u8], mut state: GuestState, mut scratch: Scratch) -> (GuestS
         (RECORD as *mut GuestState).write(state);
         core::arch::asm!("call {entry}",entry=in(reg) CODE,clobber_abi("C"));
         state = (RECORD as *const GuestState).read();
+        if x87 {
+            let fx = (RECORD as usize + GUEST_FX) as *const u8;
+            state.fpu_sw = fx.add(2).cast::<u16>().read();
+            let env = (RECORD as usize + ENV) as *const u8;
+            state.fpu_tw = env.add(8).cast::<u16>().read();
+            state.x87_ip = u64::from(env.add(12).cast::<u32>().read());
+            state.x87_dp = u64::from(env.add(20).cast::<u32>().read());
+            state.x87_info = u64::from(env.add(18).cast::<u16>().read())
+                | (u64::from(env.add(16).cast::<u16>().read()) << 16)
+                | (u64::from(env.add(24).cast::<u16>().read()) << 32);
+            for i in 0..8 {
+                let slot = ((state.fpu_sw >> 11) as usize + i) & 7;
+                if (state.fpu_tw >> (slot * 2)) & 3 != 3 {
+                    state.x87_st[slot] = fx.add(32 + 16 * i).cast::<u64>().read();
+                    state.x87_se[slot] = fx.add(40 + 16 * i).cast::<u16>().read();
+                }
+            }
+        }
         ptr::copy_nonoverlapping(DATA as *const u8, scratch.as_mut_ptr(), PAGE);
     }
     (state, scratch)

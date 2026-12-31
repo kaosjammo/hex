@@ -43,6 +43,9 @@ pub(crate) fn supports(i: &I, has_crypto: bool) -> bool {
     {
         return false;
     }
+    if super::handles_mmx(i) {
+        return true;
+    }
     let m = i.mnemonic();
     let w0 = width(i, 0);
     match m {
@@ -440,40 +443,7 @@ pub(crate) fn supports(i: &I, has_crypto: bool) -> bool {
                 && ((i.op2_kind() == OpKind::Register && i.op2_register().is_xmm())
                     || i.op2_kind() == OpKind::Memory)
         }
-        // Direct hardware x87 FPU (f64 stack in `GuestState.x87_st` + `fpu_sw.TOP`)
-        Fld | Fst | Fstp => {
-            i.op_count() == 1
-                && ((i.op0_kind() == OpKind::Register && i.op0_register().is_st())
-                    || (i.op0_kind() == OpKind::Memory
-                        && matches!(
-                            i.memory_size(),
-                            iced_x86::MemorySize::Float32 | iced_x86::MemorySize::Float64
-                        )))
-        }
-        Fadd | Faddp | Fsub | Fsubp | Fsubr | Fsubrp | Fmul | Fmulp | Fdiv | Fdivp | Fdivr
-        | Fdivrp => {
-            (i.op_count() == 2
-                && i.op0_kind() == OpKind::Register
-                && i.op1_kind() == OpKind::Register
-                && i.op0_register().is_st()
-                && i.op1_register().is_st())
-                || (i.op_count() == 1
-                    && i.op0_kind() == OpKind::Memory
-                    && matches!(
-                        m,
-                        Fadd | Fsub | Fsubr | Fmul | Fdiv | Fdivr
-                    )
-                    && matches!(
-                        i.memory_size(),
-                        iced_x86::MemorySize::Float32 | iced_x86::MemorySize::Float64
-                    ))
-        }
-        Fsqrt | Fchs | Fabs | Fldz | Fld1 => i.op_count() == 0,
-        Fxch => {
-            i.op_count() <= 1
-                && (i.op_count() == 0
-                    || (i.op0_kind() == OpKind::Register && i.op0_register().is_st()))
-        }
+        m if super::x87::handles(m) => true,
         _ => super::avx_ext::supports(i, has_crypto),
     }
 }
@@ -509,10 +479,6 @@ pub(super) fn emit_ext(
         | Pinsrb | Pinsrw | Pinsrd | Pinsrq | Pextrb | Pextrw | Pextrd | Pextrq | Ptest
         | Pblendw | Blendps | Blendpd | Pblendvb | Blendvps | Blendvpd | Roundps | Roundpd
         | Roundss | Roundsd => emit_sse4(a, i, mask, ctx),
-        Fld | Fst | Fstp | Fadd | Faddp | Fsub | Fsubp | Fsubr | Fsubrp | Fmul | Fmulp | Fdiv
-        | Fdivp | Fdivr | Fdivrp | Fsqrt | Fchs | Fabs | Fldz | Fld1 | Fxch => {
-            emit_x87(a, i, ctx)
-        }
         _ => {
             if super::avx_ext::supports(i, ctx.has_crypto) {
                 super::avx_ext::emit(a, i, mask, ctx, cold_traps)
@@ -688,180 +654,6 @@ fn emit_bmi(a: &mut Asm, i: &I, w: u32, mask: u32, need_nzcv: bool, ctx: EmitCtx
                 emit_bmi_flags(a, w, d, T1);
             }
             Outcome::clobber()
-        }
-        _ => Outcome::UNHANDLED,
-    }
-}
-
-#[inline]
-fn x87_st_idx(r: Reg) -> u32 {
-    r.number() as u32 & 7
-}
-
-#[inline]
-fn x87_load_top(a: &mut Asm) {
-    // T0 = fpu_sw (16-bit), T2 = TOP (0..7), EA = &state.x87_st[0]
-    a.ldr_uimm(T0, 17, off::FPU_SW, 16);
-    a.bits(T2, T0, 11, 3);
-    a.add_imm(EA, 17, off::X87_ST as u32, false, 64, false);
-}
-
-#[inline]
-fn x87_store_top(a: &mut Asm, new_top_reg: u32) {
-    // Inserts low 3 bits of `new_top_reg` into `T0[13:11]` and stores `fpu_sw`.
-    a.insert(T0, new_top_reg, 11, 3);
-    a.str_uimm(T0, 17, off::FPU_SW, 16);
-}
-
-#[inline]
-fn x87_slot(a: &mut Asm, dst: u32, top_reg: u32, rel: u32) {
-    if rel == 0 {
-        if dst != top_reg {
-            a.mov(dst, top_reg);
-        }
-    } else {
-        a.add_imm(dst, top_reg, rel, false, 32, false);
-        a.bits(dst, dst, 0, 3);
-    }
-}
-
-fn emit_x87(a: &mut Asm, i: &I, ctx: EmitCtx) -> Outcome {
-    let m = i.mnemonic();
-    match m {
-        Fld => {
-            if i.op0_kind() == OpKind::Memory {
-                let is_f64 = i.memory_size() == iced_x86::MemorySize::Float64;
-                let addr = mem_addr(a, i, if is_f64 { 64 } else { 32 }, ctx);
-                emit_vload(a, 14, addr, if is_f64 { 64 } else { 32 }, is_ordered_mem(i, ctx), ctx);
-                if !is_f64 {
-                    a.emit(0x1e22_c1ce); // fcvt d14, s14
-                }
-                x87_load_top(a);
-            } else {
-                x87_load_top(a);
-                let idx = x87_st_idx(i.op0_register());
-                x87_slot(a, T3, T2, idx);
-                a.emit(0xfc60_7800 | (T3 << 16) | (EA << 5) | 14); // ldr d14, [x12, x10, lsl #3]
-            }
-            // TOP = (TOP - 1) & 7; x87_st[TOP] = d14
-            a.sub_imm(T2, T2, 1, false, 32, false);
-            a.bits(T2, T2, 0, 3);
-            a.emit(0xfc20_7800 | (T2 << 16) | (EA << 5) | 14); // str d14, [x12, x9, lsl #3]
-            x87_store_top(a, T2);
-            Outcome::keep()
-        }
-        Fldz | Fld1 => {
-            if m == Fldz {
-                a.emit(0x9e67_03ee); // fmov d14, xzr
-            } else {
-                a.emit(0x1e6e_100e); // fmov d14, #1.0
-            }
-            x87_load_top(a);
-            a.sub_imm(T2, T2, 1, false, 32, false);
-            a.bits(T2, T2, 0, 3);
-            a.emit(0xfc20_7800 | (T2 << 16) | (EA << 5) | 14);
-            x87_store_top(a, T2);
-            Outcome::keep()
-        }
-        Fst | Fstp => {
-            let pop = m == Fstp;
-            if i.op0_kind() == OpKind::Memory {
-                let is_f64 = i.memory_size() == iced_x86::MemorySize::Float64;
-                x87_load_top(a);
-                a.emit(0xfc60_7800 | (T2 << 16) | (EA << 5) | 14); // ldr d14, [x12, x9, lsl #3]
-                if !is_f64 {
-                    a.emit(0x1e62_41ce); // fcvt s14, d14
-                }
-                let addr = mem_addr(a, i, if is_f64 { 64 } else { 32 }, ctx);
-                emit_vstore(a, 14, addr, if is_f64 { 64 } else { 32 }, is_ordered_mem(i, ctx), ctx);
-                if pop {
-                    x87_load_top(a);
-                    a.add_imm(T2, T2, 1, false, 32, false);
-                    a.bits(T2, T2, 0, 3);
-                    x87_store_top(a, T2);
-                }
-            } else {
-                x87_load_top(a);
-                let idx = x87_st_idx(i.op0_register());
-                a.emit(0xfc60_7800 | (T2 << 16) | (EA << 5) | 14);
-                x87_slot(a, T3, T2, idx);
-                a.emit(0xfc20_7800 | (T3 << 16) | (EA << 5) | 14);
-                if pop {
-                    a.add_imm(T2, T2, 1, false, 32, false);
-                    a.bits(T2, T2, 0, 3);
-                    x87_store_top(a, T2);
-                }
-            }
-            Outcome::keep()
-        }
-        Fadd | Faddp | Fsub | Fsubp | Fsubr | Fsubrp | Fmul | Fmulp | Fdiv | Fdivp | Fdivr
-        | Fdivrp => {
-            let pop = matches!(m, Faddp | Fsubp | Fsubrp | Fmulp | Fdivp | Fdivrp);
-            let dst_slot_reg = if i.op_count() == 1 {
-                // Memory operand: load into d15 FIRST (fault-exact!), then op with ST(0).
-                let is_f64 = i.memory_size() == iced_x86::MemorySize::Float64;
-                let addr = mem_addr(a, i, if is_f64 { 64 } else { 32 }, ctx);
-                emit_vload(a, 15, addr, if is_f64 { 64 } else { 32 }, is_ordered_mem(i, ctx), ctx);
-                if !is_f64 {
-                    a.emit(0x1e22_c1ef); // fcvt d15, s15
-                }
-                x87_load_top(a);
-                a.emit(0xfc60_7800 | (T2 << 16) | (EA << 5) | 14); // d14 = ST(0)
-                T2
-            } else {
-                x87_load_top(a);
-                let a_idx = x87_st_idx(i.op0_register());
-                let b_idx = x87_st_idx(i.op1_register());
-                x87_slot(a, T1, T2, a_idx);
-                x87_slot(a, T3, T2, b_idx);
-                a.emit(0xfc60_7800 | (T1 << 16) | (EA << 5) | 14); // d14 = op0
-                a.emit(0xfc60_7800 | (T3 << 16) | (EA << 5) | 15); // d15 = op1
-                T1
-            };
-            match m {
-                Fadd | Faddp => a.emit(0x1e6f_29ce), // fadd d14, d14, d15
-                Fmul | Fmulp => a.emit(0x1e6f_09ce), // fmul d14, d14, d15
-                Fsub | Fsubp => a.emit(0x1e6f_39ce), // fsub d14, d14, d15
-                Fsubr | Fsubrp => a.emit(0x1e6e_39ee), // fsub d14, d15, d14
-                Fdiv | Fdivp => a.emit(0x1e6f_19ce), // fdiv d14, d14, d15
-                Fdivr | Fdivrp => a.emit(0x1e6e_19ee), // fdiv d14, d15, d14
-                _ => unreachable!(),
-            }
-            a.emit(0xfc20_7800 | (dst_slot_reg << 16) | (EA << 5) | 14);
-            if pop {
-                a.add_imm(T2, T2, 1, false, 32, false);
-                a.bits(T2, T2, 0, 3);
-                x87_store_top(a, T2);
-            }
-            Outcome::keep()
-        }
-        Fsqrt | Fchs | Fabs => {
-            x87_load_top(a);
-            a.emit(0xfc60_7800 | (T2 << 16) | (EA << 5) | 14);
-            match m {
-                Fsqrt => a.emit(0x1e61_c1ce), // fsqrt d14, d14
-                Fchs => a.emit(0x1e61_41ce),  // fneg d14, d14
-                Fabs => a.emit(0x1e60_c1ce),  // fabs d14, d14
-                _ => unreachable!(),
-            }
-            a.emit(0xfc20_7800 | (T2 << 16) | (EA << 5) | 14);
-            Outcome::keep()
-        }
-        Fxch => {
-            let idx = if i.op_count() == 1 {
-                x87_st_idx(i.op0_register())
-            } else {
-                1
-            };
-            if idx != 0 {
-                x87_load_top(a);
-                x87_slot(a, T3, T2, idx);
-                a.emit(0xfc60_7800 | (T2 << 16) | (EA << 5) | 14);
-                a.emit(0xfc60_7800 | (T3 << 16) | (EA << 5) | 15);
-                a.emit(0xfc20_7800 | (T2 << 16) | (EA << 5) | 15);
-                a.emit(0xfc20_7800 | (T3 << 16) | (EA << 5) | 14);
-            }
-            Outcome::keep()
         }
         _ => Outcome::UNHANDLED,
     }

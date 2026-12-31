@@ -139,6 +139,8 @@ hex_v2_ras_mismatch:
 .Lras_resync:
     br x30
 
+    // A stable relative call slot. Cached translations contain no DLL addresses.
+    b hex_v2_x87
 hex_v2_exit:
     // Unwind any active RAS frames instantaneously by restoring saved callee-save sp.
     ldur x10, [x16, #-0x40]
@@ -553,3 +555,55 @@ hex_v2_flush_cf:
     csel x7, x10, x7, ne
     and w9, w9, #31
     b .Llf_shift
+
+// The private x87 call preserves all live guest registers, including upper
+// vector halves, the guest EA and the hardware return stack. x6 is the
+// descriptor, x7/x9 are input bits. x6/x7 return staged store data.
+hex_v2_x87:
+    sub sp, sp, #0x180
+    stp x0, x1, [sp]
+    stp x2, x3, [sp, #0x10]
+    stp x4, x5, [sp, #0x20]
+    stp x8, x11, [sp, #0x30]
+    stp x12, x15, [sp, #0x40]
+    stp x16, x17, [sp, #0x50]
+    str x30, [sp, #0x60]
+    mrs x10, fpsr
+    str x10, [sp, #0x68]
+    stp q0, q1, [sp, #0x80]
+    stp q2, q3, [sp, #0xa0]
+    stp q4, q5, [sp, #0xc0]
+    stp q6, q7, [sp, #0xe0]
+    stp q8, q9, [sp, #0x100]
+    stp q10, q11, [sp, #0x120]
+    stp q12, q13, [sp, #0x140]
+    stp q14, q15, [sp, #0x160]
+    mov x0, x17
+    mov x1, x6
+    mov x2, x7
+    mov x3, x9
+    bl hex_v2_x87_rust
+    ldp x0, x1, [sp]
+    ldp x2, x3, [sp, #0x10]
+    ldp x4, x5, [sp, #0x20]
+    ldp x8, x11, [sp, #0x30]
+    ldp x12, x15, [sp, #0x40]
+    ldp x16, x17, [sp, #0x50]
+    ldp x30, x10, [sp, #0x60]
+    msr fpsr, x10
+    ldp q0, q1, [sp, #0x80]
+    ldp q2, q3, [sp, #0xa0]
+    ldp q4, q5, [sp, #0xc0]
+    ldp q6, q7, [sp, #0xe0]
+    ldp q8, q9, [sp, #0x100]
+    ldp q10, q11, [sp, #0x120]
+    ldp q12, q13, [sp, #0x140]
+    ldp q14, q15, [sp, #0x160]
+    ldr x6, [x17, #0x310]
+    ldr x7, [x17, #0x318]
+    str xzr, [x17, #0x310]
+    str xzr, [x17, #0x318]
+    add sp, sp, #0x180
+    ret
+
+hex_v2_x87_rust:

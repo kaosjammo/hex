@@ -1,5 +1,6 @@
 // GuestState offsets are asserted by hex_state::offsets. Each emulator stack
-// frame stores the previous frame pointer just after the 0x300-byte state.
+// frame stores the previous frame pointer, fault marker and optional
+// continuation RSP/RIP just after the 0x340-byte state.
 // Rust never has to return across an EC transfer. Re-entry gets its own slice.
 .text
 .p2align 2
@@ -35,18 +36,37 @@ ExitToX64:
     // that frame, even after nested guest exception-handler callbacks.
     cmp x6, #3
     b.ne .Lnested
-    ldr x7, [x17, #0x308]
-    cbnz x7, .Lreuse
+    ldr x7, [x17, #0x348]
+    cbz x7, .Lcheck_unwind
+.Lfault_resume:
+    mov x6, #4 // Resume a known, initialised fault frame.
+    b .Lreuse
+.Lcheck_unwind:
+    // A queued APC may be on a different guest stack to its caller.
+    // A handler may also edit RSP. For an explicit nested continuation
+    // match both destination registers before following the private link
+    // to the faulted frame. Guest register values are never pointers here.
+    ldr x10, [x16, #0x18]
+    ldr x7, [x10, #0x98]
+    ldr x8, [x17, #0x350]
+    cbz x8, .Lstack_order
+    cmp x7, x8
+    b.ne .Lstack_order
+    ldr x8, [x17, #0x358]
+    ldr x9, [x10, #0xf8]
+    cmp x8, x9
+    b.ne .Lstack_order
+    ldr x17, [x17, #0x340]
+    b .Lfault_resume
+.Lstack_order:
     // RtlUnwindEx can resume guest code via NtContinue without returning
     // through an EC thunk. The restored AMD64 RSP identifies which native
     // calls have been unwound. Keep callers above it on this downward stack.
-    ldr x7, [x16, #0x18]
-    ldr x7, [x7, #0x98]
     ldr x8, [x17, #0x20]
     cmp x7, x8
     b.lo .Lnested
 .Lunwind:
-    ldr x8, [x17, #0x300]
+    ldr x8, [x17, #0x340]
     cbz x8, .Lreuse
     ldr x9, [x8, #0x20]
     cmp x7, x9
@@ -54,7 +74,8 @@ ExitToX64:
     mov x17, x8
     b .Lunwind
 .Lreuse:
-    str xzr, [x17, #0x308]
+    str xzr, [x17, #0x348]
+    str xzr, [x17, #0x350]
     str xzr, [x17, #0xb8]
     str x17, [x16, #0x30]
     mov x15, x17
@@ -62,13 +83,14 @@ ExitToX64:
 .Lnested:
     sub x15, x17, #0x8000
 .Lfirst:
-    sub x15, x15, #0x310
+    sub x15, x15, #0x360
     ldr x7, [x16, #0x10]
     add x7, x7, #0x7000
     cmp x15, x7
     b.lo .Loverflow
-    str x17, [x15, #0x300]
-    str xzr, [x15, #0x308]
+    str x17, [x15, #0x340]
+    str xzr, [x15, #0x348]
+    str xzr, [x15, #0x350]
     str x15, [x16, #0x30]
     cmp x6, #3
     b.eq .Ldispatch
@@ -111,6 +133,7 @@ DispatchJump:
     ldr x16, [x18, #0x1788]
     ldr x15, [x16, #0x30]
     cbz x15, .Loverflow
+    str xzr, [x15, #0x350] // A rejected continuation returns normally.
     str xzr, [x15, #0xb8]
     // Recover the exact pre-alignment stack pointer on a balanced return.
     ldr x7, [x15, #0x20]
@@ -162,7 +185,7 @@ DispatchJump:
     ldr x9, [x15, #0x80]
     ldr x7, [x15, #0x20]
     cbnz x16, .Lcall
-    ldr x6, [x15, #0x300]
+    ldr x6, [x15, #0x340]
     str x6, [x17, #0x30]
     mov x16, x9
     ldr x4, [x15, #0x50]
@@ -193,3 +216,4 @@ DispatchJump:
 .globl "#hex_v2_enter"
 "#hex_v2_enter":
 #include "../../hex-charm/src/v2/entry.S"
+    b "#hex_x87_step"
