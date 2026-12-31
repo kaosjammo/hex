@@ -3997,66 +3997,127 @@ fn v2_unified_v040_cross_branch_soundness_guards() {
         b_mmx_ro.code
     );
 
-    // 3. `ScalarMiss::emit` cold path clobbers `x9` (`T2`, `ea_extra[1]`) and `x10` (`T3`, `mem_cache`).
-    // Verify `addsd xmm0, xmm0` (hot path writes only T0/T1, cold path writes T2=x9) invalidates
-    // `ea_extra[1]` (x9) so a subsequent `[rsi + 0x1000]` cannot reuse stale `x9`, and `x87::scalar_pair`
-    // invalidates `mem_cache` T3 (`x10`) so a subsequent `[rsp + 8]` reloads from stack!
-    let ea_x9_code = [
-        // mov eax, [rsi + 0x1000]  -> materialises EA (rsi+0x1000) into x9 (`ea_extra[1]`)
-        0x8b, 0x86, 0x00, 0x10, 0x00, 0x00,
-        // mov ecx, [rdi + 0x2000]  -> keeps rsi+0x1000 in ea_extra while moving ea_cache to rdi
-        0x8b, 0x8f, 0x00, 0x20, 0x00, 0x00,
-        // addsd xmm0, xmm0         -> strict scalar_binary (lhs==rhs) emits ScalarMiss that writes x9!
-        0xf2, 0x0f, 0x58, 0xc0,
-        // add eax, [rsi + 0x1000]  -> MUST NOT reuse x9 from before addsd!
-        0x03, 0x86, 0x00, 0x10, 0x00, 0x00,
-        0xc3, // ret
+    // 3a. `ScalarMiss::emit` cold path clobbers `x9` (`T2`, `ea_extra[1]`).
+    // Positive control: two indexed loads populate `ea_extra[0]` (`x12`) and `ea_extra[1]` (`x9`),
+    // so a third load of the `x9`-cached indexed address reuses `x9` directly (`ldr w*, [x9]`).
+    // With strict `addsd xmm0, xmm0` (hot path writes only T0/T1; cold ScalarMiss writes T2=x9),
+    // the third load MUST NOT reuse `x9`!
+    let ea_cfg = CharmConfig {
+        strict_fp_nan: true,
+        single_thread: true,
+        escape_tso: true,
+        ..CharmConfig::default()
+    };
+    let ea_ctrl = [
+        // 3 distinct indexed `[base + idx*4 + 0x10]` loads writing disjoint r8d/r9d/r10d
+        // so `ea_cache` (x12), `ea_extra[0]` (x10), AND `ea_extra[1]` (`x9` = rbp + rcx*4) stay live!
+        0x44, 0x8b, 0x44, 0x96, 0x10, // 0x4000: mov r8d, [rsi + rdx*4 + 0x10] -> x12
+        0x44, 0x8b, 0x4c, 0x9f, 0x10, // 0x4005: mov r9d, [rdi + rbx*4 + 0x10] -> x10 (ea_extra[0])
+        0x44, 0x8b, 0x54, 0x8d, 0x10, // 0x400a: mov r10d, [rbp + rcx*4 + 0x10] -> x9  (ea_extra[1])
+        0x8b, 0x44, 0x8d, 0x14, // 0x400f: mov eax, [rbp + rcx*4 + 0x14] -> MUST reuse x9 (`ldr w*, [x9, #0x14]`)!
+        0xc3, // 0x4013: ret
     ];
-    let b_ea = compile_with(strict_cfg, 0x4000, &ea_x9_code, false);
+    let b_ea_ctrl = compile_with(ea_cfg, 0x4000, &ea_ctrl, false);
+    let ctrl_add_off = b_ea_ctrl
+        .insn_map
+        .iter()
+        .find(|&&(_, ip, _)| ip == 0x400f)
+        .map(|&(off, _, _)| off as usize / 4)
+        .expect("control mov in insn_map");
+    let ctrl_ret_off = b_ea_ctrl
+        .insn_map
+        .iter()
+        .find(|&&(_, ip, _)| ip == 0x4013)
+        .map(|&(off, _, _)| off as usize / 4)
+        .expect("control ret in insn_map");
+    assert!(
+        b_ea_ctrl.code[ctrl_add_off..ctrl_ret_off]
+            .iter()
+            .any(|&w| (w & 0xffff_ffe0) == 0xb940_1520),
+        "positive control must reuse x9 (`ldr w*, [x9, #0x14]`): {:08x?}",
+        &b_ea_ctrl.code[ctrl_add_off..ctrl_ret_off]
+    );
+
+    let ea_x9_code = [
+        0x44, 0x8b, 0x44, 0x96, 0x10, // 0x4000: mov r8d, [rsi + rdx*4 + 0x10] -> x12
+        0x44, 0x8b, 0x4c, 0x9f, 0x10, // 0x4005: mov r9d, [rdi + rbx*4 + 0x10] -> x10
+        0x44, 0x8b, 0x54, 0x8d, 0x10, // 0x400a: mov r10d, [rbp + rcx*4 + 0x10] -> x9
+        0xf2, 0x0f, 0x58, 0xc0, // 0x400f: addsd xmm0, xmm0 -> strict ScalarMiss writes T2 (`x9`)!
+        0x8b, 0x44, 0x8d, 0x14, // 0x4013: mov eax, [rbp + rcx*4 + 0x14] -> MUST NOT reuse x9!
+        0xc3, // 0x4017: ret
+    ];
+    let b_ea = compile_with(ea_cfg, 0x4000, &ea_x9_code, false);
     let add_off = b_ea
         .insn_map
         .iter()
-        .find(|&&(_, ip, _)| ip == 0x4010)
+        .find(|&&(_, ip, _)| ip == 0x4013)
         .map(|&(off, _, _)| off as usize / 4)
-        .expect("add eax, [rsi+0x1000] in insn_map");
+        .expect("mov eax, [rbp+rcx*4+0x14] in insn_map");
     let ret_off = b_ea
         .insn_map
         .iter()
-        .find(|&&(_, ip, _)| ip == 0x4016)
+        .find(|&&(_, ip, _)| ip == 0x4017)
         .map(|&(off, _, _)| off as usize / 4)
         .expect("ret in insn_map");
     let add_words = &b_ea.code[add_off..ret_off];
     assert!(
-        !add_words.contains(&0xb940_0126),
-        "add eax, [rsi+0x1000] after strict addsd xmm0,xmm0 must NOT reuse clobbered x9: {:08x?}",
+        !add_words.iter().any(|&w| (w & 0xffff_ffe0) == 0xb940_1520),
+        "mov eax, [rbp+rcx*4+0x14] after strict addsd xmm0,xmm0 must NOT reuse clobbered x9: {:08x?}",
         add_words
     );
 
-    // Verify `x87::scalar_pair` invalidates `mem_cache` T3 (`x10`)!
-    // add dword ptr [rsp+8], eax; addsd xmm0, xmm1; addsd xmm0, xmm2; mov ecx, [rsp+8]; ret
+    // 3b. `x87::scalar_pair` cold path writes `T3` (`x10`, `mem_cache` forwarding).
+    // Positive control (with `escape_tso: true` and `xor edx, edx` killing flags so `mask == 0`):
+    // `add [rsp+8], eax; xor edx, edx; mov ecx, [rsp+8]; ret` forwards from `x10` (`mov w1, w10` = 0x2a0a_03e1).
+    let t3_ctrl = [
+        0x01, 0x44, 0x24, 0x08, // add [rsp+8], eax (mask == 0 -> populates mem_cache T3 = x10)
+        0x31, 0xd2, // xor edx, edx (kills flags from add!)
+        0x8b, 0x4c, 0x24, 0x08, // mov ecx, [rsp+8] -> positive control: MUST forward `mov w1, w10`!
+        0xc3,
+    ];
+    let b_t3_ctrl = compile_with(ea_cfg, 0x4000, &t3_ctrl, false);
+    let ctrl_mov_off = b_t3_ctrl
+        .insn_map
+        .iter()
+        .find(|&&(_, ip, _)| ip == 0x4006)
+        .map(|&(off, _, _)| off as usize / 4)
+        .expect("t3 control mov in insn_map");
+    let ctrl_t3_ret_off = b_t3_ctrl
+        .insn_map
+        .iter()
+        .find(|&&(_, ip, _)| ip == 0x400a)
+        .map(|&(off, _, _)| off as usize / 4)
+        .expect("t3 control ret in insn_map");
+    assert!(
+        b_t3_ctrl.code[ctrl_mov_off..ctrl_t3_ret_off].contains(&0x2a0a_03e0),
+        "positive control must forward T3 (`mov w0, w10` = 0x2a0a_03e0): {:08x?}",
+        &b_t3_ctrl.code[ctrl_mov_off..ctrl_t3_ret_off]
+    );
+
     let t3_code = [
-        0x01, 0x44, 0x24, 0x08, // add [rsp+8], eax -> populates mem_cache T3 (x10)
+        0x01, 0x44, 0x24, 0x08, // add [rsp+8], eax (populates mem_cache T3 = x10)
+        0x31, 0xd2, // xor edx, edx (kills flags from add!)
         0xf2, 0x0f, 0x58, 0xc1, // addsd xmm0, xmm1 (scalar_pair -> cold path writes x10!)
         0xf2, 0x0f, 0x58, 0xc2, // addsd xmm0, xmm2
-        0x8b, 0x4c, 0x24, 0x08, // mov ecx, [rsp+8] -> MUST reload from [x15, #8], NOT mov w1, w10!
-        0xc3, // ret
+        0x8b, 0x4c, 0x24, 0x08, // mov ecx, [rsp+8] -> MUST reload from [x15, #8], NOT mov w0, w10!
+        0xc3,
     ];
-    let b_t3 = compile_with(strict_cfg, 0x4000, &t3_code, false);
+    let b_t3 = compile_with(ea_cfg, 0x4000, &t3_code, false);
     let mov_off = b_t3
         .insn_map
         .iter()
-        .find(|&&(_, ip, _)| ip == 0x400c)
+        .find(|&&(_, ip, _)| ip == 0x400e)
         .map(|&(off, _, _)| off as usize / 4)
         .expect("mov ecx, [rsp+8] in insn_map");
     let t3_ret_off = b_t3
         .insn_map
         .iter()
-        .find(|&&(_, ip, _)| ip == 0x4010)
+        .find(|&&(_, ip, _)| ip == 0x4012)
         .map(|&(off, _, _)| off as usize / 4)
         .expect("ret in insn_map");
     let mov_words = &b_t3.code[mov_off..t3_ret_off];
     assert!(
-        !mov_words.contains(&0x2a0a_03e1),
+        !mov_words.contains(&0x2a0a_03e0),
         "mov ecx, [rsp+8] after scalar_pair must NOT reuse clobbered x10 (T3): {:08x?}",
         mov_words
     );
