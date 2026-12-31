@@ -57,6 +57,9 @@ pub struct CharmConfig {
     /// Page-aligned base anchor held in `x11` during RUNE v2 execution (0 = disabled).
     /// Any guest address within ±16 MiB materializes in 1–2 instructions via `add/sub x11, #hi, lsl #12`.
     pub img_anchor: u64,
+    /// Opt-in hot loop-header alignment in bytes (`0` = disabled [default], `16`, or `32`).
+    /// Emits NOP padding before internal hot loop headers to probe fetch/MOP-cache placement.
+    pub loop_align: u8,
     /// AOT only. Preferred image base and SizeOfImage in bytes.
     pub reloc_range: Option<(u64, u32)>,
 }
@@ -82,6 +85,7 @@ impl Default for CharmConfig {
             max_trace_blocks: 8,
             max_trace_insns: 128,
             img_anchor: 0,
+            loop_align: 0,
             reloc_range: None,
         }
     }

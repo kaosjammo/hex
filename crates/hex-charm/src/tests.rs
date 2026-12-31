@@ -2541,3 +2541,234 @@ fn wave6_optimizations_and_soundness_guards() {
         b_nested.code
     );
 }
+
+#[test]
+fn v2_wave7_priv_stack_fold_strip_mine_and_loop_align() {
+    let st_cfg = CharmConfig {
+        single_thread: true,
+        has_lrcpc: true,
+        has_lse: true,
+        strict_fp_nan: false,
+        daz_active: false,
+        ..CharmConfig::default()
+    };
+    let mt_cfg = CharmConfig {
+        single_thread: false,
+        has_lrcpc: true,
+        has_lse: true,
+        escape_tso: true,
+        ..CharmConfig::default()
+    };
+
+    // 1. PrivStackBitSetFold positive (MT + ST): fresh `sub rsp, 0x18` frame + stack cookie +
+    // immediate stack byte writes + multi-byte `nop [rax]` + 7-insn bit-set loop + faulting `test`.
+    const FOLD_9EEF20: &[u8] = &[
+        0x48, 0x83, 0xec, 0x18, 0x48, 0x31, 0xe0, 0x48, 0x89, 0x44, 0x24, 0x08, 0xc7, 0x04, 0x24,
+        0x00, 0x01, 0x02, 0x03, 0xc6, 0x44, 0x24, 0x04, 0x04, 0x4c, 0x8d, 0x54, 0x24, 0x05, 0x30,
+        0xc0, 0x48, 0x8d, 0x14, 0x24, 0x0f, 0x1f, 0x00, 0x0f, 0xb6, 0x0a, 0x41, 0xb8, 0x01, 0x00,
+        0x00, 0x00, 0x49, 0xd3, 0xe0, 0x48, 0xff, 0xc2, 0x44, 0x08, 0xc0, 0x4c, 0x39, 0xd2, 0x75,
+        0xe9, 0x41, 0x84, 0x41, 0x79, 0x0f, 0x95, 0xc0, 0xc3,
+    ];
+    for (label, cfg) in [("MT", mt_cfg), ("ST", st_cfg)] {
+        let b = v2::compile_block(0x4000, FOLD_9EEF20, cfg, false);
+        // Folded body must emit `orr x8, x8, #0x1f` (0xb240_1108), `mov x0, #4` (0xd280_0080),
+        // `mov x2, #16` (0xd280_0202), and `mov x1, x4` (0xaa04_03e1).
+        assert!(
+            b.code.contains(&0xb240_1108)
+                && b.code.contains(&0xd280_0080)
+                && b.code.contains(&0xd280_0202)
+                && b.code.contains(&0xaa04_03e1),
+            "{label}: expected folded bit-set sequence (mask 0x1f, last_byte 4, last_shift 16, ptr=lim), got {:08x?}",
+            b.code
+        );
+        // No backward `b.ne` loop branch remains!
+        assert!(
+            !b.code.iter().any(|&w| (w & 0xff00_001f) == 0x5400_0001 && ((w >> 5) & 0x4_0000) != 0),
+            "{label}: folded bit-set loop must have zero backward b.ne branches"
+        );
+        // Preamble stores MUST be preserved (exact stack bytes observable after loop!).
+        assert!(
+            b.code.iter().any(|&w| w == 0xb900_01e9 || w == 0x889f_fde9),
+            "{label}: preamble stack store `mov dword [rsp], 0x03020100` must be preserved"
+        );
+        // Must NEVER publish loop head (0x4026) or mid-preheader as alt_entries!
+        assert!(
+            !b.alt_entries.iter().any(|&(ip, _, _)| ip == 0x4026),
+            "{label}: loop header must not be published as alt_entry when folded"
+        );
+    }
+
+    // 2. PrivStackBitSetFold 32-bit zero-extension when 64-bit shift bits >= 32 make low32 mask == 0!
+    // Bytes [0x20, 0x21] -> `1 << 32` / `1 << 33` -> low32(mask) == 0 -> `or eax, r8d` MUST still
+    // emit `mov w8, w8` (0x2a08_03e8) to zero-extend RAX[63:32]!
+    const FOLD_32_ZERO: &[u8] = &[
+        0x48, 0x83, 0xec, 0x18, 0x66, 0xc7, 0x04, 0x24, 0x20, 0x21, 0x4c, 0x8d, 0x54, 0x24, 0x02,
+        0x48, 0x8d, 0x14, 0x24, 0x0f, 0xb6, 0x0a, 0x41, 0xb8, 0x01, 0x00, 0x00, 0x00, 0x49, 0xd3,
+        0xe0, 0x48, 0xff, 0xc2, 0x44, 0x09, 0xc0, 0x4c, 0x39, 0xd2, 0x75, 0xe9, 0xc3,
+    ];
+    let b_z32 = v2::compile_block(0x4000, FOLD_32_ZERO, mt_cfg, false);
+    assert!(
+        b_z32.code.contains(&0x2a08_03e8),
+        "32-bit bit-set fold with mask==0 MUST emit `mov w8, w8` zero-extension, got {:08x?}",
+        b_z32.code
+    );
+    assert!(
+        !b_z32.code.iter().any(|&w| (w & 0xff00_001f) == 0x5400_0001 && ((w >> 5) & 0x4_0000) != 0),
+        "32-bit bit-set loop should fold cleanly"
+    );
+
+    // 3. PrivStackBitSetFold negative controls:
+    // (a) Direct side-entry at loop header (0x4026) with no preheader MUST stay scalar!
+    let b_side = v2::compile_block(0x4026, &FOLD_9EEF20[0x26..], mt_cfg, false);
+    assert!(
+        b_side.code.iter().any(|&w| (w & 0xff00_001f) == 0x5400_0001 && ((w >> 5) & 0x4_0000) != 0),
+        "side entry at loop header must compile a normal scalar loop"
+    );
+    // (b) Intervening unknown heap store (`mov [r9], eax`) between stack store and loop MUST NOT fold!
+    const FOLD_HEAP_STORE_NEG: &[u8] = &[
+        0x48, 0x83, 0xec, 0x18, 0xc7, 0x04, 0x24, 0x00, 0x01, 0x02, 0x03, 0x41, 0x89, 0x01, 0x4c,
+        0x8d, 0x54, 0x24, 0x04, 0x48, 0x8d, 0x14, 0x24, 0x0f, 0xb6, 0x0a, 0x41, 0xb8, 0x01, 0x00,
+        0x00, 0x00, 0x49, 0xd3, 0xe0, 0x48, 0xff, 0xc2, 0x44, 0x08, 0xc0, 0x4c, 0x39, 0xd2, 0x75,
+        0xe9, 0xc3,
+    ];
+    let b_heap = v2::compile_block(0x4000, FOLD_HEAP_STORE_NEG, st_cfg, false);
+    assert!(
+        b_heap.code.iter().any(|&w| (w & 0xff00_001f) == 0x5400_0001 && ((w >> 5) & 0x4_0000) != 0),
+        "intervening non-RSP store must reject private-stack fold"
+    );
+    // (c) MT mode with escaped RSP (`mov [r9], rsp`) and no fresh `sub rsp, N` MUST NOT fold!
+    const FOLD_MT_ESCAPED_NEG: &[u8] = &[
+        0x49, 0x89, 0x21, 0xc7, 0x04, 0x24, 0x00, 0x01, 0x02, 0x03, 0x4c, 0x8d, 0x54, 0x24, 0x04,
+        0x48, 0x8d, 0x14, 0x24, 0x0f, 0xb6, 0x0a, 0x41, 0xb8, 0x01, 0x00, 0x00, 0x00, 0x49, 0xd3,
+        0xe0, 0x48, 0xff, 0xc2, 0x44, 0x08, 0xc0, 0x4c, 0x39, 0xd2, 0x75, 0xe9, 0xc3,
+    ];
+    let b_esc = v2::compile_block(0x4000, FOLD_MT_ESCAPED_NEG, mt_cfg, false);
+    assert!(
+        b_esc.code.iter().any(|&w| (w & 0xff00_001f) == 0x5400_0001 && ((w >> 5) & 0x4_0000) != 0),
+        "MT escaped-RSP trace without fresh frame must reject private-stack fold"
+    );
+
+    // 4. Unified CheckedStripMineLoop: FP32 contiguous map (`fmul.4s` + `fadd.4s`, ZERO FMLA)
+    //    and negative guards (MT, strict_fp_nan, daz_active).
+    const SM_FP32: &[u8] = &[
+        0xf3, 0x0f, 0x10, 0x0c, 0x86, 0xf3, 0x0f, 0x59, 0xc8, 0xf3, 0x0f, 0x58, 0x0c, 0x87, 0xf3,
+        0x0f, 0x11, 0x0c, 0x87, 0x48, 0x83, 0xc0, 0x01, 0x48, 0x39, 0xd0, 0x75, 0xe4, 0xc3,
+    ];
+    let b_fp32 = v2::compile_block(0x4000, SM_FP32, st_cfg, false);
+    // `fmul v1.4s, v1.4s, v0.s[0]` = 0x4f80_9021, `fadd v1.4s, v1.4s, v15.4s` = 0x4e2f_d421,
+    // `mov s1, v1.s[3]` = 0x5e1c_0421.
+    assert!(
+        b_fp32.code.contains(&0x4f80_9021)
+            && b_fp32.code.contains(&0x4e2f_d421)
+            && b_fp32.code.contains(&0x5e1c_0421),
+        "expected FP32 strip-mined `fmul.4s` + `fadd.4s` + `mov s1, v1.s[3]`, got {:08x?}",
+        b_fp32.code
+    );
+    assert!(
+        !b_fp32
+            .code
+            .iter()
+            .any(|&w| (w & 0xff20_fc00) == 0x4e20_cc00 || (w & 0xff80_f400) == 0x4f80_1000),
+        "FP32 strip-mining must NEVER emit fused FMLA"
+    );
+    for (label, cfg) in [
+        ("MT", mt_cfg),
+        ("strict_fp_nan", CharmConfig { strict_fp_nan: true, ..st_cfg }),
+        ("daz_active", CharmConfig { daz_active: true, ..st_cfg }),
+    ] {
+        let b_neg = v2::compile_block(0x4000, SM_FP32, cfg, false);
+        assert!(
+            !b_neg.code.contains(&0x4f80_9021),
+            "FP32 strip-mining must NOT fire under {label}"
+        );
+    }
+
+    // 5. Unified CheckedStripMineLoop: Integer `i32` 3-stream map (`add.4s`, `umov w8, v14.s[3]`,
+    //    3-stream `cmp x6, x9, lsl #2`, touches ZERO guest `v0..v13`!).
+    const SM_I32_3STREAM: &[u8] = &[
+        0x8b, 0x04, 0x8e, 0x03, 0x04, 0x8f, 0x89, 0x04, 0x8a, 0x48, 0x83, 0xc1, 0x01, 0x4c, 0x39,
+        0xc1, 0x75, 0xee, 0xc3,
+    ];
+    let b_i32 = v2::compile_block(0x4000, SM_I32_3STREAM, st_cfg, false);
+    // `add v14.4s, v14.4s, v15.4s` = 0x4eaf_85ce, `umov w8, v14.s[3]` = 0x0e1c_3dc8,
+    // `cmp x6, x9, lsl #2` = 0xeb09_08df.
+    assert!(
+        b_i32.code.contains(&0x4eaf_85ce)
+            && b_i32.code.contains(&0x0e1c_3dc8)
+            && b_i32.code.contains(&0xeb09_08df),
+        "expected Int32 3-stream strip-mining (`add.4s`, `umov w8, v14.s[3]`, `cmp x6, x9, lsl #2`), got {:08x?}",
+        b_i32.code
+    );
+
+    // 6. Unified CheckedStripMineLoop: Integer `i64` map with `sub rcx, 1; jne` latch (`eor.16b`,
+    //    `dup v15.2d, x27`, `umov x8, v14.d[1]`).
+    const SM_I64_SUB: &[u8] = &[
+        0x48, 0x8b, 0x06, 0x48, 0x31, 0xd8, 0x48, 0x89, 0x07, 0x48, 0x83, 0xc6, 0x08, 0x48, 0x83,
+        0xc7, 0x08, 0x48, 0x83, 0xe9, 0x01, 0x75, 0xe9, 0xc3,
+    ];
+    let b_i64 = v2::compile_block(0x4000, SM_I64_SUB, st_cfg, false);
+    // `dup v15.2d, x27` = 0x4e08_0f6f, `eor v14.16b, v14.16b, v15.16b` = 0x6e2f_1dce,
+    // `umov x8, v14.d[1]` = 0x4e18_3dc8.
+    assert!(
+        b_i64.code.contains(&0x4e08_0f6f)
+            && b_i64.code.contains(&0x6e2f_1dce)
+            && b_i64.code.contains(&0x4e18_3dc8),
+        "expected Int64 strip-mining (`dup.2d`, `eor.16b`, `umov x8, v14.d[1]`), got {:08x?}",
+        b_i64.code
+    );
+
+    // 7. Safe lookahead (AVCodec `8412c0`-style: load `[rcx+8]` before store `[rcx]`) ACCEPTED!
+    const SM_8412C0_LOOKAHEAD: &[u8] = &[
+        0xf2, 0x0f, 0x10, 0x49, 0x08, 0xf2, 0x0f, 0x59, 0xc8, 0xf2, 0x0f, 0x11, 0x09, 0x48, 0x83,
+        0xc1, 0x08, 0x48, 0x39, 0xd1, 0x75, 0xea, 0xc3,
+    ];
+    let b_look = v2::compile_block(0x4000, SM_8412C0_LOOKAHEAD, st_cfg, false);
+    // `ldur q1, [x12, #8]` = 0x3cc0_8181, `fmul v1.2d, v1.2d, v0.d[0]` = 0x4fc0_9021.
+    assert!(
+        b_look.code.contains(&0x3cc0_8181) && b_look.code.contains(&0x4fc0_9021),
+        "safe lookahead (`8412c0`-style) must strip-mine with `ldur q1, [x12, #8]`, got {:08x?}",
+        b_look.code
+    );
+
+    // 8. Negative control (AVCodec `8a150`-style store->load loop-carried dependency!):
+    //    `mov eax, [rcx]; add eax, 1; mov [rcx+4], eax; add rcx, 4; cmp rcx, rdx; jne`
+    //    Store at iter 0 (`[rcx+4]`) feeds Load at iter 1 (`[rcx+4]`): MUST BE REJECTED!
+    const SM_8A150_HAZARD: &[u8] = &[
+        0x8b, 0x01, 0x83, 0xc0, 0x01, 0x89, 0x41, 0x04, 0x48, 0x83, 0xc1, 0x04, 0x48, 0x39, 0xd1,
+        0x75, 0xef, 0xc3,
+    ];
+    let b_haz = v2::compile_block(0x4000, SM_8A150_HAZARD, st_cfg, false);
+    assert!(
+        !b_haz.code.contains(&0x4eaf_85ce) && !b_haz.code.contains(&0x0e1c_3dc8),
+        "store->load loop-carried dependency (`8a150`-style) MUST NOT vectorize, got {:08x?}",
+        b_haz.code
+    );
+
+    // 9. Opt-in `HEX_LOOP_ALIGN` probe (`0` = default zero NOPs; `16` / `32` = aligned loop head).
+    const LOOP_ALIGN_CASE: &[u8] = &[
+        0xb8, 0x01, 0x00, 0x00, 0x00, 0x83, 0xc0, 0x01, 0x39, 0xd0, 0x75, 0xf9, 0xc3,
+    ];
+    let b_a0 = v2::compile_block(0x4000, LOOP_ALIGN_CASE, st_cfg, false);
+    let b_a16 = v2::compile_block(
+        0x4000,
+        LOOP_ALIGN_CASE,
+        CharmConfig { loop_align: 16, ..st_cfg },
+        false,
+    );
+    let b_a32 = v2::compile_block(
+        0x4000,
+        LOOP_ALIGN_CASE,
+        CharmConfig { loop_align: 32, ..st_cfg },
+        false,
+    );
+    let head_off = |m: &[(u32, u64, u8)]| {
+        m.iter()
+            .find(|&&(_, ip, _)| ip == 0x4005)
+            .map(|&(off, _, _)| off)
+            .expect("loop header in insn_map")
+    };
+    assert_eq!(head_off(&b_a0.insn_map), 4, "default loop_align=0 must emit no NOP padding");
+    assert_eq!(head_off(&b_a16.insn_map) % 16, 0, "loop_align=16 must align loop header to 16B");
+    assert_eq!(head_off(&b_a32.insn_map) % 32, 0, "loop_align=32 must align loop header to 32B");
+    assert!(head_off(&b_a16.insn_map) >= 16 && head_off(&b_a32.insn_map) >= 32);
+}

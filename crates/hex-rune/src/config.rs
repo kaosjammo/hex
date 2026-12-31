@@ -70,6 +70,15 @@ pub(crate) fn parse_engine(raw: &str) -> Result<EngineMode, &str> {
     }
 }
 
+pub(crate) fn parse_loop_align(raw: &str) -> Result<u8, &str> {
+    match raw {
+        "" | "0" => Ok(0),
+        "16" => Ok(16),
+        "32" => Ok(32),
+        _ => Err(raw),
+    }
+}
+
 pub(crate) fn apply_engine<'a>(
     mut cfg: Config,
     mut v2: Config,
@@ -168,6 +177,13 @@ pub fn init() {
                     if let Ok(mb) = String::from_utf16_lossy(val).parse::<usize>() {
                         explicit_budget = true;
                         cfg.mb = mb.min(usize::MAX >> 20);
+                    }
+                }
+                "HEX_LOOP_ALIGN" => {
+                    let s = String::from_utf16_lossy(val);
+                    if let Ok(align) = parse_loop_align(s.as_str()) {
+                        v2.charm.loop_align = align;
+                        cfg.charm.loop_align = align;
                     }
                 }
                 _ if !flag && val != [48] => continue,
@@ -282,5 +298,18 @@ mod tests {
 
         assert_eq!(parse_engine("bogus"), Err("bogus"));
         assert!(apply_engine(base, base, "bogus", 0, true).is_err());
+    }
+
+    #[test]
+    fn loop_align_parsing_accepts_valid_and_rejects_invalid() {
+        assert_eq!(parse_loop_align(""), Ok(0));
+        assert_eq!(parse_loop_align("0"), Ok(0));
+        assert_eq!(parse_loop_align("16"), Ok(16));
+        assert_eq!(parse_loop_align("32"), Ok(32));
+        assert_eq!(parse_loop_align("64"), Err("64"));
+        assert_eq!(parse_loop_align("8"), Err("8"));
+        assert_eq!(parse_loop_align("abc"), Err("abc"));
+        let base = Config::base(crate::cpu::HostArm64Features::default());
+        assert_eq!(base.charm.loop_align, 0);
     }
 }

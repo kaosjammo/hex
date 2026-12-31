@@ -132,7 +132,7 @@ fn clobbers_gpr_bits(i: &I, reg: u8, width: u8) -> bool {
     clobbers_gpr(i, reg)
 }
 
-fn clobbers_gpr(i: &I, reg: u8) -> bool {
+pub(crate) fn clobbers_gpr(i: &I, reg: u8) -> bool {
     let r = reg as usize;
     if i.op0_kind() == OpKind::Register
         && i.op0_register().is_gpr()
