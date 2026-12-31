@@ -19,7 +19,7 @@
 
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use hex_charm::{LinkSite, v2::V2Scratch};
+use hex_charm::{LinkSite, PicSiteSpec, v2::V2Scratch};
 use hex_state::{FlagOp, FlagRecipe};
 
 pub const MAGIC: [u8; 8] = *b"HEXGRIM2";
@@ -161,7 +161,7 @@ pub fn compute_abi_flags(
         | ((c.strict_fp_nan as u64) << 15)
         | (((c.max_trace_blocks as u64) & 0xff) << 16)
         | (((c.max_trace_insns as u64) & 0xffff) << 24)
-        // Bit 40 reserved for indirect PIC (`feat/hex-pic-wave7`); bits 41..=47 encode `loop_align` (0|16|32).
+        | ((c.indirect_pic as u64) << 40)
         | (((c.loop_align as u64) & 0x7f) << 41)
         | ((CODEGEN_REV as u64) << 48)
 }
@@ -205,6 +205,7 @@ pub fn encode_trace_payload(
     let link_count = u16::try_from(scratch.link_sites.len()).ok()?;
     let alt_count = u16::try_from(scratch.alt_entries.len()).ok()?;
     let range_count = u16::try_from(scratch.guest_ranges.len()).ok()?;
+    let pic_count = u16::try_from(scratch.pic_sites.len()).ok()?;
     let guest_len_u32 = u32::try_from(guest_len).ok()?;
     let cold_off_u32 = u32::try_from(cold_offset).ok()?;
 
@@ -215,7 +216,8 @@ pub fn encode_trace_payload(
         + (recipe_count as usize) * 12
         + (link_count as usize) * 12
         + (alt_count as usize) * 12
-        + (range_count as usize) * 8;
+        + (range_count as usize) * 8
+        + (pic_count as usize) * 18;
     out.reserve(payload_size);
 
     out.extend_from_slice(&guest_len_u32.to_le_bytes());
@@ -226,7 +228,7 @@ pub fn encode_trace_payload(
     out.extend_from_slice(&link_count.to_le_bytes());
     out.extend_from_slice(&alt_count.to_le_bytes());
     out.extend_from_slice(&range_count.to_le_bytes());
-    out.extend_from_slice(&0u16.to_le_bytes());
+    out.extend_from_slice(&pic_count.to_le_bytes());
 
     for &w in &scratch.code {
         out.extend_from_slice(&w.to_le_bytes());
@@ -261,6 +263,14 @@ pub fn encode_trace_payload(
         out.extend_from_slice(&rva.to_le_bytes());
         out.extend_from_slice(&len_u32.to_le_bytes());
     }
+    for p in &scratch.pic_sites {
+        out.extend_from_slice(&p.gate_off.to_le_bytes());
+        out.extend_from_slice(&p.ibc_off.to_le_bytes());
+        out.extend_from_slice(&p.ret_pad_off.to_le_bytes());
+        out.extend_from_slice(&p.train_off.to_le_bytes());
+        out.push(p.treg);
+        out.push(u8::from(p.is_call));
+    }
     Some(out.len() - start)
 }
 
@@ -282,6 +292,7 @@ pub fn decode_trace_payload(
     let link_count = read_u16(payload, 16)? as usize;
     let alt_count = read_u16(payload, 18)? as usize;
     let range_count = read_u16(payload, 20)? as usize;
+    let pic_count = read_u16(payload, 22)? as usize;
 
     let expected = TRACE_HDR_SIZE
         .checked_add(code_words.checked_mul(4)?)?
@@ -289,7 +300,8 @@ pub fn decode_trace_payload(
         .checked_add(recipe_count.checked_mul(12)?)?
         .checked_add(link_count.checked_mul(12)?)?
         .checked_add(alt_count.checked_mul(12)?)?
-        .checked_add(range_count.checked_mul(8)?)?;
+        .checked_add(range_count.checked_mul(8)?)?
+        .checked_add(pic_count.checked_mul(18)?)?;
     if payload.len() != expected {
         return None;
     }
@@ -301,6 +313,7 @@ pub fn decode_trace_payload(
     scratch.links.clear();
     scratch.alt_entries.clear();
     scratch.guest_ranges.clear();
+    scratch.pic_sites.clear();
 
     let mut pos = TRACE_HDR_SIZE;
     scratch.code.reserve(code_words);
@@ -367,6 +380,40 @@ pub fn decode_trace_payload(
             .guest_ranges
             .push((image_base.wrapping_add(rva as u64), len));
         pos += 8;
+    }
+    let code_bytes = code_words.checked_mul(4)?;
+    scratch.pic_sites.reserve(pic_count);
+    for _ in 0..pic_count {
+        let gate_off = read_u32(payload, pos)?;
+        let ibc_off = read_u32(payload, pos + 4)?;
+        let ret_pad_off = read_u32(payload, pos + 8)?;
+        let train_off = read_u32(payload, pos + 12)?;
+        let treg = payload[pos + 16];
+        let is_call = match payload[pos + 17] {
+            0 => false,
+            1 => true,
+            _ => return None,
+        };
+        if (gate_off | ibc_off | ret_pad_off | train_off) & 3 != 0
+            || (gate_off as usize) >= code_bytes
+            || (ibc_off as usize) >= code_bytes
+            || (train_off as usize) >= code_bytes
+            || (is_call && (ret_pad_off as usize) >= code_bytes)
+            || (!is_call && ret_pad_off != 0)
+            || (scratch.code[(gate_off / 4) as usize] & 0xfc00_0000) != 0x1400_0000
+            || !hex_charm::v2::pic::is_valid_pic_treg(treg)
+        {
+            return None;
+        }
+        scratch.pic_sites.push(PicSiteSpec {
+            gate_off,
+            ibc_off,
+            ret_pad_off,
+            train_off,
+            treg,
+            is_call,
+        });
+        pos += 18;
     }
     Some((guest_len, cold_offset))
 }
@@ -1757,7 +1804,9 @@ mod tests {
 
     fn make_scratch(base: u64, rva: u64, code_word: u32) -> V2Scratch {
         let mut s = V2Scratch::default();
-        s.code.extend_from_slice(&[code_word, 0xd65f_03c0]);
+        // [0]=body, [1]=pic gate (B +3 -> [4]), [2]=ibc, [3]=ret_pad, [4]=train (adr x9, .)
+        s.code
+            .extend_from_slice(&[code_word, 0x1400_0003, 0xd65f_03c0, 0xd503_201f, 0x1000_0009]);
         s.insn_map.push((0, base + rva, 3));
         s.flag_recipes.push((
             0,
@@ -1776,6 +1825,14 @@ mod tests {
         });
         s.alt_entries.push((base + rva + 0x10, 8, 4));
         s.guest_ranges.push((base + rva, 16));
+        s.pic_sites.push(PicSiteSpec {
+            gate_off: 4,
+            ibc_off: 8,
+            ret_pad_off: 12,
+            train_off: 16,
+            treg: 8,
+            is_call: true,
+        });
         s
     }
 
@@ -1815,6 +1872,7 @@ mod tests {
         assert_eq!(out.link_sites[0].target_rip, s2_healed.link_sites[0].target_rip);
         assert_eq!(out.alt_entries, s2_healed.alt_entries);
         assert_eq!(out.guest_ranges, s2_healed.guest_ranges);
+        assert_eq!(out.pic_sites, s2_healed.pic_sites);
 
         assert!(loaded.lookup_into(id.image_base + 0x2000, &mut out).is_some());
         assert_eq!(out.code, s1.code);
@@ -1910,19 +1968,69 @@ mod tests {
     #[test]
     fn compute_abi_flags_loop_align_uses_bits_41_to_47_without_colliding() {
         let mut c0 = hex_charm::CharmConfig::default();
+        c0.indirect_pic = false;
         c0.loop_align = 0;
         let mut c32 = c0;
+        c32.indirect_pic = true;
         c32.loop_align = 32;
         let f0 = compute_abi_flags(true, true, c0);
         let f32 = compute_abi_flags(true, true, c32);
-        // Bit 40 remains zero (reserved for indirect PIC), bits 48..=63 match CODEGEN_REV,
-        // and bits 41..=47 encode `loop_align`!
+        // Bit 40 encodes indirect PIC, bits 41..=47 encode `loop_align`, bits 48..=63 encode CODEGEN_REV.
         assert_eq!((f0 >> 40) & 1, 0);
-        assert_eq!((f32 >> 40) & 1, 0);
+        assert_eq!((f32 >> 40) & 1, 1);
         assert_eq!((f0 >> 41) & 0x7f, 0);
         assert_eq!((f32 >> 41) & 0x7f, 32);
         assert_eq!(f0 >> 48, CODEGEN_REV as u64);
         assert_eq!(f32 >> 48, CODEGEN_REV as u64);
         assert_ne!(f0, f32);
+    }
+
+    #[test]
+    fn decode_trace_payload_rejects_corrupt_pic_sites() {
+        let id = sample_id();
+        let fresh = || make_scratch(id.image_base, 0x1000, 0x9100_0400);
+        let mut out = V2Scratch::default();
+
+        let encode = |s: &V2Scratch| {
+            let mut buf = Vec::new();
+            encode_trace_payload(&mut buf, id.image_base, 16, 16, s).unwrap();
+            buf
+        };
+        assert!(decode_trace_payload(&encode(&fresh()), id.image_base, &mut out).is_some());
+
+        // Unaligned gate_off
+        let mut bad = fresh();
+        bad.pic_sites[0].gate_off = 5;
+        assert!(decode_trace_payload(&encode(&bad), id.image_base, &mut out).is_none());
+
+        // OOB train_off
+        let mut bad = fresh();
+        bad.pic_sites[0].train_off = 20;
+        assert!(decode_trace_payload(&encode(&bad), id.image_base, &mut out).is_none());
+
+        // OOB ret_pad_off for CALL
+        let mut bad = fresh();
+        bad.pic_sites[0].ret_pad_off = 20;
+        assert!(decode_trace_payload(&encode(&bad), id.image_base, &mut out).is_none());
+
+        // Non-zero ret_pad_off for JMP
+        let mut bad = fresh();
+        bad.pic_sites[0].is_call = false;
+        assert!(decode_trace_payload(&encode(&bad), id.image_base, &mut out).is_none());
+
+        // gate_off pointing to non-B instruction (index 0 is ADD)
+        let mut bad = fresh();
+        bad.pic_sites[0].gate_off = 0;
+        assert!(decode_trace_payload(&encode(&bad), id.image_base, &mut out).is_none());
+
+        // Invalid treg (IMG_ANCHOR x11, ARM64EC forbidden x13, OOB 32)
+        for bad_reg in [11u8, 13, 28, 32] {
+            let mut bad = fresh();
+            bad.pic_sites[0].treg = bad_reg;
+            assert!(
+                decode_trace_payload(&encode(&bad), id.image_base, &mut out).is_none(),
+                "must reject treg={bad_reg}"
+            );
+        }
     }
 }

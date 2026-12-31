@@ -9,6 +9,7 @@ pub struct Config {
     pub v2: bool,
     pub chain: bool,
     pub ibc: bool,
+    pub indirect_pic: bool,
     pub cache: bool,
     #[cfg_attr(not(target_arch = "arm64ec"), allow(dead_code))]
     pub single_thread: bool,
@@ -37,6 +38,7 @@ impl Config {
             v2: false,
             chain: true,
             ibc: true,
+            indirect_pic: true,
             cache: true,
             single_thread: true,
             profile: false,
@@ -97,6 +99,7 @@ pub(crate) fn apply_engine<'a>(
             v2.charm.strict_fp_nan = cfg.strict_fp_nan;
             v2.charm.gs_is_x18 = gs_is_x18;
             v2.charm.escape_tso = true;
+            v2.charm.indirect_pic = v2.indirect_pic && v2.ibc && v2.chain && !v2.hot;
             v2.charm.max_trace_blocks = 8;
             v2.charm.max_trace_insns = 96;
             v2.charm.img_anchor = if img_base >= 0x1_0000 {
@@ -209,6 +212,10 @@ pub fn init() {
                 "HEX_V2_DIAG_UNSAFE_NO_BARRIERS" => v2.charm.v2_diag_no_barriers = flag,
                 "HEX_V2_CHAIN" => v2.chain = flag,
                 "HEX_V2_INLINE_IBC" => v2.ibc = flag,
+                "HEX_INDIRECT_PIC" => {
+                    v2.indirect_pic = flag;
+                    cfg.indirect_pic = flag;
+                }
                 "HEX_V2_DEADFLAGS" => v2.charm.dead_flags = flag,
                 "HEX_V2_TRACE" => v2.charm.trace_fusion = flag,
                 "HEX_CHARM_CHAIN" => cfg.chain = flag,
@@ -274,6 +281,8 @@ mod tests {
         assert!(!cfg.hot);
         assert!(cfg.v2);
         assert!(cfg.cache);
+        assert!(cfg.indirect_pic);
+        assert!(cfg.charm.indirect_pic);
         assert!(cfg.charm.escape_tso);
         assert_eq!(cfg.charm.max_trace_blocks, 8);
         assert_eq!(cfg.charm.max_trace_insns, 96);
@@ -298,6 +307,21 @@ mod tests {
 
         assert_eq!(parse_engine("bogus"), Err("bogus"));
         assert!(apply_engine(base, base, "bogus", 0, true).is_err());
+
+        let mut no_pic = base;
+        no_pic.indirect_pic = false;
+        let (v2_off, _) = apply_engine(base, no_pic, "v2", 0x1_4000_0000, true).unwrap();
+        assert!(!v2_off.charm.indirect_pic);
+
+        let mut no_chain = base;
+        no_chain.chain = false;
+        let (v2_nc, _) = apply_engine(base, no_chain, "v2", 0x1_4000_0000, true).unwrap();
+        assert!(!v2_nc.charm.indirect_pic);
+
+        let mut hot = base;
+        hot.hot = true;
+        let (v2_hot, _) = apply_engine(base, hot, "v2", 0x1_4000_0000, true).unwrap();
+        assert!(!v2_hot.charm.indirect_pic);
     }
 
     #[test]

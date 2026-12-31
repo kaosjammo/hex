@@ -38,6 +38,16 @@ if [[ $engine == v2 ]]; then
         >"$out/avx2_xsave_seh.out" 2>"$out/avx2_xsave_seh.log"
     grep -Fq 'PASS_AVX2_XSAVE_SEH' "$out/avx2_xsave_seh.out"
     echo 'PASS: AVX2/FMA3, CPUID 0x0d, XGETBV, XSAVE/XSAVEOPT/XSAVEC/XRSTOR, fault-suppressed maskmov/gather and SEH YMM0-15 round-trip'
+    x86_64-w64-mingw32-clang -O2 crates/hex-rune/tests/pic_indirect.c -o "$out/pic_indirect.exe"
+    WINEDEBUG=-all timeout -k 5 90 scripts/run-hex-wine.sh "$out/pic_indirect.exe" \
+        >"$out/pic_indirect.out" 2>"$out/pic_indirect.log"
+    grep -Fq 'PASS_PIC_INDIRECT' "$out/pic_indirect.out"
+    grep -E 'pic_sites=[1-9][0-9]* pic_1way=[1-9][0-9]* pic_2way=[1-9][0-9]* pic_3way=[1-9][0-9]* pic_frozen=[1-9][0-9]*' "$out/pic_indirect.log"
+    HEX_INDIRECT_PIC=0 WINEDEBUG=-all timeout -k 5 90 scripts/run-hex-wine.sh "$out/pic_indirect.exe" \
+        >"$out/pic_indirect_off.out" 2>"$out/pic_indirect_off.log"
+    grep -Fq 'PASS_PIC_INDIRECT' "$out/pic_indirect_off.out"
+    ! grep -Fq 'pic_sites=' "$out/pic_indirect_off.log"
+    echo 'PASS: 1-3 way indirect PIC, megamorphic freeze, RAS overflow, flag preservation, SMC unlink/relink, SEH priority, MT stress, and HEX_INDIRECT_PIC=0 toggle'
 elif [[ $engine != stage2 && $engine != spell && ${HEX_CHARM_REGPIN:-1} == 1 && ${HEX_CHARM_TRACE:-1} == 1 ]]; then
     test "$(grep -Ec '^\[HEX\] fault pins=\[([0-9]+, ){3}(20|21|22|25|26|27),' "$out/fault.log")" -eq 12
     echo 'PASS: all 12 faults recovered pinned RBX'

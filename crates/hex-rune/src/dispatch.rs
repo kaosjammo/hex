@@ -180,6 +180,17 @@ pub fn report() {
         stats.reclaimed_slabs,
         hex_curse::stats().reclaimed_blocks
     ));
+    let pic = hex_ward::pic_stats();
+    if cfg.charm.indirect_pic || pic.sites_registered != 0 {
+        crate::runtime::log(format_args!(
+            "pic_sites={} pic_1way={} pic_2way={} pic_3way={} pic_frozen={}",
+            pic.sites_registered,
+            pic.installs_1way,
+            pic.installs_2way,
+            pic.installs_3way,
+            pic.megamorphic_frozen
+        ));
+    }
     let healed = crate::tso_guard::new_unaligned_count();
     if healed > 0 {
         crate::runtime::log(format_args!("misalign_healed={healed}"));
@@ -624,6 +635,52 @@ fn compile_v2_fast(
     for l in &scratch.link_sites {
         scratch.links.push((l.host_offset + ibc_shift, l.target_rip));
     }
+    let mut ward_pic_stack = [hex_ward::PicSite {
+        gate_off: 0,
+        ibc_off: 0,
+        ret_pad_off: 0,
+        train_off: 0,
+        treg: 0,
+        is_call: false,
+    }; 8];
+    let mut ward_pic_heap = Vec::new();
+    let mut ward_pic_len = 0usize;
+    if cfg.charm.indirect_pic && !scratch.pic_sites.is_empty() {
+        for p in &scratch.pic_sites {
+            let (Some(gate_off), Some(ibc_off), Some(train_off)) = (
+                p.gate_off.checked_add(ibc_shift),
+                p.ibc_off.checked_add(ibc_shift),
+                p.train_off.checked_add(ibc_shift),
+            ) else {
+                continue;
+            };
+            let ret_pad_off = if p.is_call {
+                let Some(rp) = p.ret_pad_off.checked_add(ibc_shift) else {
+                    continue;
+                };
+                rp
+            } else {
+                0
+            };
+            let site = hex_ward::PicSite {
+                gate_off,
+                ibc_off,
+                ret_pad_off,
+                train_off,
+                treg: p.treg,
+                is_call: p.is_call,
+            };
+            if ward_pic_heap.is_empty() && ward_pic_len < ward_pic_stack.len() {
+                ward_pic_stack[ward_pic_len] = site;
+                ward_pic_len += 1;
+            } else {
+                if ward_pic_heap.is_empty() {
+                    ward_pic_heap.extend_from_slice(&ward_pic_stack[..ward_pic_len]);
+                }
+                ward_pic_heap.push(site);
+            }
+        }
+    }
     let (host_start, host_len, cold_start, cold_len) = match hex_ward::try_emit_split_unflushed(
         &scratch.code,
         cold_offset,
@@ -635,6 +692,14 @@ fn compile_v2_fast(
         Err(hex_ward::EmitError::Retry) => return None,
         Err(reason) => fatal(format_args!("JIT allocation failed {reason:?}")),
     };
+    let ward_pic_sites: &mut [hex_ward::PicSite] = if !ward_pic_heap.is_empty() {
+        &mut ward_pic_heap
+    } else {
+        &mut ward_pic_stack[..ward_pic_len]
+    };
+    if !ward_pic_sites.is_empty() {
+        hex_ward::rebase_pic_sites(ward_pic_sites, host_len, cold_start, host_start);
+    }
     let insn_count = scratch.insn_map.len();
     assert!(
         hex_curse::register_trace_tuples_xmm(
@@ -674,6 +739,11 @@ fn compile_v2_fast(
     };
     if !published {
         return None;
+    }
+    if !ward_pic_sites.is_empty() {
+        unsafe {
+            hex_ward::register_pic_sites(rip, host_start, epoch, ward_pic_sites);
+        }
     }
     crate::jit_map::record(
         host_start,
@@ -1131,6 +1201,9 @@ unsafe extern "C" fn hex_rune_dispatch(raw: *mut GuestState, source: u64) -> ! {
         }
     }
     let state = unsafe { &mut *raw };
+    unsafe {
+        (*local).pending_pic = None;
+    }
     ENTRY_SOURCES[(source as usize).min(3)].fetch_add(1, Relaxed);
     let name = match source {
         0 => "ExitToX64",
@@ -1251,6 +1324,9 @@ unsafe extern "C" fn hex_rune_dispatch(raw: *mut GuestState, source: u64) -> ! {
                             {
                                 stub
                             } else {
+                                if let Some((train_pc, _)) = t.pending_pic.take() {
+                                    hex_ward::pic_note_unpatchable(train_pc);
+                                }
                                 t.leave();
                                 transfer(state);
                             }
@@ -1278,6 +1354,24 @@ unsafe extern "C" fn hex_rune_dispatch(raw: *mut GuestState, source: u64) -> ! {
             }
             entry
         };
+        if cfg.v2
+            && cfg.charm.indirect_pic
+            && let Some((train_pc, tgt)) = t.pending_pic.take()
+            && tgt == rip
+        {
+            let anchor = cfg.charm.img_anchor;
+            hex_ward::pic_observe_target(
+                train_pc,
+                tgt,
+                hex_charm::v2::pic::max_stub_bytes,
+                |stub_pc, ibc_pc, ret_pad_pc, tpc, treg, is_call, targets| {
+                    hex_charm::v2::pic::emit_pic_stub(
+                        stub_pc, ibc_pc, ret_pad_pc, tpc, treg, is_call, anchor, targets,
+                    )
+                    .map(|p| (p.words, p.edge_sites))
+                },
+            );
+        }
         if cfg.ibc && !cfg.v2 {
             state.exit_kind = u32::MAX;
         }
@@ -1327,7 +1421,17 @@ unsafe extern "C" fn hex_rune_dispatch(raw: *mut GuestState, source: u64) -> ! {
         let ek = (state.exit_kind as usize).min(7);
         EXIT_KINDS[ek].fetch_add(1, Relaxed);
         match state.exit_kind {
-            0..=3 => {} // Continue, Call, Ret and IndirectJump all reclassify the target.
+            0..=3 => {
+                if cfg.v2
+                    && cfg.charm.indirect_pic
+                    && matches!(state.exit_kind, 1 | 3)
+                    && state.exit_aux != 0
+                {
+                    t.pending_pic = Some((state.exit_aux as usize, state.rip));
+                } else {
+                    t.pending_pic = None;
+                }
+            } // Continue, Call, Ret and IndirectJump all reclassify the target.
             k if k == ExitKind::Cpuid as u32 => cpu::cpuid(state),
             k if k == ExitKind::Rdtsc as u32 => {
                 let value: u64;

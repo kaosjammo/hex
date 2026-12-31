@@ -98,9 +98,9 @@ pub mod icache {
                     }
                 }
             }
-            if !idc || !dic {
-                asm!("dsb ish", options(nostack, preserves_flags));
-            }
+            // ARMv8-A B2.2.5: order code writes globally before branch-gate publication or ISB
+            // even when CTR_EL0.IDC=1 && DIC=1.
+            asm!("dsb ish", options(nostack, preserves_flags));
             if !dic {
                 let insn = 4 << (ctr & 15);
                 for &(ptr, len) in ranges {
@@ -140,9 +140,7 @@ pub mod icache {
                     asm!("dc cvau, {}", in(reg) pc, options(nostack, preserves_flags));
                 }
             }
-            if !idc || !dic {
-                asm!("dsb ish", options(nostack, preserves_flags));
-            }
+            asm!("dsb ish", options(nostack, preserves_flags));
             if !dic {
                 for &pc in pcs {
                     asm!("ic ivau, {}", in(reg) pc, options(nostack, preserves_flags));
@@ -338,6 +336,59 @@ pub struct WardStats {
     pub chains_patched: usize,
     pub live_entries: usize,
     pub epoch: u64,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PicSite {
+    pub gate_off: u32,
+    pub ibc_off: u32,
+    pub ret_pad_off: u32,
+    pub train_off: u32,
+    pub treg: u8,
+    pub is_call: bool,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct PicStats {
+    pub sites_registered: usize,
+    pub installs_1way: usize,
+    pub installs_2way: usize,
+    pub installs_3way: usize,
+    pub megamorphic_frozen: usize,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PicAction {
+    Installed(u8),
+    Frozen,
+    Ignored,
+}
+
+/// Shift `PicSite` byte offsets into the cold chunk after `try_emit_split_unflushed`.
+pub fn rebase_pic_sites(
+    sites: &mut [PicSite],
+    hot_bytes: usize,
+    cold_start: usize,
+    hot_start: usize,
+) {
+    if cold_start == 0 || sites.is_empty() {
+        return;
+    }
+    let delta = cold_start as isize - (hot_start + hot_bytes) as isize;
+    for s in sites.iter_mut() {
+        if (s.gate_off as usize) >= hot_bytes {
+            s.gate_off = (s.gate_off as isize + delta) as u32;
+        }
+        if (s.ibc_off as usize) >= hot_bytes {
+            s.ibc_off = (s.ibc_off as isize + delta) as u32;
+        }
+        if s.is_call && (s.ret_pad_off as usize) >= hot_bytes {
+            s.ret_pad_off = (s.ret_pad_off as isize + delta) as u32;
+        }
+        if (s.train_off as usize) >= hot_bytes {
+            s.train_off = (s.train_off as isize + delta) as u32;
+        }
+    }
 }
 
 const SLAB: usize = 1 << 20;
@@ -1103,6 +1154,59 @@ fn page_bucket(page: u64) -> usize {
     ((page.wrapping_mul(0x9e3779b97f4a7c15)) >> (64 - 12)) as usize
 }
 
+const PIC_BUCKETS: usize = 1024;
+const PIC_FLAG_CALL: u8 = 1;
+const PIC_FLAG_FROZEN: u8 = 2;
+const NOP: u32 = 0xd503_201f;
+
+#[inline]
+fn pic_bucket(train_pc: usize) -> usize {
+    (((train_pc as u64).wrapping_mul(0x9e3779b97f4a7c15)) >> (64 - 10)) as usize
+}
+
+#[derive(Clone, Copy)]
+struct PicEntry {
+    caller_rip: u64,
+    caller_host: usize,
+    gate_pc: usize,
+    ibc_pc: usize,
+    ret_pad_pc: usize,
+    train_pc: usize,
+    targets: [u64; 3],
+    count: u8,
+    misses: u8,
+    treg: u8,
+    flags: u8,
+    next: u32,
+}
+
+impl PicEntry {
+    const fn empty() -> Self {
+        Self {
+            caller_rip: 0,
+            caller_host: 0,
+            gate_pc: 0,
+            ibc_pc: 0,
+            ret_pad_pc: 0,
+            train_pc: 0,
+            targets: [0; 3],
+            count: 0,
+            misses: 0,
+            treg: 0,
+            flags: 0,
+            next: NONE,
+        }
+    }
+    #[inline]
+    fn is_call(&self) -> bool {
+        (self.flags & PIC_FLAG_CALL) != 0
+    }
+    #[inline]
+    fn is_frozen(&self) -> bool {
+        (self.flags & PIC_FLAG_FROZEN) != 0
+    }
+}
+
 // Neither the heap nor virtual memory calls are safe under the cache lock:
 // Wine can synchronously re-enter invalidate_range from either.
 struct Removed {
@@ -1112,6 +1216,7 @@ struct Removed {
     ranges: [Option<Box<[u64]>>; 16],
     edge_pc_ovf: [Option<Box<[usize]>>; 16],
     edge_tgt_ovf: [Option<Box<[u64]>>; 16],
+    pic_entries: [Option<Box<[PicEntry]>>; 16],
 }
 impl Default for Removed {
     fn default() -> Self {
@@ -1122,6 +1227,7 @@ impl Default for Removed {
             ranges: [const { None }; 16],
             edge_pc_ovf: [const { None }; 16],
             edge_tgt_ovf: [const { None }; 16],
+            pic_entries: [const { None }; 16],
         }
     }
 }
@@ -1130,12 +1236,15 @@ struct Table {
     incoming: [u32; BUCKETS],
     heads: [u32; BUCKETS],
     page_heads: [u32; PAGE_BUCKETS],
+    pic_heads: [u32; PIC_BUCKETS],
     nodes: SlabPool<Node, 9>,
     edges: SlabPool<Edge, 10>,
     pages: SlabPool<PageNode, 10>,
     range_arena: SlabPool<u64, 12>,
     edge_pc_ovf: SlabPool<usize, 10>,
     edge_tgt_ovf: SlabPool<u64, 10>,
+    pic_entries: SlabPool<PicEntry, 8>,
+    pic_stats: PicStats,
     high_page_overflow: bool,
     low: u64,
     high: u128,
@@ -1152,12 +1261,21 @@ static CACHE: Lock<Table> = Lock::new(Table {
     incoming: [NONE; BUCKETS],
     heads: [NONE; BUCKETS],
     page_heads: [NONE; PAGE_BUCKETS],
+    pic_heads: [NONE; PIC_BUCKETS],
     nodes: SlabPool::new(),
     edges: SlabPool::new(),
     pages: SlabPool::new(),
     range_arena: SlabPool::new(),
     edge_pc_ovf: SlabPool::new(),
     edge_tgt_ovf: SlabPool::new(),
+    pic_entries: SlabPool::new(),
+    pic_stats: PicStats {
+        sites_registered: 0,
+        installs_1way: 0,
+        installs_2way: 0,
+        installs_3way: 0,
+        megamorphic_frozen: 0,
+    },
     high_page_overflow: false,
     low: u64::MAX,
     high: 0,
@@ -1565,11 +1683,13 @@ impl Table {
             return;
         }
         self.incoming.fill(NONE);
+        self.pic_heads.fill(NONE);
         self.edges.reset_all();
         self.nodes.reset_all();
         self.range_arena.reset_all();
         self.edge_pc_ovf.reset_all();
         self.edge_tgt_ovf.reset_all();
+        self.pic_entries.reset_all();
         self.high_page_overflow = false;
         self.nodes.drain_excess(&mut removed.nodes);
         self.edges.drain_excess(&mut removed.edges);
@@ -1577,6 +1697,7 @@ impl Table {
         self.range_arena.drain_excess(&mut removed.ranges);
         self.edge_pc_ovf.drain_excess(&mut removed.edge_pc_ovf);
         self.edge_tgt_ovf.drain_excess(&mut removed.edge_tgt_ovf);
+        self.pic_entries.drain_excess(&mut removed.pic_entries);
         let old = self.stats.epoch;
         self.retired = self.slabs.take();
         self.stats.live_code_bytes = 0;
@@ -2742,6 +2863,630 @@ pub fn invalidate_range(addr: u64, size: usize) {
 }
 pub fn invalidate_all() {
     invalidate_range(0, 0);
+}
+
+pub fn pic_stats() -> PicStats {
+    CACHE.with(|t| t.pic_stats)
+}
+
+fn find_pic_idx(t: &Table, train_pc: usize) -> u32 {
+    let mut cur = t.pic_heads[pic_bucket(train_pc)];
+    while cur != NONE {
+        let e = t.pic_entries.get(cur);
+        if e.train_pc == train_pc {
+            return cur;
+        }
+        cur = e.next;
+    }
+    NONE
+}
+
+fn find_live_node_direct(t: &Table, rip: u64) -> Option<usize> {
+    let mut cur = t.heads[bucket(rip)];
+    while cur != NONE {
+        let n = t.nodes.get(cur);
+        if n.guest_rip == rip {
+            return Some(n.direct());
+        }
+        cur = n.next;
+    }
+    None
+}
+
+fn live_caller_len(t: &Table, caller_rip: u64, caller_host: usize) -> Option<usize> {
+    let mut cur = t.heads[bucket(caller_rip)];
+    while cur != NONE {
+        let n = t.nodes.get(cur);
+        if n.guest_rip == caller_rip && n.host_start == caller_host {
+            return Some(n.host_len());
+        }
+        cur = n.next;
+    }
+    None
+}
+
+fn is_caller_live(t: &Table, caller_rip: u64, caller_host: usize) -> bool {
+    live_caller_len(t, caller_rip, caller_host).is_some()
+}
+
+fn slab_bounds_of(t: &Table, pc: usize) -> Option<(usize, usize)> {
+    let mut cur = t.slabs.as_deref();
+    while let Some(s) = cur {
+        if pc >= s.base && pc < s.base + s.cap {
+            return Some((s.base, s.base + s.cap));
+        }
+        cur = s.next.as_deref();
+    }
+    None
+}
+
+fn validate_pic_site(
+    t: &Table,
+    caller_host: usize,
+    caller_host_len: usize,
+    s: &PicSite,
+) -> Option<(usize, usize, usize, usize)> {
+    if (s.gate_off | s.ibc_off | s.train_off) & 3 != 0
+        || (s.is_call && (s.ret_pad_off & 3) != 0)
+        || (!s.is_call && s.ret_pad_off != 0)
+    {
+        return None;
+    }
+    let gate_off = s.gate_off as usize;
+    let ibc_off = s.ibc_off as usize;
+    let ret_pad_off = s.ret_pad_off as usize;
+    let train_off = s.train_off as usize;
+    if gate_off.checked_add(4)? > caller_host_len
+        || ibc_off.checked_add(4)? > caller_host_len
+        || (s.is_call && ret_pad_off.checked_add(4)? > caller_host_len)
+        || train_off.checked_add(4)? > caller_host_len.max(CHUNK)
+    {
+        return None;
+    }
+    let (slab_lo, slab_hi) = slab_bounds_of(t, caller_host)?;
+    let gate_pc = caller_host.checked_add(gate_off)?;
+    let ibc_pc = caller_host.checked_add(ibc_off)?;
+    let ret_pad_pc = if s.is_call {
+        caller_host.checked_add(ret_pad_off)?
+    } else {
+        0
+    };
+    let train_pc = caller_host.checked_add(train_off)?;
+    if gate_pc < slab_lo
+        || gate_pc.checked_add(4)? > slab_hi
+        || ibc_pc < slab_lo
+        || ibc_pc.checked_add(4)? > slab_hi
+        || train_pc < slab_lo
+        || train_pc.checked_add(4)? > slab_hi
+        || (s.is_call && (ret_pad_pc < slab_lo || ret_pad_pc.checked_add(4)? > slab_hi))
+    {
+        return None;
+    }
+    let gate_word = unsafe { (gate_pc as *const u32).read() };
+    if (gate_word & 0xfc00_0000) != 0x1400_0000 {
+        return None;
+    }
+    Some((gate_pc, ibc_pc, ret_pad_pc, train_pc))
+}
+
+#[inline]
+fn patch_pic_gate(gate_pc: usize, word: u32) {
+    unsafe {
+        AtomicU32::from_ptr(gate_pc as *mut u32).store(word, Ordering::Release);
+        icache::flush_pcs(&[gate_pc]);
+    }
+}
+
+/// Allocate an aligned RWX slot of `bytes` in the active epoch without triggering cache retirement.
+fn alloc_raw_slot(bytes: usize, expected_epoch: u64) -> Result<usize, EmitError> {
+    let size = bytes.checked_add(3).ok_or(EmitError::TooLarge)? & !3;
+    if size == 0 {
+        return Err(EmitError::Empty);
+    }
+    if size + SLAB_REVOKE_BYTES > CHUNK {
+        return Err(EmitError::TooLarge);
+    }
+    let cap = SLAB;
+    let guard = pin();
+    if guard.epoch() != expected_epoch {
+        return Err(EmitError::Retry);
+    }
+    let reservation = CACHE.with(|t| {
+        if RETIRING.load(Ordering::SeqCst) != 0 || t.stats.epoch != expected_epoch {
+            return Reservation::Failed(EmitError::Retry);
+        }
+        let mut next = t.slabs.as_deref_mut();
+        let mut scanned = 0u32;
+        while let Some(slab) = next {
+            if let Some((hot_addr, _)) = slab.try_alloc(size, 0) {
+                t.stats.live_code_bytes += size;
+                return Reservation::Address(hot_addr, 0);
+            }
+            scanned += 1;
+            if scanned >= 8 {
+                break;
+            }
+            next = slab.next.as_deref_mut();
+        }
+        let bounded = BOUNDED.load(Ordering::Acquire);
+        if bounded
+            && cap
+                > t.budget
+                    .saturating_sub(t.stats.total_mapped_bytes + t.mapping)
+        {
+            return Reservation::Failed(EmitError::Retry);
+        }
+        t.mapping += cap;
+        Reservation::Map(cap)
+    });
+    match reservation {
+        Reservation::Address(addr, _) => Ok(addr),
+        Reservation::Failed(err) => Err(err),
+        Reservation::Reset => Err(EmitError::Retry),
+        Reservation::Map(cap) => {
+            let base = map_slab(cap);
+            if base == 0 {
+                CACHE.with(|t| t.mapping -= cap);
+                return Err(EmitError::MapFailed);
+            }
+            unsafe {
+                core::ptr::copy_nonoverlapping(
+                    REVOKE_STUB.as_ptr(),
+                    base as *mut u32,
+                    REVOKE_STUB.len(),
+                );
+                icache::flush(base as *const u8, SLAB_REVOKE_BYTES);
+            }
+            let mut chunk_hot = [0u16; CHUNKS_PER_SLAB];
+            let chunk_cold = [CHUNK as u16; CHUNKS_PER_SLAB];
+            chunk_hot[0] = (SLAB_REVOKE_BYTES + size) as u16;
+            let mut slab = Box::new(Slab {
+                base,
+                cap,
+                open_chunks: 1,
+                chunk_hot,
+                chunk_cold,
+                epoch: guard.epoch(),
+                next: None,
+            });
+            let addr = base + SLAB_REVOKE_BYTES;
+            let accepted = CACHE.with(|t| {
+                t.mapping -= cap;
+                t.stats.total_mapped_bytes += cap;
+                if guard.epoch() != t.stats.epoch {
+                    slab.next = t.retired.take();
+                    t.retired = Some(slab);
+                    return false;
+                }
+                slab.next = t.slabs.take();
+                t.slabs = Some(slab);
+                t.stats.live_code_bytes += size;
+                true
+            });
+            if accepted {
+                Ok(addr)
+            } else {
+                Err(EmitError::Retry)
+            }
+        }
+    }
+}
+
+/// Register PIC sites belonging to a freshly published v2 trace in `epoch`.
+///
+/// # Safety
+/// Every `PicSite` must describe a valid patchable `B` gate and IBC/trainer offsets inside the
+/// published trace at `caller_host` in `epoch`, and the caller must hold a live `JitGuard`.
+pub unsafe fn register_pic_sites(
+    caller_rip: u64,
+    caller_host: usize,
+    epoch: u64,
+    sites: &[PicSite],
+) {
+    if sites.is_empty() {
+        return;
+    }
+    loop {
+        let need_chunk = CACHE.with(|t| {
+            if t.stats.epoch != epoch || RETIRING.load(Ordering::SeqCst) != 0 {
+                return None;
+            }
+            let Some(caller_host_len) = live_caller_len(t, caller_rip, caller_host) else {
+                return None;
+            };
+            if t.pic_entries.avail() < sites.len() {
+                if t.pic_entries.num_chunks >= POOL_MAX_CHUNKS {
+                    // Pool exhausted: neutralize every valid gate to NOP so it never traps to Rust.
+                    for s in sites {
+                        if let Some((gate_pc, _, _, _)) =
+                            validate_pic_site(t, caller_host, caller_host_len, s)
+                        {
+                            patch_pic_gate(gate_pc, NOP);
+                            t.pic_stats.megamorphic_frozen += 1;
+                        }
+                    }
+                    return None;
+                }
+                return Some(true);
+            }
+            for s in sites {
+                let Some((gate_pc, ibc_pc, ret_pad_pc, train_pc)) =
+                    validate_pic_site(t, caller_host, caller_host_len, s)
+                else {
+                    continue;
+                };
+                if find_pic_idx(t, train_pc) != NONE {
+                    continue;
+                }
+                let idx = t.pic_entries.alloc_slot(|e| e.next);
+                let b = pic_bucket(train_pc);
+                let head = t.pic_heads[b];
+                *t.pic_entries.get_mut(idx) = PicEntry {
+                    caller_rip,
+                    caller_host,
+                    gate_pc,
+                    ibc_pc,
+                    ret_pad_pc,
+                    train_pc,
+                    targets: [0; 3],
+                    count: 0,
+                    misses: 0,
+                    treg: s.treg,
+                    flags: if s.is_call { PIC_FLAG_CALL } else { 0 },
+                    next: head,
+                };
+                t.pic_heads[b] = idx;
+                t.pic_stats.sites_registered += 1;
+            }
+            Some(false)
+        });
+        match need_chunk {
+            Some(true) => {
+                let mut chunk = Some(
+                    vec![PicEntry::empty(); SlabPool::<PicEntry, 8>::CHUNK_LEN].into_boxed_slice(),
+                );
+                CACHE.with(|t| {
+                    if let Some(c) = chunk.take() {
+                        chunk = t.pic_entries.push_chunk(c);
+                    }
+                });
+                drop(chunk);
+            }
+            _ => return,
+        }
+    }
+}
+
+/// Record an unpatchable target at `train_pc` and freeze the gate to `NOP` after repeated misses.
+pub fn pic_note_unpatchable(train_pc: usize) {
+    if train_pc == 0 {
+        return;
+    }
+    CACHE.with(|t| {
+        if RETIRING.load(Ordering::SeqCst) != 0 {
+            return;
+        }
+        let idx = find_pic_idx(t, train_pc);
+        if idx == NONE {
+            return;
+        }
+        let (caller_rip, caller_host, gate_pc, frozen) = {
+            let e = t.pic_entries.get(idx);
+            (e.caller_rip, e.caller_host, e.gate_pc, e.is_frozen())
+        };
+        if frozen || !is_caller_live(t, caller_rip, caller_host) {
+            return;
+        }
+        let e = t.pic_entries.get_mut(idx);
+        e.misses = e.misses.saturating_add(1);
+        if e.misses >= 2 {
+            e.flags |= PIC_FLAG_FROZEN;
+            patch_pic_gate(gate_pc, NOP);
+            t.pic_stats.megamorphic_frozen += 1;
+        }
+    });
+}
+
+/// Observe `target_rip` at indirect PIC site `train_pc`, installing an immutable 1..=3 way stub
+/// or freezing the gate to `NOP` once the site becomes megamorphic (>3 distinct targets).
+pub fn pic_observe_target<M, F>(
+    train_pc: usize,
+    target_rip: u64,
+    max_bytes_fn: M,
+    emit_stub: F,
+) -> PicAction
+where
+    M: Fn(usize, bool) -> usize,
+    F: Fn(usize, usize, usize, usize, u8, bool, &[u64]) -> Option<(Vec<u32>, Vec<(u32, u64)>)>,
+{
+    if train_pc == 0 || target_rip == 0 {
+        return PicAction::Ignored;
+    }
+    let _guard = pin();
+    struct Plan {
+        epoch: u64,
+        caller_rip: u64,
+        caller_host: usize,
+        gate_pc: usize,
+        ibc_pc: usize,
+        ret_pad_pc: usize,
+        treg: u8,
+        is_call: bool,
+        expected_count: u8,
+        targets: [u64; 3],
+        new_count: usize,
+    }
+    let plan = CACHE.with(|t| {
+        if RETIRING.load(Ordering::SeqCst) != 0 || t.stats.epoch != _guard.epoch() {
+            return Err(PicAction::Ignored);
+        }
+        let idx = find_pic_idx(t, train_pc);
+        if idx == NONE {
+            return Err(PicAction::Ignored);
+        }
+        let snap = *t.pic_entries.get(idx);
+        if snap.is_frozen() {
+            return Err(PicAction::Ignored);
+        }
+        if !is_caller_live(t, snap.caller_rip, snap.caller_host) {
+            t.pic_entries.get_mut(idx).flags |= PIC_FLAG_FROZEN;
+            patch_pic_gate(snap.gate_pc, NOP);
+            return Err(PicAction::Ignored);
+        }
+        let count = snap.count as usize;
+        if snap.targets[..count].contains(&target_rip) {
+            return Err(PicAction::Ignored);
+        }
+        if count >= 3 {
+            t.pic_entries.get_mut(idx).flags |= PIC_FLAG_FROZEN;
+            patch_pic_gate(snap.gate_pc, NOP);
+            t.pic_stats.megamorphic_frozen += 1;
+            return Err(PicAction::Frozen);
+        }
+        if find_live_node_direct(t, target_rip).is_none() {
+            let e = t.pic_entries.get_mut(idx);
+            e.misses = e.misses.saturating_add(1);
+            if e.misses >= 4 {
+                e.flags |= PIC_FLAG_FROZEN;
+                patch_pic_gate(snap.gate_pc, NOP);
+                t.pic_stats.megamorphic_frozen += 1;
+                return Err(PicAction::Frozen);
+            }
+            return Err(PicAction::Ignored);
+        }
+        let mut targets = snap.targets;
+        targets[count] = target_rip;
+        Ok(Plan {
+            epoch: t.stats.epoch,
+            caller_rip: snap.caller_rip,
+            caller_host: snap.caller_host,
+            gate_pc: snap.gate_pc,
+            ibc_pc: snap.ibc_pc,
+            ret_pad_pc: snap.ret_pad_pc,
+            treg: snap.treg,
+            is_call: snap.is_call(),
+            expected_count: snap.count,
+            targets,
+            new_count: count + 1,
+        })
+    });
+    let plan = match plan {
+        Ok(p) => p,
+        Err(act) => return act,
+    };
+
+    let freeze_site = || -> PicAction {
+        CACHE.with(|t| {
+            if t.stats.epoch != plan.epoch || RETIRING.load(Ordering::SeqCst) != 0 {
+                return PicAction::Ignored;
+            }
+            let idx = find_pic_idx(t, train_pc);
+            if idx == NONE {
+                return PicAction::Ignored;
+            }
+            let e = t.pic_entries.get_mut(idx);
+            if e.is_frozen() {
+                return PicAction::Ignored;
+            }
+            e.flags |= PIC_FLAG_FROZEN;
+            patch_pic_gate(plan.gate_pc, NOP);
+            t.pic_stats.megamorphic_frozen += 1;
+            PicAction::Frozen
+        })
+    };
+
+    let max_bytes = max_bytes_fn(plan.new_count, plan.is_call);
+    let stub_pc = match alloc_raw_slot(max_bytes, plan.epoch) {
+        Ok(pc) => pc,
+        Err(EmitError::MapFailed | EmitError::TooLarge | EmitError::Empty) => return freeze_site(),
+        Err(EmitError::Retry) => {
+            return CACHE.with(|t| {
+                if t.stats.epoch != plan.epoch || RETIRING.load(Ordering::SeqCst) != 0 {
+                    return PicAction::Ignored;
+                }
+                let idx = find_pic_idx(t, train_pc);
+                if idx == NONE {
+                    return PicAction::Ignored;
+                }
+                let e = t.pic_entries.get_mut(idx);
+                if e.is_frozen() {
+                    return PicAction::Ignored;
+                }
+                e.misses = e.misses.saturating_add(1);
+                if e.misses >= 4 {
+                    e.flags |= PIC_FLAG_FROZEN;
+                    patch_pic_gate(plan.gate_pc, NOP);
+                    t.pic_stats.megamorphic_frozen += 1;
+                    return PicAction::Frozen;
+                }
+                PicAction::Ignored
+            });
+        }
+    };
+    let Some((words, edge_sites)) = emit_stub(
+        stub_pc,
+        plan.ibc_pc,
+        plan.ret_pad_pc,
+        train_pc,
+        plan.treg,
+        plan.is_call,
+        &plan.targets[..plan.new_count],
+    ) else {
+        return freeze_site();
+    };
+    if words.is_empty()
+        || words.len() * 4 > max_bytes
+        || edge_sites
+            .iter()
+            .any(|&(off, _)| off % 4 != 0 || off as usize + 4 > words.len() * 4)
+    {
+        return freeze_site();
+    }
+    let Some(gate_word) = patch_branch_word(0x1400_0000, plan.gate_pc, stub_pc) else {
+        return freeze_site();
+    };
+
+    // Copy the immutable stub outside the lock; nothing can reach `stub_pc` until `gate_pc` flips.
+    unsafe {
+        core::ptr::copy_nonoverlapping(words.as_ptr(), stub_pc as *mut u32, words.len());
+    }
+    let stub_bytes = words.len() * 4;
+    let va_base = VA_BASE.load(Ordering::Acquire);
+    let va_end = VA_END.load(Ordering::Acquire);
+    let need_edges = edge_sites.len();
+    let need_pc_ovf = edge_sites
+        .iter()
+        .filter(|&&(off, _)| {
+            let pc = stub_pc + off as usize;
+            !(va_base != 0
+                && pc >= va_base
+                && pc < va_end
+                && ((pc - va_base) & 3) == 0
+                && ((pc - va_base) >> 2) < (1 << 24))
+        })
+        .count();
+    let need_tgt_ovf = edge_sites
+        .iter()
+        .filter(|&&(_, tgt)| !is_canonical48(tgt))
+        .count();
+
+    enum CommitStep {
+        Done(PicAction),
+        NeedPool {
+            edges: bool,
+            pc_ovf: bool,
+            tgt_ovf: bool,
+        },
+    }
+
+    loop {
+        let step = CACHE.with(|t| {
+            if t.stats.epoch != plan.epoch || RETIRING.load(Ordering::SeqCst) != 0 {
+                return CommitStep::Done(PicAction::Ignored);
+            }
+            let idx = find_pic_idx(t, train_pc);
+            if idx == NONE {
+                return CommitStep::Done(PicAction::Ignored);
+            }
+            let cur = *t.pic_entries.get(idx);
+            if cur.is_frozen()
+                || cur.count != plan.expected_count
+                || !is_caller_live(t, plan.caller_rip, plan.caller_host)
+            {
+                return CommitStep::Done(PicAction::Ignored);
+            }
+            let short_e = t.edges.avail() < need_edges;
+            let short_po = t.edge_pc_ovf.avail() < need_pc_ovf;
+            let short_to = t.edge_tgt_ovf.avail() < need_tgt_ovf;
+            if short_e || short_po || short_to {
+                if (short_e && t.edges.num_chunks >= POOL_MAX_CHUNKS)
+                    || (short_po && t.edge_pc_ovf.num_chunks >= POOL_MAX_CHUNKS)
+                    || (short_to && t.edge_tgt_ovf.num_chunks >= POOL_MAX_CHUNKS)
+                {
+                    // Edge pool exhausted: freeze gate_pc to NOP so site falls straight to IBC.
+                    t.pic_entries.get_mut(idx).flags |= PIC_FLAG_FROZEN;
+                    patch_pic_gate(plan.gate_pc, NOP);
+                    t.pic_stats.megamorphic_frozen += 1;
+                    return CommitStep::Done(PicAction::Frozen);
+                }
+                return CommitStep::NeedPool {
+                    edges: short_e,
+                    pc_ovf: short_po,
+                    tgt_ovf: short_to,
+                };
+            }
+            for &(off, tgt) in &edge_sites {
+                let pc = stub_pc + off as usize;
+                let original = unsafe { (pc as *const u32).read() };
+                let ekey = bucket(tgt);
+                let found_direct = find_live_node_direct(t, tgt);
+                let eidx = t.edges.alloc_slot(|e| e.next_idx());
+                let ehead = t.incoming[ekey];
+                let edge_val = Edge::make(
+                    tgt,
+                    pc,
+                    original,
+                    ehead,
+                    va_base,
+                    va_end,
+                    &mut t.edge_pc_ovf,
+                    &mut t.edge_tgt_ovf,
+                );
+                *t.edges.get_mut(eidx) = edge_val;
+                if let Some(d) = found_direct
+                    && let Some((_, patched)) =
+                        edge_val.patch_deferred(Some(d), va_base, &t.edge_pc_ovf)
+                {
+                    t.stats.chains_patched += patched;
+                }
+                t.incoming[ekey] = eidx;
+            }
+            // Make stub + linked target branches globally visible in icache BEFORE flipping gate_pc.
+            unsafe {
+                icache::flush_ranges_no_isb(&[(stub_pc, stub_bytes)]);
+            }
+            patch_pic_gate(plan.gate_pc, gate_word);
+            let e = t.pic_entries.get_mut(idx);
+            e.targets = plan.targets;
+            e.count = plan.new_count as u8;
+            match plan.new_count {
+                1 => t.pic_stats.installs_1way += 1,
+                2 => t.pic_stats.installs_2way += 1,
+                _ => t.pic_stats.installs_3way += 1,
+            }
+            CommitStep::Done(PicAction::Installed(plan.new_count as u8))
+        });
+        match step {
+            CommitStep::Done(act) => return act,
+            CommitStep::NeedPool {
+                edges,
+                pc_ovf,
+                tgt_ovf,
+            } => {
+                let mut e_chunk = edges.then(|| {
+                    vec![Edge::empty(); SlabPool::<Edge, 10>::CHUNK_LEN].into_boxed_slice()
+                });
+                let mut po_chunk = pc_ovf.then(|| {
+                    vec![0usize; SlabPool::<usize, 10>::CHUNK_LEN].into_boxed_slice()
+                });
+                let mut to_chunk = tgt_ovf.then(|| {
+                    vec![0u64; SlabPool::<u64, 10>::CHUNK_LEN].into_boxed_slice()
+                });
+                CACHE.with(|t| {
+                    if let Some(c) = e_chunk.take() {
+                        e_chunk = t.edges.push_chunk(c);
+                    }
+                    if let Some(c) = po_chunk.take() {
+                        po_chunk = t.edge_pc_ovf.push_chunk(c);
+                    }
+                    if let Some(c) = to_chunk.take() {
+                        to_chunk = t.edge_tgt_ovf.push_chunk(c);
+                    }
+                });
+                drop((e_chunk, po_chunk, to_chunk));
+            }
+        }
+    }
 }
 
 #[cfg(test)]
