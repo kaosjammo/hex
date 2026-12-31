@@ -987,18 +987,14 @@ mod tests {
         ]);
         let (w_t4, hot_t4) = compile_x86(&t4, false);
         assert!(
-            w_t4[..hot_t4].contains(&STR_Q14_XMM14),
-            "spilled movaps xmm14, xmm15 must NOT be elided"
+            w_t4[..hot_t4].contains(&LDR_Q14_XMM15),
+            "spilled movaps xmm14, xmm15 must emit 128-bit load from xmm15 (not be elided)"
+        );
+        assert!(
+            w_t4[..hot_t4].iter().filter(|&&w| w == STR_Q14_XMM14).count() >= 2,
+            "both spilled movaps and shufps must store to xmm14"
         );
         // Host-mapped elided copy + dead upper-96 shufps $0x55 must read v8.s[1] (NOT stale v11.s[1])!
-        let t4_host = [
-            0x45, 0x0f, 0x28, 0xd8, // movaps xmm11, xmm8
-            0xf3, 0x45, 0x0f, 0x58, 0xd1, // addss xmm10, xmm9
-            0x45, 0x0f, 0xc6, 0xd8, 0x55, // shufps xmm11, xmm8, 0x55
-            0xf3, 0x44, 0x0f, 0x11, 0x1f, // movss [rdi], xmm11 (only reads lane 0 -> upper 96 dead? Wait: can_fault -> use ucomiss+overwrite!)
-            0xc3,
-        ];
-        let _ = compile_x86(&t4_host, false);
         let t4_dead96 = [
             0x45, 0x0f, 0x28, 0xd8, // movaps xmm11, xmm8
             0xf3, 0x45, 0x0f, 0x58, 0xd1, // addss xmm10, xmm9
