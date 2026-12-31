@@ -16,6 +16,7 @@ mod loops;
 mod lower;
 pub mod pic;
 mod scaled;
+mod simd;
 mod x87;
 pub use x87::{
     FX_INVALID_TRAP, SIMD_INEXACT_TRAP, SIMD_INVALID_TRAP, X87_PENDING_TRAP, capture_x87_fault,
@@ -2090,60 +2091,86 @@ fn xmm_transfer_insn(
                 x96 &= !db;
             }
         }
-        Movsd if op0_xmm => {
-            if op1_xmm {
-                if (on & db) != 0 {
-                    if (o64 & db) == 0 {
-                        xn &= !db;
+        Movsd => {
+            if op0_xmm {
+                if op1_xmm {
+                    if (on & db) != 0 {
+                        if (o64 & db) == 0 {
+                            xn &= !db;
+                        }
+                        xn |= sb;
                     }
-                    xn |= sb;
-                }
-                if (o96 & db) != 0 {
-                    x96 |= sb;
-                }
-            } else {
-                xn &= !db;
-                x64 &= !db;
-                x96 &= !db;
-            }
-        }
-        Movss if op0_xmm => {
-            if op1_xmm {
-                if (on & db) != 0 {
-                    if (o96 & db) == 0 {
-                        xn &= !db;
+                    if (o96 & db) != 0 {
+                        x96 |= sb;
                     }
-                    xn |= sb;
+                } else {
+                    xn &= !db;
+                    x64 &= !db;
+                    x96 &= !db;
                 }
-            } else {
-                xn &= !db;
-                x64 &= !db;
-                x96 &= !db;
+            } else if op1_xmm {
+                // `movsd [mem], xmmS` reads low 64 bits only (never upper 64 bits).
+                xn |= sb;
+                x96 |= sb;
             }
         }
-        Movq if op0_xmm => {
-            if op1_xmm {
-                let nl = (on & db) != 0;
-                let l96 = (o96 & db) != 0;
-                xn &= !db;
-                x64 &= !db;
-                x96 &= !db;
-                if nl { xn |= sb; }
-                if l96 { x96 |= sb; }
-            } else {
-                xn &= !db;
-                x64 &= !db;
-                x96 &= !db;
+        Movss => {
+            if op0_xmm {
+                if op1_xmm {
+                    if (on & db) != 0 {
+                        if (o96 & db) == 0 {
+                            xn &= !db;
+                        }
+                        xn |= sb;
+                    }
+                } else {
+                    xn &= !db;
+                    x64 &= !db;
+                    x96 &= !db;
+                }
+            } else if op1_xmm {
+                // `movss [mem], xmmS` reads lane 0 (low 32 bits) only!
+                xn |= sb;
             }
         }
-        Movd if op0_xmm => {
-            xn &= !db;
-            x64 &= !db;
-            x96 &= !db;
+        Movq => {
+            if op0_xmm {
+                if op1_xmm {
+                    let nl = (on & db) != 0;
+                    let l96 = (o96 & db) != 0;
+                    xn &= !db;
+                    x64 &= !db;
+                    x96 &= !db;
+                    if nl { xn |= sb; }
+                    if l96 { x96 |= sb; }
+                } else {
+                    xn &= !db;
+                    x64 &= !db;
+                    x96 &= !db;
+                }
+            } else if op1_xmm {
+                xn |= sb;
+                x96 |= sb;
+            }
         }
-        Movlpd | Movlps if op0_xmm => {
-            if (o64 & db) == 0 {
+        Movd => {
+            if op0_xmm {
                 xn &= !db;
+                x64 &= !db;
+                x96 &= !db;
+            } else if op1_xmm {
+                // `movd r32/[mem], xmmS` reads low 32 bits only!
+                xn |= sb;
+            }
+        }
+        Movlpd | Movlps => {
+            if op0_xmm {
+                if (o64 & db) == 0 {
+                    xn &= !db;
+                }
+            } else if op1_xmm {
+                xn |= sb;
+                x96 |= sb;
             }
         }
         Movhpd | Movhps if op0_xmm => {
@@ -2284,14 +2311,70 @@ fn xmm_transfer_insn(
                 xn |= sb;
             }
         }
+        Shufps if op0_xmm => {
+            let imm = i.immediate8();
+            let dl = (on & db) != 0;
+            xn &= !db;
+            x64 &= !db;
+            x96 &= !db;
+            let l0 = imm & 3;
+            let l1 = (imm >> 2) & 3;
+            if l0 >= 2 || l1 >= 2 {
+                x64 |= db;
+                x96 |= db;
+            } else if l0 >= 1 || l1 >= 1 {
+                x96 |= db;
+            }
+            if dl {
+                xn |= db;
+            }
+            if op1_xmm {
+                let l2 = (imm >> 4) & 3;
+                let l3 = (imm >> 6) & 3;
+                if l2 >= 2 || l3 >= 2 {
+                    x64 |= sb;
+                    x96 |= sb;
+                } else if l2 >= 1 || l3 >= 1 {
+                    x96 |= sb;
+                }
+                if dl {
+                    xn |= sb;
+                }
+            }
+        }
+        Unpcklps | Punpckldq | Punpcklwd | Punpcklbw | Movlhps if op0_xmm => {
+            let dl = (on & db) != 0;
+            xn &= !db;
+            x64 &= !db;
+            x96 &= !db;
+            x96 |= db;
+            if op1_xmm {
+                x96 |= sb;
+            }
+            if dl {
+                xn |= db;
+                if op1_xmm {
+                    xn |= sb;
+                }
+            }
+        }
         Pshufd if op0_xmm => {
+            let imm = i.immediate8();
             let dl = (on & db) != 0;
             xn &= !db;
             x64 &= !db;
             x96 &= !db;
             if op1_xmm {
-                x64 |= sb;
-                x96 |= sb;
+                let max_l = (imm & 3)
+                    .max((imm >> 2) & 3)
+                    .max((imm >> 4) & 3)
+                    .max((imm >> 6) & 3);
+                if max_l >= 2 {
+                    x64 |= sb;
+                    x96 |= sb;
+                } else if max_l >= 1 {
+                    x96 |= sb;
+                }
                 if dl {
                     xn |= sb;
                 }
@@ -2713,6 +2796,69 @@ fn update_xmm_alias(i: &iced_x86::Instruction, alias: &mut [u8; 16]) {
                     alias[d] = s as u8;
                 }
             }
+        }
+    }
+}
+
+/// Track which XMM registers are provably all-zero (`0u128`) along straight-line code.
+fn update_xmm_all_zero(i: &iced_x86::Instruction, all_zero: &mut u16) {
+    let m = i.mnemonic();
+    if matches!(
+        m,
+        Call | Ret
+            | Fxrstor
+            | Fxrstor64
+            | Xrstor
+            | Xrstor64
+            | Vzeroupper
+            | Vzeroall
+            | Emms
+            | Vpgatherdd
+            | Vpgatherdq
+            | Vpgatherqd
+            | Vpgatherqq
+            | Vgatherdps
+            | Vgatherdpd
+            | Vgatherqps
+            | Vgatherqpd
+    ) || (m == Jmp && !i.is_jmp_short_or_near())
+    {
+        *all_zero = 0;
+        return;
+    }
+    if i.op0_kind() != OpKind::Register {
+        return;
+    }
+    if i.op0_register().is_ymm() || i.op0_register().is_zmm() {
+        let n = i.op0_register().number();
+        if n < 16 {
+            *all_zero &= !(1u16 << n);
+        }
+        return;
+    }
+    if !i.op0_register().is_xmm() {
+        return;
+    }
+    let db = 1u16 << i.op0_register().number();
+    match m {
+        Xorps | Xorpd | Pxor
+            if i.op1_kind() == OpKind::Register && i.op0_register() == i.op1_register() =>
+        {
+            *all_zero |= db;
+        }
+        Movaps | Movapd | Movups | Movupd | Movdqa | Movdqu
+            if i.op1_kind() == OpKind::Register && i.op1_register().is_xmm() =>
+        {
+            let sb = 1u16 << i.op1_register().number();
+            if (*all_zero & sb) != 0 {
+                *all_zero |= db;
+            } else {
+                *all_zero &= !db;
+            }
+        }
+        Ucomiss | Ucomisd | Comiss | Comisd | Vucomiss | Vucomisd | Vcomiss | Vcomisd => {}
+        _ => {
+            *all_zero &= !db;
         }
     }
 }
@@ -5950,6 +6096,8 @@ pub fn compile_trace_into_scratch(
         let mut aligned16_mask: u16 = 0;
         let mut xmm_hi64_zero: u16 = 0;
         let mut xmm_hi96_zero: u16 = 0;
+        let mut xmm_all_zero: u16 = 0;
+        let mut v14_spilled: Option<u8> = None;
         let mut xmm_alias = [0xffu8; 16];
         let mut zext = [0u8; 16];
         let mut ea_cache = emit::EaCache::None;
@@ -6304,6 +6452,8 @@ pub fn compile_trace_into_scratch(
                 aligned16_mask = 0;
                 xmm_hi64_zero = 0;
                 xmm_hi96_zero = 0;
+                xmm_all_zero = 0;
+                v14_spilled = None;
                 xmm_alias = [0xffu8; 16];
                 // Record hot target word index for `aes_2x_loop` head immediately; for all other
                 // instructions, record after `emit_loop_align_nops` so aligned loop headers land
@@ -6324,6 +6474,8 @@ pub fn compile_trace_into_scratch(
                     aligned16_mask = 0;
                     xmm_hi64_zero = 0;
                     xmm_hi96_zero = 0;
+                    xmm_all_zero = 0;
+                    v14_spilled = None;
                     xmm_alias = [0xffu8; 16];
                     if !(t.insns[k - 1].mnemonic() == Call && t.insns[k].ip() == t.insns[k - 1].next_ip()) {
                         ras_checked = false;
@@ -6344,6 +6496,8 @@ pub fn compile_trace_into_scratch(
                     aligned16_mask = 0;
                     xmm_hi64_zero = hi64_zero_in[k];
                     xmm_hi96_zero = hi96_zero_in[k];
+                    xmm_all_zero = 0;
+                    v14_spilled = None;
                     xmm_alias = [0xffu8; 16];
                 }
             } else {
@@ -6366,6 +6520,8 @@ pub fn compile_trace_into_scratch(
                 aligned16_mask = 0;
                 xmm_hi64_zero = hi64_zero_in[k];
                 xmm_hi96_zero = hi96_zero_in[k];
+                xmm_all_zero = 0;
+                v14_spilled = None;
                 xmm_alias = [0xffu8; 16];
                 if !(t.insns[k - 1].mnemonic() == Call && t.insns[k].ip() == t.insns[k - 1].next_ip()) {
                     ras_checked = false;
@@ -6777,6 +6933,10 @@ pub fn compile_trace_into_scratch(
             xmm_hi96_clobber_ok: xmm_hi96_zero | !xmm_hi96_live[k],
             xmm_hi64_dead: !xmm_hi64_live[k],
             xmm_hi96_dead: !xmm_hi96_live[k],
+            xmm_hi64_zero,
+            xmm_hi96_zero,
+            xmm_all_zero,
+            v14_spilled,
             save_t0: live.as_ref().is_some_and(|l| l.save_t0[k]),
             daz_active: cfg.daz_active,
             spec_fp: spec_fp_in_win[k],
@@ -6799,6 +6959,14 @@ pub fn compile_trace_into_scratch(
         let mut handled_lazy_update = false;
         let mut handled_t3_update = false;
         let k_start = k;
+        let cold_traps_before = cold_traps.len();
+        let cold_resume_before = (
+            cold_fp_nans.len(),
+            cold_fp_cvts.len(),
+            scalar_misses.len(),
+            cold_fp_cmps.len(),
+            cold_fp_daz.len(),
+        );
 
         if t.unsupported == Some(i.ip()) {
             exit_kind = ExitKind::Unimplemented;
@@ -7467,6 +7635,109 @@ pub fn compile_trace_into_scratch(
                 fall = None;
                 cur_nzcv = None;
             }
+        } else if cfg.dead_flags
+            && !no_fuse_peel
+            && k + 2 < t.insns.len()
+            && i.mnemonic() == Movmskps
+            && t.insns[k + 1].mnemonic() == Test
+            && t.insns[k + 2].mnemonic() == Je
+            && t.fall_idx[k] == Some(k + 1)
+            && t.fall_idx[k + 1] == Some(k + 2)
+            && (linear || (!joins[k + 1] && !joins[k + 2]))
+            && !publish_alt[k + 1]
+            && !publish_alt[k + 2]
+            && spec_fp_end[k].is_none()
+            && spec_fp_end[k + 1].is_none()
+            && spec_fp_start[k + 1].is_none()
+            && spec_fp_start[k + 2].is_none()
+            && t.leaf_entry_push[k + 1].is_none()
+            && t.leaf_entry_push[k + 2].is_none()
+            && t.inlined_ret[k + 1].is_none()
+            && t.inlined_ret[k + 2].is_none()
+            && t.unsupported != Some(t.insns[k + 1].ip())
+            && t.unsupported != Some(t.insns[k + 2].ip())
+            && zero_scan.as_ref().is_none_or(|zs| k + 2 != zs.tail)
+            && t.target_of(k + 2) != Some(k + 3)
+            && live.as_ref().is_none_or(|l| l.nzcv_users[k + 1] <= 1)
+            && !live.as_ref().is_some_and(|l| l.save_t0[k] || l.save_t0[k + 1] || l.save_t0[k + 2])
+            && let Some((at, fused_nzcv)) = simd::try_fuse_movmskps_test_je(
+                &mut a,
+                i,
+                &t.insns[k + 1],
+                &t.insns[k + 2],
+                live.as_ref().map_or(liveness::ALL, |l| l.mem_out[k + 2])
+                    & live.as_ref().map_or_else(
+                        || liveness::writes(&t.insns[k + 1]),
+                        |l| l.writes[k + 1] as u32,
+                    ),
+                live.as_ref().is_some_and(|l| l.cpsr_cf_needed[k + 1]),
+                false,
+                emit_ctx,
+            )
+        {
+            let test_i = &t.insns[k + 1];
+            let jcc = &t.insns[k + 2];
+            let er = live
+                .as_ref()
+                .map_or(hex_state::FlagRecipe::NONE, |l| l.exit_recipes[k + 2]);
+            if let Some(j) = t.target_of(k + 2) {
+                if pfl.is_some() && j == 0 {
+                    if er.op != FlagOp::None {
+                        pfl_back_sinks.push((at, er));
+                    } else {
+                        pfl_back_branches.push(at);
+                    }
+                } else if let Some(ref pg) = pf_gpr
+                    && k + 3 == t.insns.len()
+                    && j == pg.head
+                {
+                    if pfl_phase == 0 {
+                        pf_gpr_enter_branches.push(at);
+                    } else {
+                        pfl_back_branches.push(at);
+                    }
+                } else if er.op != FlagOp::None {
+                    internal_sinks.push((at, j, er));
+                } else {
+                    branches.push((at, j));
+                }
+            } else {
+                exits.push((at, jcc.near_branch_target(), er));
+            }
+            let fr = live
+                .as_ref()
+                .map_or(hex_state::FlagRecipe::NONE, |l| l.fall_recipes[k + 2]);
+            if fr.op != FlagOp::None {
+                emit::emit_recipe_to_lazy(&mut a, fr);
+                ea_extra = EA_EXTRA_EMPTY;
+                lazy_clear = false;
+                handled_lazy_update = true;
+            }
+            if a.pos() != start {
+                insn_map.push(((start * 4) as u32, i.ip(), i.len() as u8));
+            }
+            emitted_map = true;
+            let dst_num = i.op0_register().full_register().number();
+            zext[dst_num] = 4;
+            aligned16_mask &= !(1u16 << dst_num);
+            mem_cache.update(i, false, false, false, &zext);
+            kill_ea_reg(&mut ea_cache, &mut ea_extra, emit::gpr(i.op0_register()));
+            cur_nzcv = fused_nzcv;
+            k += 1;
+            offsets[k] = a.pos();
+            guest_len += test_i.len();
+            match guest_ranges.last_mut() {
+                Some((ip, n)) if ip.wrapping_add(*n as u64) == test_i.ip() => *n += test_i.len(),
+                _ => guest_ranges.push((test_i.ip(), test_i.len())),
+            }
+            k += 1;
+            offsets[k] = a.pos();
+            guest_len += jcc.len();
+            match guest_ranges.last_mut() {
+                Some((ip, n)) if ip.wrapping_add(*n as u64) == jcc.ip() => *n += jcc.len(),
+                _ => guest_ranges.push((jcc.ip(), jcc.len())),
+            }
+            fall = Some(jcc.next_ip());
         } else if cfg.dead_flags
             && !no_fuse_peel
             && k + 1 < t.insns.len()
@@ -8185,16 +8456,25 @@ pub fn compile_trace_into_scratch(
             let db = 1u16 << i.op0_register().number();
             let last = &t.insns[k + consumed - 1];
             if emit::xmm_host_num(i.op0_register().number(), xmm_remap).is_none() {
-                let hi_ok_64 = (emit_ctx.xmm_hi64_clobber_ok & db) != 0
-                    && (!matches!(
-                        i.mnemonic(),
-                        Movaps | Movapd | Movups | Movupd | Movdqa | Movdqu
-                    ) || (emit_ctx.xmm_hi64_dead & db) != 0);
-                let hi_ok_96 = (emit_ctx.xmm_hi96_clobber_ok & db) != 0
-                    && (!matches!(
-                        i.mnemonic(),
-                        Movaps | Movapd | Movups | Movupd | Movdqa | Movdqu
-                    ) || (emit_ctx.xmm_hi96_dead & db) != 0);
+                let is_lead_copy = matches!(
+                    i.mnemonic(),
+                    Movaps | Movapd | Movups | Movupd | Movdqa | Movdqu
+                );
+                let src_bit = if is_lead_copy {
+                    1u16 << i.op1_register().number()
+                } else {
+                    0
+                };
+                let hi_ok_64 = if is_lead_copy {
+                    (emit_ctx.xmm_hi64_dead & db) != 0 || (emit_ctx.xmm_hi64_zero & src_bit) != 0
+                } else {
+                    (emit_ctx.xmm_hi64_clobber_ok & db) != 0
+                };
+                let hi_ok_96 = if is_lead_copy {
+                    (emit_ctx.xmm_hi96_dead & db) != 0 || (emit_ctx.xmm_hi96_zero & src_bit) != 0
+                } else {
+                    (emit_ctx.xmm_hi96_clobber_ok & db) != 0
+                };
                 if matches!(last.mnemonic(), Addsd | Subsd | Mulsd | Divsd) && hi_ok_64 {
                     xmm_hi64_zero |= db;
                 } else if matches!(last.mnemonic(), Addss | Subss | Mulss | Divss) && hi_ok_96 {
@@ -8205,10 +8485,185 @@ pub fn compile_trace_into_scratch(
             k += consumed - 1;
             fall = Some(last.next_ip());
         } else if !no_fuse_peel
+            && k + 2 < t.insns.len()
+            && matches!(i.mnemonic(), Movaps | Movapd | Movups | Movupd | Movdqa | Movdqu)
+            && matches!(t.insns[k + 1].mnemonic(), Shufps | Shufpd)
+            && matches!(t.insns[k + 2].mnemonic(), Mulps | Mulpd)
+            && t.fall_idx[k] == Some(k + 1)
+            && t.fall_idx[k + 1] == Some(k + 2)
+            && (linear || (!joins[k + 1] && !joins[k + 2]))
+            && !publish_alt[k + 1]
+            && !publish_alt[k + 2]
+            && spec_fp_end[k].is_none()
+            && spec_fp_end[k + 1].is_none()
+            && spec_fp_start[k + 1].is_none()
+            && spec_fp_start[k + 2].is_none()
+            && t.leaf_entry_push[k + 1].is_none()
+            && t.leaf_entry_push[k + 2].is_none()
+            && t.inlined_ret[k + 1].is_none()
+            && t.inlined_ret[k + 2].is_none()
+            && t.unsupported != Some(t.insns[k + 1].ip())
+            && t.unsupported != Some(t.insns[k + 2].ip())
+            && {
+                let mul_i = &t.insns[k + 2];
+                let mul_ro = ro_load[k + 2];
+                let mul_priv = !rsp_escaped[k + 2] && is_rsp_private_mem(mul_i);
+                let mul_order = !no_tso && !mul_ro && !mul_priv && !addr_dep_elided[k + 2];
+                let ctx_mul = emit::EmitCtx {
+                    order_memory: mul_order,
+                    nan_payload_live: xmm_nan_live[k + 2],
+                    spec_fp: spec_fp_in_win[k + 2],
+                    ..emit_ctx
+                };
+                let mul_nf = !can_fault(mul_i) || ro_safe[k + 2];
+                simd::try_fuse_splat_mul(&mut a, Some(i), &t.insns[k + 1], mul_i, mul_nf, ctx_mul)
+            }
+        {
+            if a.pos() != start {
+                insn_map.push(((start * 4) as u32, i.ip(), i.len() as u8));
+            }
+            emitted_map = true;
+            let shuf_i = &t.insns[k + 1];
+            let mul_i = &t.insns[k + 2];
+            update_xmm_hi_zero(i, &mut xmm_hi64_zero, &mut xmm_hi96_zero);
+            update_xmm_hi_zero(shuf_i, &mut xmm_hi64_zero, &mut xmm_hi96_zero);
+            update_xmm_hi_zero(mul_i, &mut xmm_hi64_zero, &mut xmm_hi96_zero);
+            update_xmm_alias(i, &mut xmm_alias);
+            update_xmm_alias(shuf_i, &mut xmm_alias);
+            update_xmm_alias(mul_i, &mut xmm_alias);
+            update_ea_cache(
+                &mut ea_cache,
+                &mut ea_extra,
+                mul_i,
+                !no_tso && !ro_load[k + 2] && !(!rsp_escaped[k + 2] && is_rsp_private_mem(mul_i)),
+                use_lrcpc,
+                cfg.img_anchor,
+                &a.code[start..],
+            );
+            k += 1;
+            offsets[k] = a.pos();
+            guest_len += shuf_i.len();
+            match guest_ranges.last_mut() {
+                Some((ip, n)) if ip.wrapping_add(*n as u64) == shuf_i.ip() => *n += shuf_i.len(),
+                _ => guest_ranges.push((shuf_i.ip(), shuf_i.len())),
+            }
+            k += 1;
+            offsets[k] = a.pos();
+            guest_len += mul_i.len();
+            match guest_ranges.last_mut() {
+                Some((ip, n)) if ip.wrapping_add(*n as u64) == mul_i.ip() => *n += mul_i.len(),
+                _ => guest_ranges.push((mul_i.ip(), mul_i.len())),
+            }
+            fall = Some(mul_i.next_ip());
+        } else if !no_fuse_peel
+            && k + 1 < t.insns.len()
+            && matches!(i.mnemonic(), Shufps | Shufpd)
+            && matches!(t.insns[k + 1].mnemonic(), Mulps | Mulpd)
+            && t.fall_idx[k] == Some(k + 1)
+            && (linear || !joins[k + 1])
+            && !publish_alt[k + 1]
+            && spec_fp_end[k].is_none()
+            && spec_fp_start[k + 1].is_none()
+            && t.leaf_entry_push[k + 1].is_none()
+            && t.inlined_ret[k + 1].is_none()
+            && t.unsupported != Some(t.insns[k + 1].ip())
+            && {
+                let mul_i = &t.insns[k + 1];
+                let mul_ro = ro_load[k + 1];
+                let mul_priv = !rsp_escaped[k + 1] && is_rsp_private_mem(mul_i);
+                let mul_order = !no_tso && !mul_ro && !mul_priv && !addr_dep_elided[k + 1];
+                let ctx_mul = emit::EmitCtx {
+                    order_memory: mul_order,
+                    nan_payload_live: xmm_nan_live[k + 1],
+                    spec_fp: spec_fp_in_win[k + 1],
+                    ..emit_ctx
+                };
+                let mul_nf = !can_fault(mul_i) || ro_safe[k + 1];
+                simd::try_fuse_splat_mul(&mut a, None, i, mul_i, mul_nf, ctx_mul)
+            }
+        {
+            if a.pos() != start {
+                insn_map.push(((start * 4) as u32, i.ip(), i.len() as u8));
+            }
+            emitted_map = true;
+            let mul_i = &t.insns[k + 1];
+            update_xmm_hi_zero(i, &mut xmm_hi64_zero, &mut xmm_hi96_zero);
+            update_xmm_hi_zero(mul_i, &mut xmm_hi64_zero, &mut xmm_hi96_zero);
+            update_xmm_alias(i, &mut xmm_alias);
+            update_xmm_alias(mul_i, &mut xmm_alias);
+            update_ea_cache(
+                &mut ea_cache,
+                &mut ea_extra,
+                mul_i,
+                !no_tso && !ro_load[k + 1] && !(!rsp_escaped[k + 1] && is_rsp_private_mem(mul_i)),
+                use_lrcpc,
+                cfg.img_anchor,
+                &a.code[start..],
+            );
+            k += 1;
+            offsets[k] = a.pos();
+            guest_len += mul_i.len();
+            match guest_ranges.last_mut() {
+                Some((ip, n)) if ip.wrapping_add(*n as u64) == mul_i.ip() => *n += mul_i.len(),
+                _ => guest_ranges.push((mul_i.ip(), mul_i.len())),
+            }
+            fall = Some(mul_i.next_ip());
+        } else if !no_fuse_peel
+            && emit_ctx.fast_fp
+            && k + 2 < t.insns.len()
+            && matches!(i.mnemonic(), Movaps | Movapd | Movups | Movupd | Movdqa | Movdqu)
+            && i.op0_kind() == OpKind::Register
+            && i.op1_kind() == OpKind::Register
+            && i.op0_register().is_xmm()
+            && i.op1_register().is_xmm()
+            && i.op0_register() != i.op1_register()
+            && t.fall_idx[k] == Some(k + 1)
+            && t.fall_idx[k + 1] == Some(k + 2)
+            && (linear || (!joins[k + 1] && !joins[k + 2]))
+            && !publish_alt[k + 1]
+            && !publish_alt[k + 2]
+            && spec_fp_end[k].is_none()
+            && spec_fp_end[k + 1].is_none()
+            && spec_fp_start[k + 1].is_none()
+            && spec_fp_start[k + 2].is_none()
+            && t.leaf_entry_push[k + 1].is_none()
+            && t.leaf_entry_push[k + 2].is_none()
+            && t.inlined_ret[k + 1].is_none()
+            && t.inlined_ret[k + 2].is_none()
+            && t.unsupported != Some(t.insns[k + 1].ip())
+            && t.unsupported != Some(t.insns[k + 2].ip())
+            && {
+                // Dead XMM copy before an independent non-faulting scalar FP op and a full
+                // splat `shufps d, s, 0x00/0x55/0xaa/0xff`: `d` is completely overwritten at `k+2`
+                // using only `s`, and `k+1` cannot fault or observe `d`!
+                let mid = &t.insns[k + 1];
+                let sh = &t.insns[k + 2];
+                let d_reg = i.op0_register();
+                let s_reg = i.op1_register();
+                matches!(mid.mnemonic(), Addss | Addsd | Subss | Subsd | Mulss | Mulsd)
+                    && mid.op0_kind() == OpKind::Register
+                    && mid.op1_kind() == OpKind::Register
+                    && mid.op0_register().is_xmm()
+                    && mid.op1_register().is_xmm()
+                    && mid.op0_register() != d_reg
+                    && mid.op1_register() != d_reg
+                    && mid.op0_register() != s_reg
+                    && sh.mnemonic() == Shufps
+                    && sh.op0_kind() == OpKind::Register
+                    && sh.op1_kind() == OpKind::Register
+                    && sh.op0_register() == d_reg
+                    && sh.op1_register() == s_reg
+                    && matches!(sh.immediate8(), 0x00 | 0x55 | 0xaa | 0xff)
+            }
+        {
+            // Elide dead `movaps d, s`! `xmm_alias` records `d == s` so `shufps` at `k+2` reads `s` directly.
+            update_xmm_hi_zero(i, &mut xmm_hi64_zero, &mut xmm_hi96_zero);
+            update_xmm_alias(i, &mut xmm_alias);
+        } else if !no_fuse_peel
             && k + 1 < t.insns.len()
             && matches!(
                 i.mnemonic(),
-                Movd | Movq | Movdqa | Movdqu | Movaps | Movapd | Movups | Movupd | Xorps | Xorpd | Pxor
+                Movd | Movq | Movdqa | Movdqu | Movaps | Movapd | Movups | Movupd | Xorps | Xorpd | Pxor | Movlhps
             )
             && i.op0_kind() == OpKind::Register
             && i.op1_kind() == OpKind::Register
@@ -8236,6 +8691,8 @@ pub fn compile_trace_into_scratch(
                     xmm_hi96_clobber_ok: h96_after_i0 | !xmm_hi96_live[k + 1],
                     xmm_hi64_dead: !xmm_hi64_live[k + 1],
                     xmm_hi96_dead: !xmm_hi96_live[k + 1],
+                    xmm_hi64_zero: h64_after_i0,
+                    xmm_hi96_zero: h96_after_i0,
                     spec_fp: spec_fp_in_win[k + 1],
                     ..emit_ctx
                 };
@@ -8981,6 +9438,8 @@ pub fn compile_trace_into_scratch(
                 zext = [0u8; 16];
                 xmm_hi64_zero = 0;
                 xmm_hi96_zero = 0;
+                xmm_all_zero = 0;
+                v14_spilled = None;
                 xmm_alias = [0xffu8; 16];
                 ea_cache = emit::EaCache::None;
                 ea_extra = EA_EXTRA_EMPTY;
@@ -9031,6 +9490,25 @@ pub fn compile_trace_into_scratch(
             if recipe.op != FlagOp::None && can_fault(i) {
                 flag_recipes.push(((start * 4) as u32, recipe));
             }
+        }
+        if (
+            cold_fp_nans.len(),
+            cold_fp_cvts.len(),
+            scalar_misses.len(),
+            cold_fp_cmps.len(),
+            cold_fp_daz.len(),
+        ) != cold_resume_before
+        {
+            v14_spilled = None;
+        } else {
+            simd::update_v14_spilled(
+                &mut v14_spilled,
+                &a.code[start..],
+                t.insns[k].is_jcc_short_or_near() || cold_traps.len() != cold_traps_before,
+            );
+        }
+        for step in k_start..=k {
+            update_xmm_all_zero(&t.insns[step], &mut xmm_all_zero);
         }
         // Track proven 16-byte aligned GPRs so consecutive `movaps/movapd/movdqa [rsp+16*k]`
         // only emit a single `tst reg, #15; b.ne` check instead of 10 in a row!
@@ -9206,6 +9684,8 @@ pub fn compile_trace_into_scratch(
             };
             xmm_hi64_zero = hi64_zero_in[0];
             xmm_hi96_zero = hi96_zero_in[0];
+            xmm_all_zero = 0;
+            v14_spilled = None;
             xmm_alias = [0xffu8; 16];
             k = 0;
             continue;
@@ -9241,6 +9721,8 @@ pub fn compile_trace_into_scratch(
             aligned16_mask = 0;
             xmm_hi64_zero = hi64_zero_in[pg.head];
             xmm_hi96_zero = hi96_zero_in[pg.head];
+            xmm_all_zero = 0;
+            v14_spilled = None;
             xmm_alias = [0xffu8; 16];
             k = pg.head;
             continue;
@@ -9265,6 +9747,8 @@ pub fn compile_trace_into_scratch(
             };
             xmm_hi64_zero = hi64_zero_in[0];
             xmm_hi96_zero = hi96_zero_in[0];
+            xmm_all_zero = 0;
+            v14_spilled = None;
             xmm_alias = [0xffu8; 16];
             k = 0;
             continue;
@@ -9290,6 +9774,8 @@ pub fn compile_trace_into_scratch(
                     t0_mem = None;
                     prev_store = None;
                     aligned16_mask = 0;
+                    xmm_all_zero = 0;
+                    v14_spilled = None;
                     xmm_alias = [0xffu8; 16];
                 }
             }
