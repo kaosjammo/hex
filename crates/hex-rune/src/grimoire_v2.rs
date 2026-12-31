@@ -25,7 +25,7 @@ use hex_state::{FlagOp, FlagRecipe};
 pub const MAGIC: [u8; 8] = *b"HEXGRIM2";
 pub const FORMAT_VERSION: u32 = 1;
 /// Bump whenever RUNE v2 codegen, register mapping, or ABI layout changes.
-pub const CODEGEN_REV: u32 = 29;
+pub const CODEGEN_REV: u32 = 30;
 pub const HEADER_SIZE: usize = 88;
 pub const DIR_ENTRY_SIZE: usize = 16;
 pub const TRACE_HDR_SIZE: usize = 24;
@@ -161,7 +161,8 @@ pub fn compute_abi_flags(
         | ((c.strict_fp_nan as u64) << 15)
         | (((c.max_trace_blocks as u64) & 0xff) << 16)
         | (((c.max_trace_insns as u64) & 0xffff) << 24)
-        | (((c.loop_align as u64) & 0xff) << 40)
+        // Bit 40 reserved for indirect PIC (`feat/hex-pic-wave7`); bits 41..=47 encode `loop_align` (0|16|32).
+        | (((c.loop_align as u64) & 0x7f) << 41)
         | ((CODEGEN_REV as u64) << 48)
 }
 
@@ -1904,5 +1905,24 @@ mod tests {
         // Overlapping executable code section immediately disables.
         dirty(0x14005_0000, 16);
         assert!(DISABLED.load(Ordering::Acquire));
+    }
+
+    #[test]
+    fn compute_abi_flags_loop_align_uses_bits_41_to_47_without_colliding() {
+        let mut c0 = hex_charm::CharmConfig::default();
+        c0.loop_align = 0;
+        let mut c32 = c0;
+        c32.loop_align = 32;
+        let f0 = compute_abi_flags(true, true, c0);
+        let f32 = compute_abi_flags(true, true, c32);
+        // Bit 40 remains zero (reserved for indirect PIC), bits 48..=63 match CODEGEN_REV,
+        // and bits 41..=47 encode `loop_align`!
+        assert_eq!((f0 >> 40) & 1, 0);
+        assert_eq!((f32 >> 40) & 1, 0);
+        assert_eq!((f0 >> 41) & 0x7f, 0);
+        assert_eq!((f32 >> 41) & 0x7f, 32);
+        assert_eq!(f0 >> 48, CODEGEN_REV as u64);
+        assert_eq!(f32 >> 48, CODEGEN_REV as u64);
+        assert_ne!(f0, f32);
     }
 }

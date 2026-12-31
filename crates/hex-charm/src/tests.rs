@@ -2771,4 +2771,116 @@ fn v2_wave7_priv_stack_fold_strip_mine_and_loop_align() {
     assert_eq!(head_off(&b_a16.insn_map) % 16, 0, "loop_align=16 must align loop header to 16B");
     assert_eq!(head_off(&b_a32.insn_map) % 32, 0, "loop_align=32 must align loop header to 32B");
     assert!(head_off(&b_a16.insn_map) >= 16 && head_off(&b_a32.insn_map) >= 32);
+
+    // 10. Wave 7 review regressions:
+    // (a) 3-op VEX loop-carried recurrence (`vaddss xmm1, xmm0, xmm1`, `dst == op2`): MUST NOT strip-mine!
+    const VEX_RECURRENCE_NEG: &[u8] = &[
+        0xf3, 0x0f, 0x10, 0x01, 0xc5, 0xfa, 0x58, 0xc9, 0xf3, 0x0f, 0x11, 0x0a, 0x48, 0x83, 0xc1,
+        0x04, 0x48, 0x83, 0xc2, 0x04, 0x4c, 0x39, 0xc1, 0x75, 0xe7, 0xc3,
+    ];
+    let b_vex_rec = v2::compile_block(0x4000, VEX_RECURRENCE_NEG, st_cfg, false);
+    // Must NOT emit `fadd.4s` (0x4e2*_d4**) or `dup v15.4s, v1.s[0]` (0x4e04_042f)!
+    assert!(
+        !b_vex_rec
+            .code
+            .iter()
+            .any(|&w| (w & 0xffe0_fc00) == 0x4e20_d400 || w == 0x4e04_042f),
+        "3-op VEX loop-carried recurrence `vaddss xmm1, xmm0, xmm1` MUST NOT vectorize, got {:08x?}",
+        b_vex_rec.code
+    );
+
+    // (b) MT `PrivStackBitSetFold` gap escape (`lea rdx, [rsp]; mov [r9], rdx; mov dword [rsp], ...`):
+    //     MUST NOT fold in MT even though `pre_start..earliest_store` precedes the stack stores!
+    const FOLD_MT_GAP_ESCAPE_NEG: &[u8] = &[
+        0x48, 0x83, 0xec, 0x18, 0x48, 0x8d, 0x14, 0x24, 0x49, 0x89, 0x11, 0xc7, 0x04, 0x24, 0x00,
+        0x01, 0x02, 0x03, 0x4c, 0x8d, 0x54, 0x24, 0x04, 0x0f, 0xb6, 0x0a, 0x41, 0xb8, 0x01, 0x00,
+        0x00, 0x00, 0x49, 0xd3, 0xe0, 0x48, 0xff, 0xc2, 0x44, 0x08, 0xc0, 0x4c, 0x39, 0xd2, 0x75,
+        0xe9, 0xc3,
+    ];
+    let b_gap_esc = v2::compile_block(0x4000, FOLD_MT_GAP_ESCAPE_NEG, mt_cfg, false);
+    assert!(
+        b_gap_esc
+            .code
+            .iter()
+            .any(|&w| (w & 0xff00_001f) == 0x5400_0001 && ((w >> 5) & 0x4_0000) != 0),
+        "MT escape in `pre_start..earliest_store` MUST reject private-stack fold"
+    );
+
+    // (c) MT `PrivStackBitSetFold` out-of-frame store (`mov [r9], rsp; sub rsp, 0x18; lea rdx, [rsp];
+    //     mov [rsp + 0x18], rdx; ...`): writing to caller's escaped frame MUST NOT fold in MT!
+    const FOLD_MT_OUT_OF_FRAME_NEG: &[u8] = &[
+        0x49, 0x89, 0x21, 0x48, 0x83, 0xec, 0x18, 0x48, 0x8d, 0x14, 0x24, 0x48, 0x89, 0x54, 0x24,
+        0x18, 0xc7, 0x04, 0x24, 0x00, 0x01, 0x02, 0x03, 0x4c, 0x8d, 0x54, 0x24, 0x04, 0x0f, 0xb6,
+        0x0a, 0x41, 0xb8, 0x01, 0x00, 0x00, 0x00, 0x49, 0xd3, 0xe0, 0x48, 0xff, 0xc2, 0x44, 0x08,
+        0xc0, 0x4c, 0x39, 0xd2, 0x75, 0xe9, 0xc3,
+    ];
+    let b_oof = v2::compile_block(0x4000, FOLD_MT_OUT_OF_FRAME_NEG, mt_cfg, false);
+    assert!(
+        b_oof
+            .code
+            .iter()
+            .any(|&w| (w & 0xff00_001f) == 0x5400_0001 && ((w >> 5) & 0x4_0000) != 0),
+        "MT out-of-frame `[rsp + frame_size]` store MUST reject private-stack fold"
+    );
+
+    // (d) Post-fold SEH fault recipe & NZCV/Cpsr.C preservation (`inc r9; mov rax, [r11]` and `sete r11b`):
+    const FOLD_CPSR_CF_SEH: &[u8] = &[
+        0x48, 0x83, 0xec, 0x18, 0xc7, 0x04, 0x24, 0x00, 0x01, 0x02, 0x03, 0x4c, 0x8d, 0x54, 0x24,
+        0x04, 0x48, 0x8d, 0x14, 0x24, 0x0f, 0xb6, 0x0a, 0x41, 0xb8, 0x01, 0x00, 0x00, 0x00, 0x49,
+        0xd3, 0xe0, 0x48, 0xff, 0xc2, 0x44, 0x08, 0xc0, 0x4c, 0x39, 0xd2, 0x75, 0xe9, 0x49, 0xff,
+        0xc1, 0x49, 0x8b, 0x03, 0xc3,
+    ];
+    let b_cpsr = v2::compile_block(0x4000, FOLD_CPSR_CF_SEH, mt_cfg, false);
+    assert!(
+        !b_cpsr
+            .code
+            .iter()
+            .any(|&w| (w & 0xff00_001f) == 0x5400_0001 && ((w >> 5) & 0x4_0000) != 0),
+        "CpsrC SEH fold case should still fold the bit-set loop"
+    );
+    assert!(
+        b_cpsr.flag_recipes.iter().any(|&(_, r)| matches!(
+            r.op,
+            hex_state::FlagOp::IncCf0 | hex_state::FlagOp::IncCpsrC | hex_state::FlagOp::IncCpsrCInv
+        )),
+        "expected IncCf0/IncCpsrC* fault recipe on post-fold `mov rax, [r11]`, got {:?}",
+        b_cpsr.flag_recipes
+    );
+    const FOLD_NZCV_AFTER: &[u8] = &[
+        0x48, 0x83, 0xec, 0x18, 0xc7, 0x04, 0x24, 0x00, 0x01, 0x02, 0x03, 0x4c, 0x8d, 0x54, 0x24,
+        0x04, 0x48, 0x8d, 0x14, 0x24, 0x0f, 0xb6, 0x0a, 0x41, 0xb8, 0x01, 0x00, 0x00, 0x00, 0x49,
+        0xd3, 0xe0, 0x48, 0xff, 0xc2, 0x44, 0x08, 0xc0, 0x4c, 0x39, 0xd2, 0x75, 0xe9, 0x41, 0x0f,
+        0x94, 0xc3, 0xc3,
+    ];
+    let b_nzcv = v2::compile_block(0x4000, FOLD_NZCV_AFTER, mt_cfg, false);
+    assert!(
+        b_nzcv.code.contains(&0xeb04_003f),
+        "PrivStackBitSetFold MUST emit `cmp x1, x4` (0xeb04003f) when post-fold NZCV is live, got {:08x?}",
+        b_nzcv.code
+    );
+
+    // (e) Aligned loop header with `publish_alt`: IBC alt-entry hot target must match aligned header!
+    const ALIGN_ALT_HEAD: &[u8] = &[
+        0x85, 0xff, 0x74, 0x05, 0xb8, 0x01, 0x00, 0x00, 0x00, 0x83, 0xc0, 0x01, 0x39, 0xd0, 0x75,
+        0xf9, 0xc3,
+    ];
+    let b_alt_align = v2::compile_block(
+        0x4000,
+        ALIGN_ALT_HEAD,
+        CharmConfig { loop_align: 32, ..st_cfg },
+        false,
+    );
+    let head_byte_off = b_alt_align
+        .insn_map
+        .iter()
+        .find(|&&(_, ip, _)| ip == 0x4009)
+        .map(|&(off, _, _)| off)
+        .expect("aligned loop header in insn_map");
+    assert_eq!(head_byte_off % 32, 0, "loop header must be 32B-aligned");
+    if let Some(&(_, _gate_off, hot_off)) = b_alt_align.alt_entries.iter().find(|&&(ip, _, _)| ip == 0x4009) {
+        assert_eq!(
+            hot_off, head_byte_off,
+            "alt_entry hot target must land directly on the aligned loop header (after NOPs)"
+        );
+    }
 }

@@ -6223,9 +6223,12 @@ pub fn compile_trace_into_scratch(
                 xmm_hi64_zero = 0;
                 xmm_hi96_zero = 0;
                 xmm_alias = [0xffu8; 16];
-                // Record hot target word index; the revocable IBC NOP gate is emitted
-                // out-of-line in the cold section so fall-through can NEVER hit a revoked RET!
-                pending_alt_entries.push((i.ip(), a.pos()));
+                // Record hot target word index for `aes_2x_loop` head immediately; for all other
+                // instructions, record after `emit_loop_align_nops` so aligned loop headers land
+                // directly on the aligned target without executing leading padding NOPs.
+                if aes_2x_loop.as_ref().is_some_and(|lp| k == lp.head) {
+                    pending_alt_entries.push((i.ip(), a.pos()));
+                }
             } else if linear {
                 if t.fall_idx[k - 1] != Some(k) {
                     cur_nzcv = None;
@@ -6323,6 +6326,13 @@ pub fn compile_trace_into_scratch(
         {
             loops::emit_loop_align_nops(&mut a, cfg.loop_align);
         }
+        if k > 0
+            && publish_alt[k]
+            && pfl_phase == 0
+            && !aes_2x_loop.as_ref().is_some_and(|lp| k == lp.head)
+        {
+            pending_alt_entries.push((i.ip(), a.pos()));
+        }
         if pfl_phase == 0 {
             offsets[k] = a.pos();
         }
@@ -6330,9 +6340,10 @@ pub fn compile_trace_into_scratch(
             && k == psf.head
         {
             let start = a.pos();
-            let need_nzcv_after = live
-                .as_ref()
-                .is_some_and(|l| l.need_nzcv[psf.tail - 1] && l.nzcv_users[psf.tail - 1] > 1);
+            let need_nzcv_after = live.as_ref().is_some_and(|l| {
+                l.need_nzcv[psf.tail - 1]
+                    && (l.nzcv_users[psf.tail - 1] > 1 || l.cpsr_cf_needed[psf.tail - 1])
+            });
             let live_out_tail = live
                 .as_ref()
                 .map_or(liveness::ALL, |l| l.mem_out[psf.tail])

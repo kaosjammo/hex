@@ -121,6 +121,12 @@ fn match_or_acc(i: &I, tmp_reg: u8) -> Option<(u8, u8)> {
 fn writes_mem_op(i: &I) -> bool {
     if matches!(
         i.mnemonic(),
+        Maskmovq | Maskmovdqu | Vmaskmovdqu | Movdir64b | Enqcmd | Enqcmds
+    ) {
+        return true;
+    }
+    if matches!(
+        i.mnemonic(),
         Nop | Lea
             | Cmp
             | Test
@@ -428,26 +434,61 @@ pub(super) fn analyze_priv_stack_fold(
         if !mem_ok || filled != count {
             continue;
         }
-        let pre_start = ptr_idx.min(lim_idx).min(earliest_store);
+        let mut pre_start = ptr_idx.min(lim_idx).min(earliest_store);
 
         // Reject any `publish_alt` inside `(pre_start + 1)..head` so no external arrival
-        // can skip any preheader store or `LEA` (`publish_alt[head..=tail]` is cleared by caller).
+        // can skip any preheader store or `LEA` (`publish_alt[(pre_start + 1)..=tail]` is cleared by caller).
         if ((pre_start + 1)..head).any(|m| publish_alt[m]) {
             continue;
         }
 
-        // In MT mode (`!no_tso`), prove `[rsp + lo .. rsp + hi)` is unobservable to other threads:
-        // Either `!rsp_escaped[pre_start]` (nothing before `pre_start` escaped RSP) OR a freshly
-        // allocated `sub rsp, frame_size` (`frame_size >= hi`) inside `block_start..pre_start`
-        // with only stack-frame stores (`[rsp+d]` or tracked `[rbp+d]` derived from `rsp`)
-        // and zero calls/non-stack stores before `head`.
+        // In MT mode (`!no_tso`), prove `[rsp + lo .. rsp + hi)` is unobservable to other threads
+        // across the ENTIRE interval from the privacy anchor through `head` (no unchecked gap!):
+        //
+        // (A) `!rsp_escaped[pre_start]` AND every instruction in `pre_start..head` avoids RSP
+        //     writes, locks, stack/string ops, and non-RSP stores (so nothing in `pre_start..head`
+        //     can publish any `[rsp+d]` address to another thread before `head`).
+        // OR
+        // (B) A freshly allocated `sub rsp, frame_size` (`frame_size >= hi`) at `sub_idx < pre_start`
+        //     within `block_start..pre_start` where:
+        //       - No `publish_alt` exists in `(sub_idx + 1)..head` (and `pre_start` is widened to `sub_idx`).
+        //       - Every instruction in `(sub_idx + 1)..head` avoids RSP writes, locks, stack/string ops,
+        //         and any memory store outside the strictly fresh frame `[rsp + 0 .. rsp + frame_size)`
+        //         (tracking exact `rbp_off = RBP - RSP` across `sub rsp, N` so compiler frame-pointer
+        //         cookie stores like `[rbp + 7]` are strictly bounds-checked to `[0, frame_size)`!).
         if !no_tso {
-            let mut priv_ok = !rsp_escaped[pre_start];
+            let mut priv_ok = false;
+            if !rsp_escaped[pre_start] {
+                let mut clean_tail = true;
+                for p in pre_start..head {
+                    let ip = &t.insns[p];
+                    if liveness::clobbers_gpr(ip, hex_state::RSP as u8)
+                        || ip.has_lock_prefix()
+                        || ip.is_stack_instruction()
+                        || ip.is_string_instruction()
+                    {
+                        clean_tail = false;
+                        break;
+                    }
+                    if writes_mem_op(ip) {
+                        let ok_rsp = ip.op0_kind() == OpKind::Memory
+                            && ip.segment_prefix() == Register::None
+                            && ip.memory_base() == Register::RSP
+                            && ip.memory_index() == Register::None
+                            && (1..=8).contains(&ip.memory_size().size());
+                        if !ok_rsp {
+                            clean_tail = false;
+                            break;
+                        }
+                    }
+                }
+                priv_ok = clean_tail;
+            }
             if !priv_ok {
-                // Track forward from `block_start` through `pre_start` for a clean `sub rsp, N`.
-                let mut frame_size: Option<i64> = None;
-                let mut rbp_is_frame = false;
-                for p in block_start..pre_start {
+                // Track forward across the ENTIRE `block_start..head` range for a clean `sub rsp, N`.
+                let mut frame: Option<(usize, i64)> = None;
+                let mut rbp_off: Option<i64> = None; // exact signed `RBP - RSP`
+                for p in block_start..head {
                     let ip = &t.insns[p];
                     let m = ip.mnemonic();
                     if m == Lea
@@ -457,7 +498,7 @@ pub(super) fn analyze_priv_stack_fold(
                         && ip.memory_base() == Register::RSP
                         && ip.memory_index() == Register::None
                     {
-                        rbp_is_frame = true;
+                        rbp_off = Some(ip.memory_displacement64() as i64);
                         continue;
                     }
                     if m == Mov
@@ -466,43 +507,69 @@ pub(super) fn analyze_priv_stack_fold(
                         && ip.op1_kind() == OpKind::Register
                         && ip.op1_register() == Register::RSP
                     {
-                        rbp_is_frame = true;
+                        rbp_off = Some(0);
                         continue;
                     }
-                    if liveness::clobbers_gpr(ip, hex_state::RBP as u8) {
-                        rbp_is_frame = false;
-                    }
-                    if m == Sub
+                    if p < pre_start
+                        && m == Sub
                         && ip.op0_kind() == OpKind::Register
                         && ip.op0_register() == Register::RSP
                         && let Ok(imm) = ip.try_immediate(1)
                         && (imm as i64) >= hi
                     {
-                        frame_size = Some(imm as i64);
+                        let n = imm as i64;
+                        frame = Some((p, n));
+                        // `rsp_new = rsp_old - n`, so `rbp - rsp_new = (rbp - rsp_old) + n`.
+                        rbp_off = rbp_off.and_then(|o| o.checked_add(n));
                         continue;
                     }
-                    if frame_size.is_some() {
+                    if liveness::clobbers_gpr(ip, hex_state::RBP as u8) {
+                        rbp_off = None;
+                    }
+                    if let Some((_, fsz)) = frame {
                         if liveness::clobbers_gpr(ip, hex_state::RSP as u8)
                             || ip.has_lock_prefix()
                             || ip.is_stack_instruction()
                             || ip.is_string_instruction()
                         {
-                            frame_size = None;
+                            frame = None;
+                            rbp_off = None;
                             continue;
                         }
                         if writes_mem_op(ip) {
-                            let ok_stack_store = ip.op0_kind() == OpKind::Memory
+                            let sz = ip.memory_size().size() as i64;
+                            let eff_d = if ip.op0_kind() == OpKind::Memory
                                 && ip.segment_prefix() == Register::None
                                 && ip.memory_index() == Register::None
-                                && (ip.memory_base() == Register::RSP
-                                    || (rbp_is_frame && ip.memory_base() == Register::RBP));
-                            if !ok_stack_store {
-                                frame_size = None;
+                                && (1..=64).contains(&sz)
+                            {
+                                if ip.memory_base() == Register::RSP {
+                                    Some(ip.memory_displacement64() as i64)
+                                } else if ip.memory_base() == Register::RBP {
+                                    rbp_off.and_then(|o| {
+                                        o.checked_add(ip.memory_displacement64() as i64)
+                                    })
+                                } else {
+                                    None
+                                }
+                            } else {
+                                None
+                            };
+                            let in_fresh_frame = eff_d.is_some_and(|d| {
+                                d >= 0 && d.checked_add(sz).is_some_and(|end| end <= fsz)
+                            });
+                            if !in_fresh_frame {
+                                frame = None;
                             }
                         }
+                    } else if liveness::clobbers_gpr(ip, hex_state::RSP as u8) {
+                        rbp_off = None;
                     }
                 }
-                if frame_size.is_some() {
+                if let Some((sub_idx, _)) = frame
+                    && !((sub_idx + 1)..head).any(|m| publish_alt[m])
+                {
+                    pre_start = pre_start.min(sub_idx);
                     priv_ok = true;
                 }
             }
@@ -1533,6 +1600,9 @@ fn classify_and_certify_body(
                     val |= reg_val_flags[ri as usize];
                     SmRhs::Vec(reg_to_vec[ri as usize])
                 } else {
+                    if ri == dst_idx {
+                        return None; // loop-carried 3-op VEX recurrence (`dst == op2`)!
+                    }
                     live_in_mask |= 1u16 << ri;
                     SmRhs::ScalarXmm(ri)
                 }
@@ -1551,6 +1621,9 @@ fn classify_and_certify_body(
                     val |= reg_val_flags[ri as usize];
                     SmRhs::Vec(reg_to_vec[ri as usize])
                 } else {
+                    if ri == dst_idx {
+                        return None;
+                    }
                     live_in_mask |= 1u16 << ri;
                     SmRhs::ScalarGpr(ri)
                 }
@@ -1594,7 +1667,7 @@ fn classify_and_certify_body(
         reg_val_flags[dst_idx as usize] = val;
     }
 
-    if store_count == 0 || maths == 0 || s_accs.is_empty() {
+    if (live_in_mask & touched_mask) != 0 || store_count == 0 || maths == 0 || s_accs.is_empty() {
         return None;
     }
     // Must have at least one load stream.
