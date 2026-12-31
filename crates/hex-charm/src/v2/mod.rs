@@ -1579,6 +1579,7 @@ fn update_ea_cache(
     i: &iced_x86::Instruction,
     order_this: bool,
     use_lrcpc: bool,
+    use_lrcpc2: bool,
     img_anchor: u64,
     emitted: &[u32],
 ) {
@@ -1766,6 +1767,7 @@ fn update_ea_cache(
             let bytes = (access_w / 8).max(1) as usize;
             let force_base = use_lrcpc && access_w <= 64 && order_this;
             let wrote_ea = disp != 0
+                && !(force_base && use_lrcpc2 && (-256..=255).contains(&disp))
                 && (force_base
                     || !((disp >= 0
                         && (disp as usize) % bytes == 0
@@ -1786,14 +1788,15 @@ fn update_ea_cache(
             let b = emit::gpr(i.memory_base());
             let idx = emit::gpr(i.memory_index());
             let shift = i.memory_index_scale().trailing_zeros() as u8;
-            let uses_disp_in_addr = !force_base
+            let uses_disp_in_addr = (!force_base
                 && (disp == 0
                     || (disp >= 0
                         && (disp as usize) % bytes == 0
                         && (disp as usize) / bytes < 4096)
-                    || (-256..=255).contains(&disp));
+                    || (-256..=255).contains(&disp)))
+                || (force_base && use_lrcpc2 && (-256..=255).contains(&disp));
             let mut filled_extra_idx: Option<(usize, usize)> = None;
-            if uses_disp_in_addr {
+            if !force_base && uses_disp_in_addr {
                 let add_pat = 0x8b00_0000u32 | ((shift as u32) << 10) | (idx << 16) | (b << 5);
                 for (wi, &w) in emitted.iter().enumerate() {
                     if w == (add_pat | 10) {
@@ -6245,7 +6248,7 @@ pub fn compile_trace_into_scratch(
                         ras_checked_in[idx] = false;
                     }
                 }
-                for _ in 0..8 {
+                loop {
                     let mut changed = false;
                     for idx in 0..n_insns {
                         if !seen[idx] {
@@ -6263,6 +6266,7 @@ pub fn compile_trace_into_scratch(
                                             && (!ro_load[idx] || t.ro_call_target_of(ins.ip()).is_some())))));
                         let out = if is_ras_call { true } else { ras_checked_in[idx] };
                         let post_call_next = if is_ras_call
+                            && (!has_xmm_remap || ins.op0_kind() != OpKind::NearBranch64)
                             && idx + 1 < n_insns
                             && t.insns[idx + 1].ip() == ins.next_ip()
                             && t.leaf_entry_push[idx + 1].is_none()
@@ -7655,6 +7659,7 @@ pub fn compile_trace_into_scratch(
                 i,
                 order_this,
                 use_lrcpc,
+                use_lrcpc2,
                 cfg.img_anchor,
                 &a.code[start..],
             );
@@ -7842,6 +7847,7 @@ pub fn compile_trace_into_scratch(
                 last,
                 false,
                 use_lrcpc,
+                use_lrcpc2,
                 cfg.img_anchor,
                 &a.code[start..],
             );
@@ -8183,6 +8189,7 @@ pub fn compile_trace_into_scratch(
                 i,
                 false,
                 use_lrcpc,
+                use_lrcpc2,
                 cfg.img_anchor,
                 &a.code[start..],
             );
@@ -8247,6 +8254,7 @@ pub fn compile_trace_into_scratch(
                 last,
                 false,
                 use_lrcpc,
+                use_lrcpc2,
                 cfg.img_anchor,
                 &a.code[start..],
             );
@@ -8310,6 +8318,7 @@ pub fn compile_trace_into_scratch(
                 last,
                 false,
                 use_lrcpc,
+                use_lrcpc2,
                 cfg.img_anchor,
                 &a.code[start..],
             );
@@ -8540,8 +8549,12 @@ pub fn compile_trace_into_scratch(
                 &mut ea_cache,
                 &mut ea_extra,
                 next,
-                !no_tso && !ro_load[k + 1] && !(!rsp_escaped[k + 1] && is_rsp_private_mem(next)),
+                !no_tso
+                    && !ro_load[k + 1]
+                    && !(!rsp_escaped[k + 1] && is_rsp_private_mem(next))
+                    && !addr_dep_elided[k + 1],
                 use_lrcpc,
+                use_lrcpc2,
                 cfg.img_anchor,
                 &a.code[start..],
             );
@@ -8590,6 +8603,7 @@ pub fn compile_trace_into_scratch(
                 next,
                 false,
                 use_lrcpc,
+                use_lrcpc2,
                 cfg.img_anchor,
                 &a.code[start..],
             );
@@ -8674,6 +8688,7 @@ pub fn compile_trace_into_scratch(
                 next,
                 false,
                 use_lrcpc,
+                use_lrcpc2,
                 cfg.img_anchor,
                 &a.code[start..],
             );
@@ -8720,6 +8735,7 @@ pub fn compile_trace_into_scratch(
                 next,
                 false,
                 use_lrcpc,
+                use_lrcpc2,
                 cfg.img_anchor,
                 &a.code[start..],
             );
@@ -8773,6 +8789,7 @@ pub fn compile_trace_into_scratch(
                 last,
                 false,
                 use_lrcpc,
+                use_lrcpc2,
                 cfg.img_anchor,
                 &a.code[start..],
             );
@@ -8829,6 +8846,7 @@ pub fn compile_trace_into_scratch(
                 next,
                 false,
                 use_lrcpc,
+                use_lrcpc2,
                 cfg.img_anchor,
                 &a.code[start..],
             );
@@ -9165,6 +9183,7 @@ pub fn compile_trace_into_scratch(
                     i,
                     order_this,
                     use_lrcpc,
+                    use_lrcpc2,
                     cfg.img_anchor,
                     &a.code[start..],
                 );

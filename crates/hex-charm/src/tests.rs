@@ -3666,3 +3666,187 @@ fn v2_wave9_transfer_div_liveness_and_ea() {
         b_s16m.code
     );
 }
+
+#[test]
+fn v2_wave9_review_regression_guards() {
+    let mut mt_cfg = CharmConfig::default();
+    mt_cfg.dead_flags = true;
+    mt_cfg.reg_pinning = true;
+    mt_cfg.trace_fusion = true;
+    mt_cfg.has_lrcpc = true;
+    mt_cfg.has_lse = true;
+    mt_cfg.single_thread = false;
+    mt_cfg.escape_tso = true;
+    mt_cfg.max_trace_blocks = 12;
+    mt_cfg.max_trace_insns = 96;
+
+    let mut st_cfg = mt_cfg;
+    st_cfg.single_thread = true;
+
+    let compile_with = |cfg: CharmConfig, base: u64, code: &[u8]| {
+        v2::compile_trace_dedup(
+            base,
+            cfg,
+            true,
+            |va, out| {
+                if va >= base && va < base + code.len() as u64 {
+                    let off = (va - base) as usize;
+                    let n = (code.len() - off).min(out.len());
+                    out[..n].copy_from_slice(&code[off..off + n]);
+                    n
+                } else {
+                    0
+                }
+            },
+            |_| false,
+            |_| false,
+            |_| false,
+            |_| false,
+        )
+    };
+
+    // Blocker #1: FEAT_LRCPC2 `EaCache::BaseIdxDisp` must record `ea_disp = 0` when `mem_addr`
+    // returns `Addr::SImm9 { base: x12, simm9: disp }` so a subsequent `!force_base` op
+    // (`movups xmm0, [r8+rdx+16]`) applies `+16` instead of `delta = 0`!
+    let mut lrcpc2_cfg = mt_cfg;
+    lrcpc2_cfg.has_lrcpc2 = true;
+    // mov eax, [r8+rdx+16]; movups xmm0, [r8+rdx+16]; ret
+    let lrcpc2_seq = [
+        0x41, 0x8b, 0x44, 0x10, 0x10, 0x41, 0x0f, 0x10, 0x44, 0x10, 0x10, 0xc3,
+    ];
+    let b_lr2 = compile_with(lrcpc2_cfg, 0x4000, &lrcpc2_seq);
+    assert!(
+        !b_lr2.code.contains(&0x3dc0_0180),
+        "FEAT_LRCPC2 must NOT emit zero-offset `ldr q0, [x12]` for `[r8+rdx+16]`, got {:08x?}",
+        b_lr2.code
+    );
+    assert!(
+        b_lr2.code.contains(&0x3dc0_0580) || b_lr2.code.contains(&0x3c41_0180),
+        "FEAT_LRCPC2 `movups xmm0, [r8+rdx+16]` must apply +16 offset on x12, got {:08x?}",
+        b_lr2.code
+    );
+
+    // Blocker #2: `POP RSP` must invalidate `RSP`'s page-span proof!
+    // mov [rsp], eax; pop rsp; cmp edx, ecx; mov [rsp+8], edx; xor eax, eax; ret
+    let pop_rsp_seq = [
+        0x89, 0x04, 0x24, // mov [rsp], eax (establishes w_span[RSP] = [0, 4))
+        0x5c, // pop rsp (overwrites RSP with unknown pointer!)
+        0x39, 0xca, // cmp edx, ecx (must stay live across potentially-faulting `[rsp+8]`!)
+        0x89, 0x54, 0x24, 0x08, // mov [rsp+8], edx
+        0x31, 0xc0, // xor eax, eax
+        0xc3,
+    ];
+    let b_prsp = compile_with(st_cfg, 0x4000, &pop_rsp_seq);
+    assert!(
+        !b_prsp.flag_recipes.is_empty() || b_prsp.code.contains(&0xf818_0209),
+        "pop rsp must invalidate RSP span so subsequent `[rsp+8]` preserves cmp flags, got {:08x?}",
+        b_prsp.code
+    );
+
+    // Blocker #3a: `leaf_entry_push[k].is_some()` with a proven-mapped `[rdi]` memory op must
+    // NOT suppress `mf = true` for `leaf_entry_push`'s stack store when `w_span[RSP]` is empty!
+    // 0x4000: mov eax, [rdi]; cmp edx, ecx; call 0x4010; ret
+    // 0x4010: mov eax, [rdi]; xor ecx, ecx; ret (read-only leaf -> needs_push = true!)
+    let mut leaf_mem_buf = [0x90u8; 32];
+    let caller_a = [
+        0x8b, 0x07, // 0x4000: mov eax, [rdi] (r_span[RDI] = [0, 4), w_span[RSP] empty!)
+        0x39, 0xca, // 0x4002: cmp edx, ecx
+        0xe8, 0x07, 0x00, 0x00, 0x00, // 0x4004: call 0x4010
+        0xc3, // 0x4009: ret
+    ];
+    let leaf_a = [
+        0x8b, 0x07, // 0x4010: mov eax, [rdi] (leaf_entry_push!)
+        0x31, 0xc9, // 0x4012: xor ecx, ecx
+        0xc3, // 0x4014: ret
+    ];
+    leaf_mem_buf[..caller_a.len()].copy_from_slice(&caller_a);
+    leaf_mem_buf[0x10..0x10 + leaf_a.len()].copy_from_slice(&leaf_a);
+    let b_leaf_a = compile_with(st_cfg, 0x4000, &leaf_mem_buf);
+    assert!(
+        b_leaf_a.insn_map.iter().any(|&(_, ip, _)| ip == 0x4010),
+        "test setup: leaf 0x4010 must be inlined (got insn_map {:x?})",
+        b_leaf_a.insn_map
+    );
+    assert!(
+        !b_leaf_a.flag_recipes.is_empty() || b_leaf_a.code.contains(&0xf818_0209),
+        "leaf_entry_push with proven `[rdi]` load must keep push faulting and preserve cmp flags, got {:08x?}",
+        b_leaf_a.code
+    );
+
+    // Blocker #3b: `leaf_entry_push[k].is_some()` on a memory-writing leaf (`mov [rdi], eax`)
+    // where caller already proved `w_span[RDI] = [0, 4)` must still keep `leaf_entry_push`
+    // faulting when `w_span[RSP]` is empty!
+    let mut leaf_wr_buf = [0x90u8; 32];
+    let caller_b = [
+        0x89, 0x07, // 0x4000: mov [rdi], eax (w_span[RDI] = [0, 4), w_span[RSP] empty!)
+        0x39, 0xca, // 0x4002: cmp edx, ecx
+        0xe8, 0x07, 0x00, 0x00, 0x00, // 0x4004: call 0x4010
+        0xc3, // 0x4009: ret
+    ];
+    let leaf_b = [
+        0x89, 0x07, // 0x4010: mov [rdi], eax (leaf_entry_push!)
+        0x31, 0xc9, // 0x4012: xor ecx, ecx
+        0xc3, // 0x4014: ret
+    ];
+    leaf_wr_buf[..caller_b.len()].copy_from_slice(&caller_b);
+    leaf_wr_buf[0x10..0x10 + leaf_b.len()].copy_from_slice(&leaf_b);
+    let b_leaf_b = compile_with(st_cfg, 0x4000, &leaf_wr_buf);
+    assert!(
+        b_leaf_b.insn_map.iter().any(|&(_, ip, _)| ip == 0x4010),
+        "test setup: leaf 0x4010 must be inlined (got insn_map {:x?})",
+        b_leaf_b.insn_map
+    );
+    assert!(
+        !b_leaf_b.flag_recipes.is_empty() || b_leaf_b.code.contains(&0xf818_0209),
+        "leaf_entry_push with proven `[rdi]` store must keep push faulting and preserve cmp flags, got {:08x?}",
+        b_leaf_b.code
+    );
+
+    // Blocker #4: `proven_mod16` must NOT be populated by non-alignment-faulting instructions (`fld`).
+    // fld qword ptr [rdi]; cmp edx, ecx; cmovl edx, ecx; add eax, [rdi]; xor eax, eax; ret
+    let fld_add = [
+        0xdd, 0x07, // fld qword ptr [rdi] (plain VLDR, never alignment-faults!)
+        0x39, 0xca, // cmp edx, ecx
+        0x0f, 0x4c, 0xd1, // cmovl edx, ecx
+        0x03, 0x07, // add eax, [rdi] (MT LDAPR w -> CAN alignment-fault!)
+        0x31, 0xc0, // xor eax, eax
+        0xc3,
+    ];
+    let b_fld = compile_with(mt_cfg, 0x4000, &fld_add);
+    assert!(
+        !b_fld.flag_recipes.is_empty() || b_fld.code.contains(&0xf818_0209),
+        "`fld [rdi]` must NOT populate proven_mod16 for following MT `add eax, [rdi]`, got {:08x?}",
+        b_fld.code
+    );
+
+    // Blocker #5: `ras_checked_in` fixpoint must converge past 8 blocks without exiting early.
+    // Build a 10-block chain where block 0 can jump past call_1 via a chain of backward-indexed
+    // blocks (`call_1` at block 0, `call_2` after 9 intermediate hops) so an unguarded path
+    // from block 0 reaches `call_2` -> BOTH calls must keep `mov x9, sp` (0x9100_03e9)!
+    let ras_chain = [
+        0x85, 0xc0, // 0x4000: test eax, eax
+        0x74, 0x05, // 0x4002: je 0x4009 (unguarded path skips call_1!)
+        0xe8, 0xf7, 0x0f, 0x00, 0x00, // 0x4004: call 0x5000 (call_1)
+        0x85, 0xc9, 0x74, 0x00, // 0x4009: test ecx, ecx; je +0
+        0x85, 0xd2, 0x74, 0x00, // 0x400d: test edx, edx; je +0
+        0x85, 0xdb, 0x74, 0x00, // 0x4011: test ebx, ebx; je +0
+        0x85, 0xf6, 0x74, 0x00, // 0x4015: test esi, esi; je +0
+        0x85, 0xff, 0x74, 0x00, // 0x4019: test edi, edi; je +0
+        0x85, 0xc0, 0x74, 0x00, // 0x401d: test eax, eax; je +0
+        0x85, 0xc9, 0x74, 0x00, // 0x4021: test ecx, ecx; je +0
+        0x85, 0xd2, 0x74, 0x00, // 0x4025: test edx, edx; je +0
+        0x85, 0xdb, 0x74, 0x00, // 0x4029: test ebx, ebx; je +0
+        0xe8, 0xd2, 0x10, 0x00, 0x00, // 0x402d: call 0x5104 (call_2)
+        0xc3,
+    ];
+    let b_ras10 = compile_with(mt_cfg, 0x4000, &ras_chain);
+    let ras_chks = b_ras10.code[..b_ras10.cold_offset / 4]
+        .iter()
+        .filter(|&&w| w == 0x9100_03e9)
+        .count();
+    assert_eq!(
+        ras_chks, 2,
+        "10-hop unguarded path must reach call_2 and keep 2 RAS guards, got {:08x?}",
+        &b_ras10.code[..b_ras10.cold_offset / 4]
+    );
+}

@@ -1223,6 +1223,7 @@ pub(crate) fn analyse_v2_into(
             mf = false;
         }
         if mf
+            && t.leaf_entry_push[k].is_none()
             && !mk.is_string()
             && !mk.is_stack()
             && !i.has_lock_prefix()
@@ -1275,10 +1276,18 @@ pub(crate) fn analyse_v2_into(
             if needs_align16 && (disp & 15) == 0 {
                 aligned16 |= 1u16 << base;
             }
+            let emits_lrcpc_ordered = match i.mnemonic() {
+                Mov => is_write,
+                Add | Sub | Cmp | Test | And | Or | Xor | Inc | Dec | Neg | Not => true,
+                Adc | Sbb => matches!(sz, 4 | 8),
+                _ => false,
+            };
             if may_align_fault
                 && !is_priv_rsp
                 && !ro_safe.get(k).copied().unwrap_or(false)
-                && (is_write || !matches!(i.mnemonic(), Mov | Movzx | Movsx | Movsxd))
+                && t.unsupported != Some(i.ip())
+                && emits_lrcpc_ordered
+                && (disp & (sz - 1)) == 0
                 && let Some(c) = sz_cls
                 && !is_unaligned(i.ip())
             {
@@ -1305,6 +1314,7 @@ pub(crate) fn analyse_v2_into(
                 upd(&mut w_span[base]);
             }
         } else if mf
+            && t.leaf_entry_push[k].is_none()
             && !i.is_string_instruction()
             && !i.is_stack_instruction()
             && !i.has_lock_prefix()
@@ -1348,6 +1358,8 @@ pub(crate) fn analyse_v2_into(
             && !i.has_lock_prefix()
             && ((t.leaf_entry_push[k].is_some()
                 && !mk.has_mem_op()
+                && t.unsupported != Some(i.ip())
+                && i.flow_control() == iced_x86::FlowControl::Next
                 && !matches!(
                     i.mnemonic(),
                     Div | Idiv | Push | Pop | Call | Ret | Leave | Enter | Ud2 | Int | Int1 | Int3
@@ -1523,6 +1535,31 @@ pub(crate) fn analyse_v2_into(
                     &mut active_bound,
                     -8,
                 );
+            } else if i.flow_control() != iced_x86::FlowControl::Next
+                || i.is_string_instruction()
+                || i.has_lock_prefix()
+                || matches!(i.mnemonic(), Call | Ret | Jmp | Leave | Enter)
+            {
+                if !i.is_jcc_short_or_near() {
+                    r_span = [(i64::MAX, i64::MIN); 16];
+                    w_span = [(i64::MAX, i64::MIN); 16];
+                    proven_mod16 = [[0; 3]; 16];
+                    gpr_max_u = [u64::MAX; 16];
+                    active_span = 0;
+                    active_bound = 0;
+                    aligned16 = 0;
+                }
+            } else if (meta[k].gpr_write & (1u16 << hex_state::RSP)) != 0
+                || i.is_stack_instruction()
+            {
+                let rsp = hex_state::RSP;
+                r_span[rsp] = (i64::MAX, i64::MIN);
+                w_span[rsp] = (i64::MAX, i64::MIN);
+                proven_mod16[rsp] = [0; 3];
+                active_span &= !(1u16 << rsp);
+                aligned16 &= !(1u16 << rsp);
+                gpr_max_u[rsp] = u64::MAX;
+                active_bound &= !(1u16 << rsp);
             }
         } else if i.flow_control() != iced_x86::FlowControl::Next
             || i.is_string_instruction()
@@ -1568,15 +1605,13 @@ pub(crate) fn analyse_v2_into(
                 8,
             );
             let d = i.op0_register().full_register().number();
-            if d != hex_state::RSP {
-                r_span[d] = (i64::MAX, i64::MIN);
-                w_span[d] = (i64::MAX, i64::MIN);
-                proven_mod16[d] = [0; 3];
-                active_span &= !(1u16 << d);
-                aligned16 &= !(1u16 << d);
-                gpr_max_u[d] = u64::MAX;
-                active_bound &= !(1u16 << d);
-            }
+            r_span[d] = (i64::MAX, i64::MIN);
+            w_span[d] = (i64::MAX, i64::MIN);
+            proven_mod16[d] = [0; 3];
+            active_span &= !(1u16 << d);
+            aligned16 &= !(1u16 << d);
+            gpr_max_u[d] = u64::MAX;
+            active_bound &= !(1u16 << d);
         } else if matches!(i.mnemonic(), Add | Sub)
             && i.op0_kind() == OpKind::Register
             && i.op0_register() == iced_x86::Register::RSP
@@ -3409,7 +3444,8 @@ pub(crate) fn analyse_v2_into(
 
     if loop_hdr_cf_bridge.is_some()
         && let Some(inc_idx) = cf_bridge_inc_idx
-        && (mem_out[inc_idx] & F::CF) == 0
+        && ((mem_out[inc_idx] & F::CF) == 0
+            || (mem_out[inc_idx] & meta[inc_idx].flags_write as u32) == 0)
     {
         loop_hdr_cf_bridge = None;
     }
