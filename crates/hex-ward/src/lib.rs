@@ -98,9 +98,9 @@ pub mod icache {
                     }
                 }
             }
-            if !idc || !dic {
-                asm!("dsb ish", options(nostack, preserves_flags));
-            }
+            // ARMv8-A B2.2.5: order code writes globally before branch-gate publication or ISB
+            // even when CTR_EL0.IDC=1 && DIC=1.
+            asm!("dsb ish", options(nostack, preserves_flags));
             if !dic {
                 let insn = 4 << (ctr & 15);
                 for &(ptr, len) in ranges {
@@ -140,9 +140,7 @@ pub mod icache {
                     asm!("dc cvau, {}", in(reg) pc, options(nostack, preserves_flags));
                 }
             }
-            if !idc || !dic {
-                asm!("dsb ish", options(nostack, preserves_flags));
-            }
+            asm!("dsb ish", options(nostack, preserves_flags));
             if !dic {
                 for &pc in pcs {
                     asm!("ic ivau, {}", in(reg) pc, options(nostack, preserves_flags));
@@ -2895,16 +2893,80 @@ fn find_live_node_direct(t: &Table, rip: u64) -> Option<usize> {
     None
 }
 
-fn is_caller_live(t: &Table, caller_rip: u64, caller_host: usize) -> bool {
+fn live_caller_len(t: &Table, caller_rip: u64, caller_host: usize) -> Option<usize> {
     let mut cur = t.heads[bucket(caller_rip)];
     while cur != NONE {
         let n = t.nodes.get(cur);
         if n.guest_rip == caller_rip && n.host_start == caller_host {
-            return true;
+            return Some(n.host_len());
         }
         cur = n.next;
     }
-    false
+    None
+}
+
+fn is_caller_live(t: &Table, caller_rip: u64, caller_host: usize) -> bool {
+    live_caller_len(t, caller_rip, caller_host).is_some()
+}
+
+fn slab_bounds_of(t: &Table, pc: usize) -> Option<(usize, usize)> {
+    let mut cur = t.slabs.as_deref();
+    while let Some(s) = cur {
+        if pc >= s.base && pc < s.base + s.cap {
+            return Some((s.base, s.base + s.cap));
+        }
+        cur = s.next.as_deref();
+    }
+    None
+}
+
+fn validate_pic_site(
+    t: &Table,
+    caller_host: usize,
+    caller_host_len: usize,
+    s: &PicSite,
+) -> Option<(usize, usize, usize, usize)> {
+    if (s.gate_off | s.ibc_off | s.train_off) & 3 != 0
+        || (s.is_call && (s.ret_pad_off & 3) != 0)
+        || (!s.is_call && s.ret_pad_off != 0)
+    {
+        return None;
+    }
+    let gate_off = s.gate_off as usize;
+    let ibc_off = s.ibc_off as usize;
+    let ret_pad_off = s.ret_pad_off as usize;
+    let train_off = s.train_off as usize;
+    if gate_off.checked_add(4)? > caller_host_len
+        || ibc_off.checked_add(4)? > caller_host_len
+        || (s.is_call && ret_pad_off.checked_add(4)? > caller_host_len)
+        || train_off.checked_add(4)? > caller_host_len.max(CHUNK)
+    {
+        return None;
+    }
+    let (slab_lo, slab_hi) = slab_bounds_of(t, caller_host)?;
+    let gate_pc = caller_host.checked_add(gate_off)?;
+    let ibc_pc = caller_host.checked_add(ibc_off)?;
+    let ret_pad_pc = if s.is_call {
+        caller_host.checked_add(ret_pad_off)?
+    } else {
+        0
+    };
+    let train_pc = caller_host.checked_add(train_off)?;
+    if gate_pc < slab_lo
+        || gate_pc.checked_add(4)? > slab_hi
+        || ibc_pc < slab_lo
+        || ibc_pc.checked_add(4)? > slab_hi
+        || train_pc < slab_lo
+        || train_pc.checked_add(4)? > slab_hi
+        || (s.is_call && (ret_pad_pc < slab_lo || ret_pad_pc.checked_add(4)? > slab_hi))
+    {
+        return None;
+    }
+    let gate_word = unsafe { (gate_pc as *const u32).read() };
+    if (gate_word & 0xfc00_0000) != 0x1400_0000 {
+        return None;
+    }
+    Some((gate_pc, ibc_pc, ret_pad_pc, train_pc))
 }
 
 #[inline]
@@ -3011,33 +3073,48 @@ fn alloc_raw_slot(bytes: usize, expected_epoch: u64) -> Result<usize, EmitError>
 }
 
 /// Register PIC sites belonging to a freshly published v2 trace in `epoch`.
-pub fn register_pic_sites(caller_rip: u64, caller_host: usize, epoch: u64, sites: &[PicSite]) {
+///
+/// # Safety
+/// Every `PicSite` must describe a valid patchable `B` gate and IBC/trainer offsets inside the
+/// published trace at `caller_host` in `epoch`, and the caller must hold a live `JitGuard`.
+pub unsafe fn register_pic_sites(
+    caller_rip: u64,
+    caller_host: usize,
+    epoch: u64,
+    sites: &[PicSite],
+) {
     if sites.is_empty() {
         return;
     }
     loop {
         let need_chunk = CACHE.with(|t| {
-            if t.stats.epoch != epoch
-                || RETIRING.load(Ordering::SeqCst) != 0
-                || !is_caller_live(t, caller_rip, caller_host)
-            {
+            if t.stats.epoch != epoch || RETIRING.load(Ordering::SeqCst) != 0 {
                 return None;
             }
+            let Some(caller_host_len) = live_caller_len(t, caller_rip, caller_host) else {
+                return None;
+            };
             if t.pic_entries.avail() < sites.len() {
                 if t.pic_entries.num_chunks >= POOL_MAX_CHUNKS {
+                    // Pool exhausted: neutralize every valid gate to NOP so it never traps to Rust.
+                    for s in sites {
+                        if let Some((gate_pc, _, _, _)) =
+                            validate_pic_site(t, caller_host, caller_host_len, s)
+                        {
+                            patch_pic_gate(gate_pc, NOP);
+                            t.pic_stats.megamorphic_frozen += 1;
+                        }
+                    }
                     return None;
                 }
                 return Some(true);
             }
             for s in sites {
-                let gate_pc = caller_host.wrapping_add(s.gate_off as usize);
-                let ibc_pc = caller_host.wrapping_add(s.ibc_off as usize);
-                let ret_pad_pc = if s.is_call {
-                    caller_host.wrapping_add(s.ret_pad_off as usize)
-                } else {
-                    0
+                let Some((gate_pc, ibc_pc, ret_pad_pc, train_pc)) =
+                    validate_pic_site(t, caller_host, caller_host_len, s)
+                else {
+                    continue;
                 };
-                let train_pc = caller_host.wrapping_add(s.train_off as usize);
                 if find_pic_idx(t, train_pc) != NONE {
                     continue;
                 }
@@ -3221,7 +3298,30 @@ where
     let max_bytes = max_bytes_fn(plan.new_count, plan.is_call);
     let stub_pc = match alloc_raw_slot(max_bytes, plan.epoch) {
         Ok(pc) => pc,
-        Err(_) => return PicAction::Ignored,
+        Err(EmitError::MapFailed | EmitError::TooLarge | EmitError::Empty) => return freeze_site(),
+        Err(EmitError::Retry) => {
+            return CACHE.with(|t| {
+                if t.stats.epoch != plan.epoch || RETIRING.load(Ordering::SeqCst) != 0 {
+                    return PicAction::Ignored;
+                }
+                let idx = find_pic_idx(t, train_pc);
+                if idx == NONE {
+                    return PicAction::Ignored;
+                }
+                let e = t.pic_entries.get_mut(idx);
+                if e.is_frozen() {
+                    return PicAction::Ignored;
+                }
+                e.misses = e.misses.saturating_add(1);
+                if e.misses >= 4 {
+                    e.flags |= PIC_FLAG_FROZEN;
+                    patch_pic_gate(plan.gate_pc, NOP);
+                    t.pic_stats.megamorphic_frozen += 1;
+                    return PicAction::Frozen;
+                }
+                PicAction::Ignored
+            });
+        }
     };
     let Some((words, edge_sites)) = emit_stub(
         stub_pc,
@@ -3303,7 +3403,11 @@ where
                     || (short_po && t.edge_pc_ovf.num_chunks >= POOL_MAX_CHUNKS)
                     || (short_to && t.edge_tgt_ovf.num_chunks >= POOL_MAX_CHUNKS)
                 {
-                    return CommitStep::Done(PicAction::Ignored);
+                    // Edge pool exhausted: freeze gate_pc to NOP so site falls straight to IBC.
+                    t.pic_entries.get_mut(idx).flags |= PIC_FLAG_FROZEN;
+                    patch_pic_gate(plan.gate_pc, NOP);
+                    t.pic_stats.megamorphic_frozen += 1;
+                    return CommitStep::Done(PicAction::Frozen);
                 }
                 return CommitStep::NeedPool {
                     edges: short_e,

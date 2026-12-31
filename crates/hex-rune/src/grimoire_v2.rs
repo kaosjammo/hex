@@ -380,6 +380,7 @@ pub fn decode_trace_payload(
             .push((image_base.wrapping_add(rva as u64), len));
         pos += 8;
     }
+    let code_bytes = code_words.checked_mul(4)?;
     scratch.pic_sites.reserve(pic_count);
     for _ in 0..pic_count {
         let gate_off = read_u32(payload, pos)?;
@@ -392,6 +393,17 @@ pub fn decode_trace_payload(
             1 => true,
             _ => return None,
         };
+        if (gate_off | ibc_off | ret_pad_off | train_off) & 3 != 0
+            || (gate_off as usize) >= code_bytes
+            || (ibc_off as usize) >= code_bytes
+            || (train_off as usize) >= code_bytes
+            || (is_call && (ret_pad_off as usize) >= code_bytes)
+            || (!is_call && ret_pad_off != 0)
+            || (scratch.code[(gate_off / 4) as usize] & 0xfc00_0000) != 0x1400_0000
+            || !hex_charm::v2::pic::is_valid_pic_treg(treg)
+        {
+            return None;
+        }
         scratch.pic_sites.push(PicSiteSpec {
             gate_off,
             ibc_off,
@@ -1791,7 +1803,9 @@ mod tests {
 
     fn make_scratch(base: u64, rva: u64, code_word: u32) -> V2Scratch {
         let mut s = V2Scratch::default();
-        s.code.extend_from_slice(&[code_word, 0xd65f_03c0]);
+        // [0]=body, [1]=pic gate (B +3 -> [4]), [2]=ibc, [3]=ret_pad, [4]=train (adr x9, .)
+        s.code
+            .extend_from_slice(&[code_word, 0x1400_0003, 0xd65f_03c0, 0xd503_201f, 0x1000_0009]);
         s.insn_map.push((0, base + rva, 3));
         s.flag_recipes.push((
             0,
@@ -1813,8 +1827,8 @@ mod tests {
         s.pic_sites.push(PicSiteSpec {
             gate_off: 4,
             ibc_off: 8,
-            ret_pad_off: 40,
-            train_off: 64,
+            ret_pad_off: 12,
+            train_off: 16,
             treg: 8,
             is_call: true,
         });
@@ -1948,5 +1962,54 @@ mod tests {
         // Overlapping executable code section immediately disables.
         dirty(0x14005_0000, 16);
         assert!(DISABLED.load(Ordering::Acquire));
+    }
+
+    #[test]
+    fn decode_trace_payload_rejects_corrupt_pic_sites() {
+        let id = sample_id();
+        let fresh = || make_scratch(id.image_base, 0x1000, 0x9100_0400);
+        let mut out = V2Scratch::default();
+
+        let encode = |s: &V2Scratch| {
+            let mut buf = Vec::new();
+            encode_trace_payload(&mut buf, id.image_base, 16, 16, s).unwrap();
+            buf
+        };
+        assert!(decode_trace_payload(&encode(&fresh()), id.image_base, &mut out).is_some());
+
+        // Unaligned gate_off
+        let mut bad = fresh();
+        bad.pic_sites[0].gate_off = 5;
+        assert!(decode_trace_payload(&encode(&bad), id.image_base, &mut out).is_none());
+
+        // OOB train_off
+        let mut bad = fresh();
+        bad.pic_sites[0].train_off = 20;
+        assert!(decode_trace_payload(&encode(&bad), id.image_base, &mut out).is_none());
+
+        // OOB ret_pad_off for CALL
+        let mut bad = fresh();
+        bad.pic_sites[0].ret_pad_off = 20;
+        assert!(decode_trace_payload(&encode(&bad), id.image_base, &mut out).is_none());
+
+        // Non-zero ret_pad_off for JMP
+        let mut bad = fresh();
+        bad.pic_sites[0].is_call = false;
+        assert!(decode_trace_payload(&encode(&bad), id.image_base, &mut out).is_none());
+
+        // gate_off pointing to non-B instruction (index 0 is ADD)
+        let mut bad = fresh();
+        bad.pic_sites[0].gate_off = 0;
+        assert!(decode_trace_payload(&encode(&bad), id.image_base, &mut out).is_none());
+
+        // Invalid treg (IMG_ANCHOR x11, ARM64EC forbidden x13, OOB 32)
+        for bad_reg in [11u8, 13, 28, 32] {
+            let mut bad = fresh();
+            bad.pic_sites[0].treg = bad_reg;
+            assert!(
+                decode_trace_payload(&encode(&bad), id.image_base, &mut out).is_none(),
+                "must reject treg={bad_reg}"
+            );
+        }
     }
 }

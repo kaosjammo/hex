@@ -103,6 +103,7 @@ impl Local {
         self.returns = 0;
     }
     pub fn leave(&mut self) {
+        self.pending_pic = None;
         drop(self.guard.take());
     }
 }

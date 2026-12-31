@@ -437,7 +437,7 @@ fn pic_1_to_3_way_upgrade_smc_unlink_relink_and_megamorphic_freeze() {
     assert_eq!(rebased[0].train_off, 0x100);
     sites[0].train_off = 16;
 
-    register_pic_sites(caller_rip, caller_host, guard.epoch(), &sites);
+    unsafe { register_pic_sites(caller_rip, caller_host, guard.epoch(), &sites) };
     let gate_pc = caller_host + 4;
     let train_pc = caller_host + 16;
 
@@ -549,12 +549,140 @@ fn pic_1_to_3_way_upgrade_smc_unlink_relink_and_megamorphic_freeze() {
             true,
         )
     });
-    register_pic_sites(caller2_rip, caller2_host, guard.epoch(), &sites);
+    unsafe { register_pic_sites(caller2_rip, caller2_host, guard.epoch(), &sites) };
     invalidate_range(caller2_rip, 8);
     assert_eq!(
         pic_observe_target(caller2_host + 16, t1, |w, _| (w + 1) * 4, fake_stub),
         PicAction::Ignored
     );
+    assert_eq!(word(caller2_host + 4), NOP);
+
+    drop(guard);
+    flush_and_reclaim();
+    assert_eq!(stats().total_mapped_bytes, 0);
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn pic_pool_exhaustion_freezes_gates_and_invalid_sites_rejected() {
+    let _serial = SERIAL.lock().unwrap();
+    flush_and_reclaim();
+    let guard = enter_jit();
+    let word = |pc: usize| unsafe { (pc as *const u32).read() };
+
+    let caller_rip = 0x70000u64;
+    let caller_body = [NOP, 0x1400_0003u32, RET, RET, 0x1000_0009u32];
+    let caller_host = emit(&caller_body).unwrap();
+    let ticket = lookup(caller_rip).unwrap_err();
+    assert!(unsafe {
+        publish_v2(
+            CompiledEntry {
+                guest_rip: caller_rip,
+                guest_len: 8,
+                instructions: 2,
+                host_start: caller_host,
+                host_len: caller_body.len() * 4,
+            },
+            ticket,
+            vec![],
+            &[],
+            true,
+        )
+    });
+
+    // Invalid PicSite descriptors must be ignored without touching code or stats.
+    let before = pic_stats();
+    let invalid_sites = [
+        PicSite { gate_off: 5, ibc_off: 8, ret_pad_off: 12, train_off: 16, treg: 8, is_call: true },
+        PicSite { gate_off: 0, ibc_off: 8, ret_pad_off: 12, train_off: 16, treg: 8, is_call: true }, // NOP, not B
+        PicSite { gate_off: 4, ibc_off: 8, ret_pad_off: 12, train_off: 16, treg: 8, is_call: false }, // JMP with ret_pad_off != 0
+        PicSite { gate_off: 20, ibc_off: 8, ret_pad_off: 0, train_off: 16, treg: 8, is_call: false }, // OOB gate_off
+    ];
+    unsafe { register_pic_sites(caller_rip, caller_host, guard.epoch(), &invalid_sites) };
+    assert_eq!(pic_stats().sites_registered, before.sites_registered);
+    assert_eq!(word(caller_host + 4), 0x1400_0003u32);
+
+    // Exhaust pic_entries pool -> register_pic_sites must neutralize gate_pc to NOP.
+    let valid_site = [PicSite {
+        gate_off: 4,
+        ibc_off: 8,
+        ret_pad_off: 12,
+        train_off: 16,
+        treg: 8,
+        is_call: true,
+    }];
+    let saved_pic = CACHE.with(|t| {
+        let s = (t.pic_entries.num_chunks, t.pic_entries.bump, t.pic_entries.free_count);
+        t.pic_entries.num_chunks = POOL_MAX_CHUNKS;
+        t.pic_entries.bump = (POOL_MAX_CHUNKS << 8) as u32;
+        t.pic_entries.free_count = 0;
+        s
+    });
+    unsafe { register_pic_sites(caller_rip, caller_host, guard.epoch(), &valid_site) };
+    CACHE.with(|t| {
+        t.pic_entries.num_chunks = saved_pic.0;
+        t.pic_entries.bump = saved_pic.1;
+        t.pic_entries.free_count = saved_pic.2;
+    });
+    assert_eq!(word(caller_host + 4), NOP);
+
+    // Exhaust edges pool during pic_observe_target -> must freeze gate_pc to NOP.
+    let caller2_rip = 0x71000u64;
+    let caller2_host = emit(&caller_body).unwrap();
+    let ticket2 = lookup(caller2_rip).unwrap_err();
+    assert!(unsafe {
+        publish_v2(
+            CompiledEntry {
+                guest_rip: caller2_rip,
+                guest_len: 8,
+                instructions: 2,
+                host_start: caller2_host,
+                host_len: caller_body.len() * 4,
+            },
+            ticket2,
+            vec![],
+            &[],
+            true,
+        )
+    });
+    unsafe { register_pic_sites(caller2_rip, caller2_host, guard.epoch(), &valid_site) };
+    let tgt_rip = 0x72000u64;
+    let tgt_host = emit(&[NOP, RET]).unwrap();
+    let tgt_ticket = lookup(tgt_rip).unwrap_err();
+    assert!(unsafe {
+        publish_v2(
+            CompiledEntry {
+                guest_rip: tgt_rip,
+                guest_len: 4,
+                instructions: 1,
+                host_start: tgt_host,
+                host_len: 8,
+            },
+            tgt_ticket,
+            vec![],
+            &[],
+            true,
+        )
+    });
+    let saved_edges = CACHE.with(|t| {
+        let s = (t.edges.num_chunks, t.edges.bump, t.edges.free_count);
+        t.edges.num_chunks = POOL_MAX_CHUNKS;
+        t.edges.bump = (POOL_MAX_CHUNKS << 10) as u32;
+        t.edges.free_count = 0;
+        s
+    });
+    let act = pic_observe_target(
+        caller2_host + 16,
+        tgt_rip,
+        |w, _| (w + 1) * 4,
+        |_, _, _, _, _, _, tgts| Some((vec![0x9400_0001u32, RET], vec![(0, tgts[0])])),
+    );
+    CACHE.with(|t| {
+        t.edges.num_chunks = saved_edges.0;
+        t.edges.bump = saved_edges.1;
+        t.edges.free_count = saved_edges.2;
+    });
+    assert_eq!(act, PicAction::Frozen);
     assert_eq!(word(caller2_host + 4), NOP);
 
     drop(guard);

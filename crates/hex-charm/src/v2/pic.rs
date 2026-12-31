@@ -104,6 +104,12 @@ fn emit_b_abs(a: &mut Asm, stub_pc: usize, is_bl: bool, dest: usize) -> Option<u
     Some(off as u32)
 }
 
+/// Exact allowlist of host registers legal as a PIC indirect target operand (`x6` or a `V2_GPRS` reg).
+#[inline]
+pub fn is_valid_pic_treg(treg: u8) -> bool {
+    treg == 6 || hex_state::V2_GPRS.contains(&treg)
+}
+
 /// Emit an immutable 1..=3 target direct-branch PIC stub positioned at `stub_pc`.
 /// Returns `None` if any branch exceeds ARM64 ±128 MiB `B`/`BL` range or inputs are invalid.
 #[allow(clippy::too_many_arguments)]
@@ -119,7 +125,7 @@ pub fn emit_pic_stub(
 ) -> Option<PicStubPlan> {
     if targets.is_empty()
         || targets.len() > MAX_PIC_TARGETS
-        || matches!(treg, 7 | 9 | 10 | 12 | 16 | 17 | 18 | 28 | 30 | 31)
+        || !is_valid_pic_treg(treg)
         || stub_pc == 0
         || (stub_pc | ibc_pc | train_pc) & 3 != 0
         || (is_call && (ret_pad_pc == 0 || (ret_pad_pc & 3) != 0))
@@ -236,19 +242,27 @@ mod tests {
             )
             .is_none()
         );
-        // Reject forbidden scratch regs as treg.
-        assert!(
-            emit_pic_stub(
-                stub_pc,
-                ibc_pc,
-                ret_pad_pc,
-                train_pc,
-                9,
-                true,
-                anchor,
-                &targets[..1]
-            )
-            .is_none()
-        );
+        // Reject every non-allowlisted treg (IMG_ANCHOR x11, ARM64EC forbidden 13/14/23/24, scratch, OOB).
+        for bad_reg in [7u8, 9, 10, 11, 12, 13, 14, 16, 17, 18, 23, 24, 28, 30, 31, 32, 255] {
+            assert!(!is_valid_pic_treg(bad_reg), "expected {bad_reg} rejected");
+            assert!(
+                emit_pic_stub(
+                    stub_pc,
+                    ibc_pc,
+                    ret_pad_pc,
+                    train_pc,
+                    bad_reg,
+                    true,
+                    anchor,
+                    &targets[..1]
+                )
+                .is_none(),
+                "emit_pic_stub must reject treg={bad_reg}"
+            );
+        }
+        assert!(is_valid_pic_treg(6));
+        for &r in &hex_state::V2_GPRS {
+            assert!(is_valid_pic_treg(r));
+        }
     }
 }

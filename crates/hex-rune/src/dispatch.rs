@@ -647,15 +647,26 @@ fn compile_v2_fast(
     let mut ward_pic_len = 0usize;
     if cfg.charm.indirect_pic && !scratch.pic_sites.is_empty() {
         for p in &scratch.pic_sites {
+            let (Some(gate_off), Some(ibc_off), Some(train_off)) = (
+                p.gate_off.checked_add(ibc_shift),
+                p.ibc_off.checked_add(ibc_shift),
+                p.train_off.checked_add(ibc_shift),
+            ) else {
+                continue;
+            };
+            let ret_pad_off = if p.is_call {
+                let Some(rp) = p.ret_pad_off.checked_add(ibc_shift) else {
+                    continue;
+                };
+                rp
+            } else {
+                0
+            };
             let site = hex_ward::PicSite {
-                gate_off: p.gate_off + ibc_shift,
-                ibc_off: p.ibc_off + ibc_shift,
-                ret_pad_off: if p.is_call {
-                    p.ret_pad_off + ibc_shift
-                } else {
-                    0
-                },
-                train_off: p.train_off + ibc_shift,
+                gate_off,
+                ibc_off,
+                ret_pad_off,
+                train_off,
                 treg: p.treg,
                 is_call: p.is_call,
             };
@@ -730,7 +741,9 @@ fn compile_v2_fast(
         return None;
     }
     if !ward_pic_sites.is_empty() {
-        hex_ward::register_pic_sites(rip, host_start, epoch, ward_pic_sites);
+        unsafe {
+            hex_ward::register_pic_sites(rip, host_start, epoch, ward_pic_sites);
+        }
     }
     crate::jit_map::record(
         host_start,
