@@ -804,6 +804,51 @@ fn update_zext(zext: &mut [u8; 16], i: &iced_x86::Instruction) {
                 return;
             }
             _ => {
+                // On x86-64, low 8/16-bit writes (not AH/BH/CH/DH) never modify bits [63:w0]:
+                // if upper bits were already zero (`zext[d] > 0 && zext[d] <= w0`), preserve them!
+                if matches!(w0, 8 | 16)
+                    && !matches!(
+                        i.op0_register(),
+                        iced_x86::Register::AH
+                            | iced_x86::Register::BH
+                            | iced_x86::Register::CH
+                            | iced_x86::Register::DH
+                    )
+                    && matches!(
+                        m,
+                        Add | Sub
+                            | Adc
+                            | Sbb
+                            | And
+                            | Or
+                            | Xor
+                            | Inc
+                            | Dec
+                            | Neg
+                            | Not
+                            | Shl
+                            | Sal
+                            | Shr
+                            | Sar
+                            | Ror
+                            | Rol
+                            | Mov
+                    )
+                {
+                    if zext[d] > 0 && zext[d] <= w0 as u8 {
+                        zext[d] = if matches!(m, Xor | Sub)
+                            && i.op1_kind() == OpKind::Register
+                            && i.op1_register() == i.op0_register()
+                        {
+                            8
+                        } else {
+                            w0 as u8
+                        };
+                    } else {
+                        zext[d] = 0;
+                    }
+                    return;
+                }
                 // Any 32-bit GPR writer that unconditionally writes the full 32-bit destination
                 // zero-extends bits [63:32] on x86-64 (enabling ALCHEMY's `narrow` rule!).
                 zext[d] = if w0 == 32
@@ -908,7 +953,19 @@ fn can_fault(i: &iced_x86::Instruction) -> bool {
             i.mnemonic(),
             Div | Idiv | Int | Int3 | Into | Ud0 | Ud1 | Ud2 | Syscall | Sysenter | Xlatb
         )
-        || (0..i.op_count()).any(|k| i.op_kind(k) == OpKind::Memory)
+        || (!matches!(
+            i.mnemonic(),
+            Lea | Nop
+                | Fnop
+                | Endbr64
+                | Endbr32
+                | Pause
+                | Prefetcht0
+                | Prefetcht1
+                | Prefetcht2
+                | Prefetchnta
+                | Prefetchw
+        ) && (0..i.op_count()).any(|k| i.op_kind(k) == OpKind::Memory))
 }
 
 #[inline(always)]
@@ -1527,6 +1584,14 @@ fn arm64_may_write_gpr(word: u32, reg: u32) -> bool {
             {
                 return (word & 31) == reg;
             }
+            // LSE `CAS{,A,L,AL}{B,H,,}`: writes only Rs = (word >> 16) & 31.
+            if (word & 0x3fa0_7c00) == 0x08a0_7c00 {
+                return ((word >> 16) & 31) == reg;
+            }
+            // LSE atomic memory ops (`LDADD*`/`LDCLR*`/`LDEOR*`/`LDSET*`/`SWP*`): writes only Rt = word & 31.
+            if (word & 0x3f20_0c00) == 0x3820_0000 {
+                return (word & 31) == reg;
+            }
             true
         }
         // Data processing — Scalar/Vector FP & SIMD:
@@ -1748,15 +1813,18 @@ fn update_ea_cache(
         let seg = i.segment_prefix();
         if i.is_ip_rel_memory_operand() {
             if seg == R::None && !matches!(m, Bt | Bts | Btr | Btc) {
-                let disp = i.memory_displacement64();
-                let access_w = (i.memory_size().size() as u32) * 8;
-                let force_base = use_lrcpc && access_w <= 64 && order_this;
-                if let Some((page, _)) =
-                    emit::rip_rel_page_base(disp, access_w, force_base, img_anchor)
-                {
-                    *ea = emit::EaCache::Const(page);
-                } else {
-                    *ea = emit::EaCache::Const(disp);
+                let wrote_x12 = emitted.iter().any(|&w| arm64_may_write_gpr(w, 12));
+                if wrote_x12 {
+                    let disp = i.memory_displacement64();
+                    let access_w = (i.memory_size().size() as u32) * 8;
+                    let force_base = use_lrcpc && access_w <= 64 && order_this;
+                    if let Some((page, _)) =
+                        emit::rip_rel_page_base(disp, access_w, force_base, img_anchor)
+                    {
+                        *ea = emit::EaCache::Const(page);
+                    } else {
+                        *ea = emit::EaCache::Const(disp);
+                    }
                 }
             } else {
                 *ea = emit::EaCache::None;
@@ -5626,6 +5694,11 @@ pub fn compile_trace_into_scratch(
             }
         }
     }
+    for sw in &t.ro_switches {
+        let li = sw.load_idx as usize;
+        ro_load[li] = true;
+        ro_safe[li] = true;
+    }
     // Stack mechanics (CALL/RET/PUSH/POP/LEAVE) and non-escaping `[RSP+disp]` frame slots
     // are strictly thread-private when escape_tso is set. Track `rsp_escaped` per instruction
     // along CFG edges so a cold-arm `lea [rsp+off]` never adds TSO barriers to the hot path!
@@ -5687,6 +5760,215 @@ pub fn compile_trace_into_scratch(
     }
     let may_align_fault = !no_tso;
     let mut allow_loop_peel = true;
+    // Thread-publication escape (`rsp_pub_escaped`): strictly tracks whether an RSP-derived
+    // pointer could have been observed by another thread (stored to memory, passed across a
+    // CALL/JMP/RET/SYSCALL/INT/LOCK/string op, or overwritten via non-ADD/SUB/PUSH/POP).
+    // Unlike `rsp_escaped` (which marks `lea rdx, [rsp+20h]` immediately for intra-thread alias
+    // safety in MemValCache/PrivateFrameLoop), `rsp_pub_escaped` keeps pre-call stack struct
+    // initializations (`lea rdx, [rsp+20h]; movdqu [rsp+20h], xmm0; call foo`) barrier-free!
+    let mut rsp_pub_escaped = liveness::SmallArr::<bool, 64>::filled(!cfg.escape_tso, n_insns);
+    if cfg.escape_tso {
+        let rsp_bit = 1u16 << hex_state::RSP;
+        let mut alias_in = liveness::SmallArr::<u16, 64>::filled(rsp_bit, n_insns);
+        let step_pub = |k: usize, pub_in: bool, am: u16| -> (bool, u16) {
+            if pub_in {
+                return (true, 0xffff);
+            }
+            let i = &t.insns[k];
+            let m = i.mnemonic();
+            let mk = t.meta[k];
+            if matches!(
+                m,
+                Leave
+                    | Enter
+                    | Syscall
+                    | Sysret
+                    | Int
+                    | Int1
+                    | Int3
+                    | Ud2
+                    | Fxsave
+                    | Fxsave64
+                    | Xsave
+                    | Xsave64
+                    | Xsaveopt
+                    | Xsaveopt64
+                    | Xsavec
+                    | Xsavec64
+                    | Cmpxchg
+                    | Cmpxchg8b
+                    | Cmpxchg16b
+                    | Maskmovq
+                    | Maskmovdqu
+                    | Vmaskmovdqu
+                    | Movdir64b
+                    | Enqcmd
+                    | Enqcmds
+            ) || i.is_string_instruction()
+                || i.has_lock_prefix()
+                || t.unsupported == Some(i.ip())
+            {
+                return (true, 0xffff);
+            }
+            if matches!(m, Call | Ret | Jmp) {
+                if am != rsp_bit {
+                    return (true, 0xffff);
+                }
+                return (false, am);
+            }
+            if (t.leaf_entry_push[k].is_some() || t.inlined_ret[k].is_some()) && am != rsp_bit {
+                return (true, 0xffff);
+            }
+            // Non-ADD/SUB/PUSH/POP writes to RSP (e.g., `mov rsp, rbp`, `pop rsp`):
+            if (mk.gpr_write & rsp_bit) != 0
+                && !(matches!(m, Add | Sub)
+                    && i.op0_kind() == OpKind::Register
+                    && i.op0_register() == iced_x86::Register::RSP
+                    && i.try_immediate(1).is_ok())
+                && !(i.is_stack_instruction()
+                    && !(i.op_count() > 0
+                        && i.op0_kind() == OpKind::Register
+                        && i.op0_register().full_register() == iced_x86::Register::RSP))
+            {
+                return (true, 0xffff);
+            }
+            // Storing any RSP-alias GPR to memory (or PUSH/XCHG/CMPXCHG of an alias GPR):
+            let writes_mem = (i.op0_kind() == OpKind::Memory
+                && !matches!(m, Cmp | Test | Bt | Comiss | Comisd | Ucomiss | Ucomisd))
+                || m == Push
+                || (m == Xchg && mk.has_mem_op());
+            if writes_mem {
+                for op in 0..i.op_count() {
+                    if i.op_kind(op) == OpKind::Register && i.op_register(op).is_gpr() {
+                        let r = i.op_register(op).full_register().number();
+                        if (am & (1u16 << r)) != 0 {
+                            return (true, 0xffff);
+                        }
+                    }
+                }
+                if matches!(m, Cmpxchg | Cmpxchg8b | Cmpxchg16b)
+                    && (am & (1u16 << hex_state::RAX)) != 0
+                {
+                    return (true, 0xffff);
+                }
+            }
+            // Propagate alias mask through register operands (or LEA base/index):
+            let mut reads_alias = false;
+            if m == Lea {
+                if i.memory_base().is_gpr()
+                    && (am & (1u16 << i.memory_base().full_register().number())) != 0
+                {
+                    reads_alias = true;
+                }
+                if i.memory_index().is_gpr()
+                    && (am & (1u16 << i.memory_index().full_register().number())) != 0
+                {
+                    reads_alias = true;
+                }
+            } else {
+                for op in 0..i.op_count() {
+                    if i.op_kind(op) == OpKind::Register && i.op_register(op).is_gpr() {
+                        if op == 0
+                            && matches!(
+                                m,
+                                Mov | Movzx | Movsx | Movsxd | Pop | Setb | Setae | Seta | Setbe
+                                    | Sete | Setne | Seto | Setno | Sets | Setns | Setp | Setnp
+                                    | Setl | Setge | Setle | Setg
+                            )
+                        {
+                            continue;
+                        }
+                        let r = i.op_register(op).full_register().number();
+                        if (am & (1u16 << r)) != 0 {
+                            reads_alias = true;
+                            break;
+                        }
+                    }
+                }
+                if !reads_alias && !mk.has_mem_op() && (mk.gpr_read & am) != 0 {
+                    reads_alias = true;
+                }
+            }
+            // Conservatively escape if an RSP-alias GPR flows into any non-GPR register (e.g. XMM/YMM):
+            if reads_alias
+                && (0..i.op_count())
+                    .any(|op| i.op_kind(op) == OpKind::Register && !i.op_register(op).is_gpr())
+            {
+                return (true, 0xffff);
+            }
+            // Only clear an overwritten GPR from `am` on a full 32/64-bit register overwrite
+            // (partial 8/16-bit writes like `mov dl, 0` keep upper address bits intact!).
+            let full_kill_mask = if !reads_alias
+                && i.op0_kind() == OpKind::Register
+                && (i.op0_register().is_gpr32() || i.op0_register().is_gpr64())
+            {
+                let d_bit = 1u16 << i.op0_register().full_register().number();
+                if (mk.gpr_write & !d_bit) == 0 {
+                    d_bit
+                } else {
+                    0
+                }
+            } else {
+                0
+            };
+            let new_am = if reads_alias {
+                am | mk.gpr_write | rsp_bit
+            } else {
+                (am & !full_kill_mask) | rsp_bit
+            };
+            (false, new_am)
+        };
+        if linear {
+            let mut pub_esc = false;
+            let mut am = rsp_bit;
+            for k in 0..n_insns {
+                if k > 0
+                    && t.fall_idx[k - 1] != Some(k)
+                    && !(t.insns[k - 1].mnemonic() == Call
+                        && t.insns[k].ip() == t.insns[k - 1].next_ip())
+                {
+                    pub_esc = false;
+                    am = rsp_bit;
+                }
+                rsp_pub_escaped[k] = pub_esc;
+                alias_in[k] = am;
+                let (o_pub, o_am) = step_pub(k, pub_esc, am);
+                pub_esc = o_pub;
+                am = o_am;
+            }
+        } else {
+            loop {
+                let mut changed = false;
+                for k in 0..n_insns {
+                    let (o_pub, o_am) = step_pub(k, rsp_pub_escaped[k], alias_in[k]);
+                    let post_call_next = if t.insns[k].mnemonic() == Call
+                        && k + 1 < n_insns
+                        && t.insns[k + 1].ip() == t.insns[k].next_ip()
+                    {
+                        Some(k + 1)
+                    } else {
+                        None
+                    };
+                    for j in [t.fall_idx[k], t.target_idx[k], post_call_next]
+                        .into_iter()
+                        .flatten()
+                    {
+                        if o_pub && !rsp_pub_escaped[j] {
+                            rsp_pub_escaped[j] = true;
+                            changed = true;
+                        }
+                        if (alias_in[j] | o_am) != alias_in[j] {
+                            alias_in[j] |= o_am;
+                            changed = true;
+                        }
+                    }
+                }
+                if !changed {
+                    break;
+                }
+            }
+        }
+    }
     let mut allow_dec_t2 = true;
     let mut allow_cf_bridge = true;
     let live_scratch = &mut scratch.live_scratch;
@@ -5698,7 +5980,7 @@ pub fn compile_trace_into_scratch(
             t,
             &unique_pred,
             &ro_safe,
-            &rsp_escaped,
+            &rsp_pub_escaped,
             may_align_fault,
             true,
             !cfg.strict_fp_nan,
@@ -5714,12 +5996,12 @@ pub fn compile_trace_into_scratch(
     // recompiling duplicate copies (cuts compile time, L1i footprint, and split TAGE entries!).
     let mut publish_alt = liveness::SmallArr::<bool, 64>::filled(false, n_insns);
     if cfg.trace_fusion && t.blocks > 1 && n_insns >= 4 {
-        // Compute exact backward CFG reachability of `!rsp_escaped && is_rsp_private_mem`
+        // Compute exact backward CFG reachability of `!rsp_pub_escaped && is_rsp_private_mem`
         // so an epilogue `mov rbx, [rsp+8]` only blocks entries that can actually reach it!
         let mut priv_reach = liveness::SmallArr::<bool, 64>::filled(false, n_insns);
         let mut any_priv = false;
         for idx in 0..n_insns {
-            if !rsp_escaped[idx] && is_rsp_private_mem(&t.insns[idx]) {
+            if !rsp_pub_escaped[idx] && is_rsp_private_mem(&t.insns[idx]) {
                 priv_reach[idx] = true;
                 any_priv = true;
             }
@@ -5761,6 +6043,11 @@ pub fn compile_trace_into_scratch(
                 publish_alt[idx] = true;
             }
         }
+        for sw in &t.ro_switches {
+            for p in &mut publish_alt[(sw.anchor_idx as usize + 1)..=(sw.jmp_idx as usize)] {
+                *p = false;
+            }
+        }
     }
 
     // ARMv8-A proven address-dependency TSO elision (`LDR ->dob(addr) LDAPR`).
@@ -5780,7 +6067,7 @@ pub fn compile_trace_into_scratch(
                 || i1.op1_kind() != OpKind::Memory
                 || ro_safe[idx]
                 || matches!(i1.segment_prefix(), iced_x86::Register::FS | iced_x86::Register::GS)
-                || (!rsp_escaped[idx] && is_rsp_private_mem(i1))
+                || (!rsp_pub_escaped[idx] && is_rsp_private_mem(i1))
             {
                 continue;
             }
@@ -5813,7 +6100,7 @@ pub fn compile_trace_into_scratch(
                         && (!i2.is_stack_instruction() || i2.mnemonic() == Call)
                         && !i2.is_ip_rel_memory_operand()
                         && !matches!(i2.segment_prefix(), iced_x86::Register::FS | iced_x86::Register::GS)
-                        && !(!rsp_escaped[k2] && is_rsp_private_mem(i2));
+                        && !(!rsp_pub_escaped[k2] && is_rsp_private_mem(i2));
                     if ordered_anchor2 {
                         addr_dep_elided[idx] = true;
                         addr_dep_anchor[k2] = true;
@@ -6616,7 +6903,8 @@ pub fn compile_trace_into_scratch(
         }
         let is_ro_load = ro_load[k];
         let is_priv_stack = !rsp_escaped[k] && is_rsp_private_mem(i);
-        let order_this = !no_tso && !is_ro_load && !is_priv_stack && !addr_dep_elided[k];
+        let is_pub_priv_stack = !rsp_pub_escaped[k] && is_rsp_private_mem(i);
+        let order_this = !no_tso && !is_ro_load && !is_pub_priv_stack && !addr_dep_elided[k];
         if let Some(ref zs) = zero_scan {
             if t.fall_idx[zs.tail] == Some(k) {
                 // `wide_done` jumps directly to `offsets[k]` (with exact `cmp cnt, lim` NZCV);
@@ -7704,6 +7992,89 @@ pub fn compile_trace_into_scratch(
                     ));
                 }
             }
+        } else if ibc
+            && pfl_phase == 0
+            && !has_xmm_remap
+            && !no_fuse_peel
+            && let Some(sw) = t.ro_switch_at_load(k)
+            && !live.as_ref().is_some_and(|l| {
+                l.save_t0[k]
+                    || l.save_t0[k + 1]
+                    || l.save_t0[k + 2]
+                    || l.exit_recipes[k + 2].op != FlagOp::None
+            })
+        {
+            // Verified Read-Only Jump-Table Switch Dispatch:
+            // Preserve exact guest `dst = target_rip` (SEH-exact if target faults) and `add` flags
+            // only if any case target reads them, then jump straight via hot-internal linked table
+            // `adr x12, .+12; add x12, x12, w_idx, uxtw #2; br x12` + `N` `LinkSite` `b` slots!
+            let add_i = &t.insns[k + 1];
+            let jmp_i = &t.insns[k + 2];
+            let idx_h = hex_state::V2_GPRS[sw.idx_reg as usize] as u32;
+            let base_h = hex_state::V2_GPRS[sw.base_reg as usize] as u32;
+            let dst_h = hex_state::V2_GPRS[sw.dst_reg as usize] as u32;
+            let ro_ctx = emit::EmitCtx {
+                order_memory: false,
+                ..emit_ctx
+            };
+            // Compute `addr` BEFORE saving `idx_h` into `T1` (`x7`) so large-disp `mem_addr`
+            // (which uses `T1` as scratch) cannot clobber `idx_dispatch`!
+            let addr = emit::mem_addr(&mut a, i, 32, ro_ctx);
+            let idx_dispatch = if sw.dst_reg == sw.idx_reg {
+                a.op(0x2a00_0000, 7, ZR, idx_h); // mov w7, w_idx (save bounded index in T1)
+                7u32
+            } else {
+                idx_h
+            };
+            if sw.sign_ext {
+                emit::emit_load_signed(&mut a, dst_h, addr, 32, 64, false, ro_ctx);
+            } else {
+                emit::emit_load(&mut a, dst_h, addr, 32, false, ro_ctx);
+            }
+            if !cfg.dead_flags || (sw.exit_flags & liveness::ALL) != 0 {
+                emit::emit_store_lazy_binop(
+                    &mut a,
+                    hex_state::lazy_flags::KIND_ADD,
+                    64,
+                    dst_h,
+                    base_h,
+                );
+            }
+            a.add(dst_h, dst_h, base_h);
+            a.emit(0x1000_006c); // adr x12, .+12 (adjacent hot-internal linked B table!)
+            a.emit(0x8b20_498c | (idx_dispatch << 16)); // add x12, x12, w_idx, uxtw #2
+            a.emit(0xd61f_0180); // br x12
+            for &target_rip in sw.targets.as_slice() {
+                link(&mut a, link_sites, &mut cold_links, target_rip, false, false);
+            }
+            if a.pos() != start {
+                insn_map.push(((start * 4) as u32, i.ip(), i.len() as u8));
+            }
+            emitted_map = true;
+            cur_nzcv = None;
+            lazy_clear = false;
+            ea_cache = emit::EaCache::None;
+            ea_extra = EA_EXTRA_EMPTY;
+            aligned16_mask &= !(1u16 << sw.dst_reg);
+            zext[sw.dst_reg as usize] = 0;
+            mem_cache.update(i, false, true, false, &zext);
+            mem_cache.update(add_i, false, false, false, &zext);
+            k += 1;
+            offsets[k] = a.pos();
+            guest_len += add_i.len();
+            match guest_ranges.last_mut() {
+                Some((ip, n)) if ip.wrapping_add(*n as u64) == add_i.ip() => *n += add_i.len(),
+                _ => guest_ranges.push((add_i.ip(), add_i.len())),
+            }
+            k += 1;
+            offsets[k] = a.pos();
+            guest_len += jmp_i.len();
+            match guest_ranges.last_mut() {
+                Some((ip, n)) if ip.wrapping_add(*n as u64) == jmp_i.ip() => *n += jmp_i.len(),
+                _ => guest_ranges.push((jmp_i.ip(), jmp_i.len())),
+            }
+            exit_kind = ExitKind::IndirectJump;
+            fall = None;
         } else if !no_fuse_peel
             && !next_pfl_skipped
             && k + 1 < t.insns.len()
@@ -7726,7 +8097,7 @@ pub fn compile_trace_into_scratch(
             && t.unsupported != Some(t.insns[k + 1].ip())
             && {
                 let next_i = &t.insns[k + 1];
-                let next_priv = !rsp_escaped[k + 1] && is_rsp_private_mem(next_i);
+                let next_priv = !rsp_pub_escaped[k + 1] && is_rsp_private_mem(next_i);
                 let pair_ctx = emit::EmitCtx {
                     order_memory: order_this || (!no_tso && !next_priv),
                     ..emit_ctx
@@ -8503,7 +8874,7 @@ pub fn compile_trace_into_scratch(
                 let mut h96_after_i0 = xmm_hi96_zero;
                 update_xmm_hi_zero(i, &mut h64_after_i0, &mut h96_after_i0);
                 let next_ro = ro_load[k + 1];
-                let next_priv = !rsp_escaped[k + 1] && is_rsp_private_mem(next_i);
+                let next_priv = !rsp_pub_escaped[k + 1] && is_rsp_private_mem(next_i);
                 let next_order = !no_tso && !next_ro && !next_priv && !addr_dep_elided[k + 1];
                 let ctx1 = emit::EmitCtx {
                     order_memory: next_order,
@@ -8549,7 +8920,7 @@ pub fn compile_trace_into_scratch(
                 next,
                 !no_tso
                     && !ro_load[k + 1]
-                    && !(!rsp_escaped[k + 1] && is_rsp_private_mem(next))
+                    && !(!rsp_pub_escaped[k + 1] && is_rsp_private_mem(next))
                     && !addr_dep_elided[k + 1],
                 use_lrcpc,
                 use_lrcpc2,
@@ -9540,7 +9911,7 @@ pub fn compile_trace_into_scratch(
                         t,
                         &unique_pred,
                         &ro_safe,
-                        &rsp_escaped,
+                        &rsp_pub_escaped,
                         may_align_fault,
                         true,
                         !cfg.strict_fp_nan,
@@ -9737,13 +10108,95 @@ pub fn compile_trace_into_scratch(
         }
         break;
     }
+    // General Loop-Invariant `EA` (`x12`) Backedge Reuse:
+    // If a loop header `j` begins with a pure constant `x12` address materialization prefix
+    // (`add/sub x12, x11, #imm` or `movz/movk x12, #imm`, followed by optional `add/sub x12, x12, #imm`
+    // or `movk x12, #imm`), and the emitted loop body `post_ea..=at` never writes `x12` or `x11`
+    // and executes no `BL`/`BLR` (and no external edge enters `(j+1)..=back_idx`), redirect the
+    // backedge directly to `post_ea`! External entries & `publish_alt[j]` still hit `offsets[j]`.
+    let hot_branches_end = branches.len();
     for &(at, j, er) in internal_sinks.as_slice() {
         a.patch(at);
         emit::emit_recipe_to_lazy(&mut a, er);
         branches.push((a.b_uncond(), j));
     }
-    for &(at, j) in branches.as_slice() {
-        a.target(at, offsets[j]);
+    let is_const_x12_init = |w: u32| -> bool {
+        let rd = w & 31;
+        if rd != 12 {
+            return false;
+        }
+        // `add/sub x12, x11, #imm12[, lsl #12]` (bits [31:23] = 100100010 or 110100010, Rn = 11)
+        let is_add_sub_x11 = (w & 0xbf80_03e0) == 0x9100_0160;
+        // `movz x12, #imm16[, lsl #sh]` (bits [31:23] = 110100101)
+        let is_movz_x12 = (w & 0xff80_0000) == 0xd280_0000;
+        // `mov x12, x11` (`orr x12, xzr, x11` = 0xaa0b_03ec)
+        let is_mov_x11 = w == 0xaa0b_03ec;
+        is_add_sub_x11 || is_movz_x12 || is_mov_x11
+    };
+    let is_const_x12_cont = |w: u32| -> bool {
+        let rd = w & 31;
+        if rd != 12 {
+            return false;
+        }
+        // `add/sub x12, x12, #imm12[, lsl #12]` (Rn = 12)
+        let is_add_sub_x12 = (w & 0xbf80_03e0) == 0x9100_0180;
+        // `movk x12, #imm16[, lsl #sh]`
+        let is_movk_x12 = (w & 0xff80_0000) == 0xf280_0000;
+        is_add_sub_x12 || is_movk_x12
+    };
+    let no_resuming_cold_stubs = cold_fp_nans.is_empty()
+        && cold_fp_cmps.is_empty()
+        && cold_fp_cvts.is_empty()
+        && cold_fp_daz.is_empty()
+        && cold_divs.is_empty();
+    let peel_guard = if has_live { live_buf.loop_peel_len as usize } else { 0 };
+    for (bi, &(at, j)) in branches.as_slice().iter().enumerate() {
+        let mut target_pos = offsets[j];
+        if bi < hot_branches_end
+            && no_resuming_cold_stubs
+            && at > target_pos
+            && j >= peel_guard
+            && spec_fp_start.get(j).copied().flatten().is_none()
+            && t.leaf_entry_push[j].is_none()
+            && t.inlined_ret[j].is_none()
+            && t.insns[j].is_ip_rel_memory_operand()
+            && is_const_x12_init(a.code[target_pos])
+        {
+            let insn_end = offsets.get(j + 1).copied().unwrap_or(at).min(at);
+            let mut post_ea = target_pos + 1;
+            while post_ea < insn_end && post_ea - target_pos < 4 && is_const_x12_cont(a.code[post_ea])
+            {
+                post_ea += 1;
+            }
+            if post_ea < insn_end {
+                // Find the guest instruction index owning `at` and verify no external edge enters
+                // `(j+1)..=back_k` (so every path reaching `at` passed through `offsets[j]`!).
+                let back_k = (j..n_insns)
+                    .rfind(|&idx| (idx == 0 || offsets[idx] > 0) && offsets[idx] <= at)
+                    .unwrap_or(j);
+                let closed_loop = back_k >= j
+                    && !((j + 1)..=back_k).any(|m| publish_alt[m])
+                    && !(0..j).any(|p| {
+                        t.target_idx[p].is_some_and(|d| d > j && d <= back_k)
+                            || t.fall_idx[p].is_some_and(|d| d > j && d <= back_k)
+                    })
+                    && !((back_k + 1)..n_insns).any(|p| {
+                        t.target_idx[p].is_some_and(|d| d > j && d <= back_k)
+                            || t.fall_idx[p].is_some_and(|d| d > j && d <= back_k)
+                    });
+                let body_preserves_x12 = closed_loop
+                    && !a.code[post_ea..=at].iter().any(|&w| {
+                        arm64_may_write_gpr(w, 12)
+                            || arm64_may_write_gpr(w, 11)
+                            || (w & 0xfc00_0000) == 0x9400_0000
+                            || (w & 0xffff_fc1f) == 0xd63f_0000
+                    });
+                if body_preserves_x12 {
+                    target_pos = post_ea;
+                }
+            }
+        }
+        a.target(at, target_pos);
     }
     // Register direct conditional LinkSites for flag-free exits; defer sunk-flag exits into the
     // COLD slab so cold flag-materialization stubs never pollute hot L1i cache lines!

@@ -11,8 +11,19 @@ pub(crate) fn may_fault(i: &I) -> bool {
     i.is_stack_instruction()
         || i.is_string_instruction()
         || matches!(i.mnemonic(), Div | Idiv)
-        || (i.mnemonic() != Lea
-            && (0..i.op_count()).any(|k| i.op_kind(k) == OpKind::Memory))
+        || (!matches!(
+            i.mnemonic(),
+            Lea | Nop
+                | Fnop
+                | Endbr64
+                | Endbr32
+                | Pause
+                | Prefetcht0
+                | Prefetcht1
+                | Prefetcht2
+                | Prefetchnta
+                | Prefetchw
+        ) && (0..i.op_count()).any(|k| i.op_kind(k) == OpKind::Memory))
 }
 
 #[inline(always)]
@@ -599,13 +610,20 @@ fn is_nzcv_producer(i: &I) -> Option<(bool, bool, bool, bool)> {
     }
     let w = hex_spell::width(i, 0);
     if i.has_lock_prefix() {
-        if matches!(w, 32 | 64)
+        if matches!(w, 8 | 16 | 32 | 64)
             && matches!(m, Add | Sub | Inc | Dec | And | Or | Xor | Xadd | Cmpxchg)
             && i.op0_kind() == OpKind::Memory
         {
             let sub = matches!(m, Sub | Dec | Cmpxchg);
             let keeps_cf = matches!(m, Inc | Dec);
             return Some((sub, keeps_cf, false, false));
+        }
+        if matches!(w, 32 | 64)
+            && matches!(m, Bts | Btr | Btc)
+            && i.op0_kind() == OpKind::Memory
+            && i.try_immediate(1).is_ok()
+        {
+            return Some((true, false, true, false));
         }
         return None;
     }
@@ -1126,17 +1144,38 @@ pub(crate) fn analyse_v2_into(
     let mut active_span: u16 = 0; // bitmask of GPRs with active r_span/w_span/proven_mod16
     let mut active_bound: u16 = 0; // bitmask of GPRs with gpr_max_u < u64::MAX
     let mut aligned16: u16 = 0;
+    // Proven-mapped 4 KiB RIP-relative page numbers (`va >> 12`, non-zero).
+    // Since OS page mappings/permissions apply at 4 KiB granularity and RIP-relative
+    // addresses are compile-time constants, any naturally aligned access strictly within
+    // a proven page cannot page-fault or alignment-fault.
+    let mut rip_r_pages = [0u64; 4];
+    let mut rip_w_pages = [0u64; 4];
+    let rip_has = |pages: &[u64; 4], p: u64| p != 0 && pages.contains(&p);
+    let rip_add = |pages: &mut [u64; 4], p: u64| {
+        if p == 0 || pages.contains(&p) {
+            return;
+        }
+        for slot in pages.iter_mut() {
+            if *slot == 0 {
+                *slot = p;
+                return;
+            }
+        }
+        pages[3] = p;
+    };
     reset_vec(&mut sc.span_pinned, n, false);
     let span_pinned = &mut sc.span_pinned;
     for (k, i) in t.insns.iter().enumerate() {
         let mk = meta[k];
         if k > 0 && (t.fall_idx[k - 1] != Some(k) || (!linear && unique_pred[k].is_none())) {
-            // Preserve proven-valid `r_span`/`w_span`/`aligned16` across a dominated natural loop
-            // header `k` for loop-invariant base GPRs (e.g. constant `RSP` in ChaCha20 `0x2810`),
-            // pinning `clean_entry[k..=max_back] = false` so no alt-entry bypasses `0..k`!
+            // Preserve proven-valid `r_span`/`w_span`/`aligned16` and `rip_*_pages` across a
+            // dominated natural loop header `k`, pinning `clean_entry[1..=max_back] = false`!
             let mut preserved_mask: u16 = 0;
             let live_spans = active_span | aligned16;
-            if !linear && live_spans != 0 && t.fall_idx[k - 1] == Some(k) {
+            let has_rip_pages = rip_r_pages[0] != 0 || rip_w_pages[0] != 0;
+            let mut kept_rip_r = [0u64; 4];
+            let mut kept_rip_w = [0u64; 4];
+            if !linear && (live_spans != 0 || has_rip_pages) && t.fall_idx[k - 1] == Some(k) {
                 let mut max_back = 0usize;
                 for j in k..n {
                     if t.target_idx[j] == Some(k) || t.fall_idx[j] == Some(k) {
@@ -1161,28 +1200,59 @@ pub(crate) fn analyse_v2_into(
                         )
                     });
                 if no_ext_entry {
-                    let mut loop_clob = 0u16;
-                    for j in k..=max_back {
-                        loop_clob |= meta[j].gpr_write;
+                    if live_spans != 0 {
+                        let mut loop_clob = 0u16;
+                        for j in k..=max_back {
+                            loop_clob |= meta[j].gpr_write;
+                        }
+                        let mut cand = live_spans & !loop_clob;
+                        if may_align_fault {
+                            if rsp_escaped.get(k).copied().unwrap_or(true) {
+                                cand = 0;
+                            } else {
+                                cand &= 1u16 << hex_state::RSP;
+                            }
+                        }
+                        preserved_mask = cand;
                     }
-                    let mut cand = live_spans & !loop_clob;
-                    if may_align_fault {
-                        if rsp_escaped.get(k).copied().unwrap_or(true) {
-                            cand = 0;
-                        } else {
-                            cand &= 1u16 << hex_state::RSP;
+                    let mut kept_any_rip = false;
+                    if has_rip_pages
+                        && !(k..=max_back).any(|j| t.insns[j].is_string_instruction())
+                    {
+                        let page_ok = |p: u64| -> bool {
+                            p != 0
+                                && !(k..=max_back).any(|j| {
+                                    let lj = &t.insns[j];
+                                    lj.has_lock_prefix()
+                                        && !(lj.is_ip_rel_memory_operand()
+                                            && lj.segment_prefix() == iced_x86::Register::None
+                                            && (lj.memory_displacement64() >> 12) == p)
+                                })
+                        };
+                        for &p in &rip_r_pages {
+                            if page_ok(p) {
+                                rip_add(&mut kept_rip_r, p);
+                                kept_any_rip = true;
+                            }
+                        }
+                        for &p in &rip_w_pages {
+                            if page_ok(p) {
+                                rip_add(&mut kept_rip_w, p);
+                                kept_any_rip = true;
+                            }
                         }
                     }
-                    preserved_mask = cand;
-                    if preserved_mask != 0 {
+                    if preserved_mask != 0 || kept_any_rip {
                         // Pin `1..=max_back` so no internal `alt_entry` in `1..k` can bypass
-                        // the dominating pre-loop span proof!
+                        // the dominating pre-loop span/page proof!
                         for p in &mut span_pinned[1..=max_back] {
                             *p = true;
                         }
                     }
                 }
             }
+            rip_r_pages = kept_rip_r;
+            rip_w_pages = kept_rip_w;
             let mut to_clear = active_span & !preserved_mask;
             while to_clear != 0 {
                 let r = to_clear.trailing_zeros() as usize;
@@ -1219,10 +1289,73 @@ pub(crate) fn analyse_v2_into(
             }
         }
         let mut mf = mk.may_fault();
+        let mut lock_rip_page: u64 = 0;
         if mf && ro_safe.get(k).copied().unwrap_or(false) {
             mf = false;
         }
         if mf
+            && t.leaf_entry_push[k].is_none()
+            && !mk.is_string()
+            && !mk.is_stack()
+            && !matches!(
+                i.mnemonic(),
+                Div | Idiv | Lea | Prefetcht0 | Prefetcht1 | Prefetcht2 | Prefetchnta | Prefetchw
+            )
+            && i.segment_prefix() == iced_x86::Register::None
+            && i.is_ip_rel_memory_operand()
+        {
+            let va = i.memory_displacement64();
+            let sz = (i.memory_size().size() as u64).max(1);
+            let end_va = va.saturating_add(sz - 1);
+            if va >= 0x1000 && (va >> 12) == (end_va >> 12) {
+                let page = va >> 12;
+                let needs_align = matches!(
+                    i.mnemonic(),
+                    Movaps
+                        | Movapd
+                        | Movdqa
+                        | Movntps
+                        | Movntpd
+                        | Movntdq
+                        | Movntdqa
+                        | Vmovaps
+                        | Vmovapd
+                        | Vmovdqa
+                        | Vmovntps
+                        | Vmovntpd
+                        | Vmovntdq
+                        | Vmovntdqa
+                );
+                let align_ok = !needs_align
+                    || if sz >= 32 {
+                        (va & 31) == 0
+                    } else {
+                        (va & 15) == 0
+                    };
+                let nat_aligned = sz <= 1 || sz >= 16 || (va & (sz - 1)) == 0;
+                let is_write = i.has_lock_prefix()
+                    || (i.op0_kind() == OpKind::Memory
+                        && !matches!(
+                            i.mnemonic(),
+                            Cmp | Test | Bt | Comiss | Comisd | Ucomiss | Ucomisd
+                        ));
+                if align_ok
+                    && nat_aligned
+                    && rip_has(if is_write { &rip_w_pages } else { &rip_r_pages }, page)
+                {
+                    mf = false;
+                }
+                if t.unsupported != Some(i.ip()) {
+                    rip_add(&mut rip_r_pages, page);
+                    if is_write {
+                        rip_add(&mut rip_w_pages, page);
+                    }
+                    if i.has_lock_prefix() {
+                        lock_rip_page = page;
+                    }
+                }
+            }
+        } else if mf
             && t.leaf_entry_push[k].is_none()
             && !mk.is_string()
             && !mk.is_stack()
@@ -1555,6 +1688,8 @@ pub(crate) fn analyse_v2_into(
                     active_span = 0;
                     active_bound = 0;
                     aligned16 = 0;
+                    rip_r_pages = [0; 4];
+                    rip_w_pages = [0; 4];
                 }
             } else if (meta[k].gpr_write & (1u16 << hex_state::RSP)) != 0
                 || i.is_stack_instruction()
@@ -1581,6 +1716,17 @@ pub(crate) fn analyse_v2_into(
                 active_span = 0;
                 active_bound = 0;
                 aligned16 = 0;
+                if i.has_lock_prefix()
+                    && i.flow_control() == iced_x86::FlowControl::Next
+                    && !i.is_string_instruction()
+                    && lock_rip_page != 0
+                {
+                    rip_r_pages = [lock_rip_page, 0, 0, 0];
+                    rip_w_pages = [lock_rip_page, 0, 0, 0];
+                } else {
+                    rip_r_pages = [0; 4];
+                    rip_w_pages = [0; 4];
+                }
             }
         } else if i.mnemonic() == Push
             && i.op0_kind() != OpKind::Memory
@@ -3089,6 +3235,14 @@ pub(crate) fn analyse_v2_into(
                     } else {
                         ext_live(tgt)
                     }
+                } else if i.mnemonic() == Jmp
+                    && let Some(sw_flags) = t.ro_switch_exit_flags(k)
+                {
+                    if exit_recipes[k].op != hex_state::FlagOp::None {
+                        0
+                    } else {
+                        sw_flags
+                    }
                 } else if matches!(i.mnemonic(), Call | Ret | Jmp)
                     && exit_recipes[k].op != hex_state::FlagOp::None
                 {
@@ -3203,6 +3357,14 @@ pub(crate) fn analyse_v2_into(
                             0
                         } else {
                             ext_live(tgt)
+                        }
+                    } else if i.mnemonic() == Jmp
+                        && let Some(sw_flags) = t.ro_switch_exit_flags(k)
+                    {
+                        if exit_recipes[k].op != hex_state::FlagOp::None {
+                            0
+                        } else {
+                            sw_flags
                         }
                     } else if matches!(i.mnemonic(), Call | Ret | Jmp)
                         && exit_recipes[k].op != hex_state::FlagOp::None

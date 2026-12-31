@@ -204,28 +204,31 @@ fn imm_words(val: u64) -> usize {
 /// 3-4 word 64-bit executable/data addresses within ±16 MiB down to 1-2 instructions.
 #[inline(always)]
 pub(super) fn emit_const_anchor(a: &mut Asm, dst: u32, val: u64, img_anchor: u64) {
-    if img_anchor != 0 && imm_words(val) >= 3 {
+    if img_anchor != 0 {
         let page = val & !0xfff;
         let lo = (val & 0xfff) as u32;
         let pdiff = (page as i64).wrapping_sub(img_anchor as i64);
         if pdiff >= -(4095i64 << 12) && pdiff <= (4095i64 << 12) {
-            if pdiff == 0 {
-                if lo == 0 {
-                    a.mov(dst, IMG_ANCHOR);
+            let anchor_words = if pdiff == 0 || lo == 0 { 1 } else { 2 };
+            if anchor_words < imm_words(val) {
+                if pdiff == 0 {
+                    if lo == 0 {
+                        a.mov(dst, IMG_ANCHOR);
+                    } else {
+                        a.add_imm(dst, IMG_ANCHOR, lo, false, 64, false);
+                    }
+                    return;
+                }
+                if pdiff > 0 {
+                    a.add_imm(dst, IMG_ANCHOR, (pdiff >> 12) as u32, true, 64, false);
                 } else {
-                    a.add_imm(dst, IMG_ANCHOR, lo, false, 64, false);
+                    a.sub_imm(dst, IMG_ANCHOR, ((-pdiff) >> 12) as u32, true, 64, false);
+                }
+                if lo != 0 {
+                    a.add_imm(dst, dst, lo, false, 64, false);
                 }
                 return;
             }
-            if pdiff > 0 {
-                a.add_imm(dst, IMG_ANCHOR, (pdiff >> 12) as u32, true, 64, false);
-            } else {
-                a.sub_imm(dst, IMG_ANCHOR, ((-pdiff) >> 12) as u32, true, 64, false);
-            }
-            if lo != 0 {
-                a.add_imm(dst, dst, lo, false, 64, false);
-            }
-            return;
         }
     }
     a.imm(dst, val);
@@ -363,6 +366,37 @@ pub(super) fn mem_addr(a: &mut Asm, i: &I, access_w: u32, ctx: EmitCtx) -> Addr 
     let force_base = ctx.use_lrcpc && access_w <= 64 && is_ordered_mem(i, ctx);
     if i.is_ip_rel_memory_operand() {
         if seg == Reg::None {
+            // Reuse cached `EaCache::Const(prev)` with zero address instructions when `disp` is
+            // directly reachable via UImm12/SImm9 offset from `EA`!
+            if let EaCache::Const(prev) = ctx.ea {
+                let delta = disp_u64.wrapping_sub(prev) as i64;
+                if !force_base {
+                    if delta == 0 {
+                        return Addr::Base(EA);
+                    }
+                    if delta >= 0
+                        && bytes > 0
+                        && (delta as usize) % bytes == 0
+                        && (delta as usize) / bytes < 4096
+                    {
+                        return Addr::UImm12 {
+                            base: EA,
+                            off: delta as usize,
+                        };
+                    }
+                    if (-256..=255).contains(&delta) {
+                        return Addr::SImm9 {
+                            base: EA,
+                            simm9: delta as i32,
+                        };
+                    }
+                } else if ctx.use_lrcpc2 && (-256..=255).contains(&delta) {
+                    return Addr::SImm9 {
+                        base: EA,
+                        simm9: delta as i32,
+                    };
+                }
+            }
             if let Some((page, lo)) = rip_rel_page_base(disp_u64, access_w, force_base, ctx.img_anchor)
             {
                 if ctx.ea != EaCache::Const(page) {
@@ -666,7 +700,7 @@ pub(super) fn emit_load(a: &mut Asm, dst: u32, addr: Addr, w: u32, ordered: bool
     }
 }
 
-fn emit_load_signed(
+pub(super) fn emit_load_signed(
     a: &mut Asm,
     dst: u32,
     addr: Addr,
@@ -869,7 +903,7 @@ pub(super) fn emit_store_lazy_logic(a: &mut Asm, w: u32, res: u32) {
     a.stp_off(T2, res, 16, lazy_flags::OP_OFF);
 }
 
-fn emit_store_lazy_binop(a: &mut Asm, kind: u64, w: u32, lhs: u32, rhs: u32) {
+pub(super) fn emit_store_lazy_binop(a: &mut Asm, kind: u64, w: u32, lhs: u32, rhs: u32) {
     a.imm(T2, lazy_flags::encode(kind, w));
     a.stur(T2, 16, lazy_flags::OP_OFF, 64);
     a.stp_off(lhs, rhs, 16, lazy_flags::LHS_OFF);
@@ -4076,7 +4110,17 @@ pub(super) fn emit_insn(
     cold_fp_daz: &mut alloc::vec::Vec<ColdFpCvtPd2DqDaz>,
 ) -> Outcome {
     if i.has_lock_prefix() {
-        return emit_lock_lse(a, i, width(i, 0), mask, live_out, need_nzcv, ctx);
+        return emit_lock_lse(
+            a,
+            i,
+            width(i, 0),
+            mask,
+            live_out,
+            need_nzcv,
+            cur_nzcv,
+            cf_known,
+            ctx,
+        );
     }
     let m = i.mnemonic();
     let w = width(i, 0);
@@ -4158,7 +4202,7 @@ pub(super) fn emit_insn(
             if i.op0_kind() == OpKind::Register && i.op1_kind() == OpKind::Register {
                 emit_xchg_reg(a, i, w)
             } else {
-                emit_lock_lse(a, i, w, mask, live_out, need_nzcv, ctx)
+                emit_lock_lse(a, i, w, mask, live_out, need_nzcv, cur_nzcv, cf_known, ctx)
             }
         }
         Adc | Sbb => emit_adc_sbb(a, i, w, mask, cur_nzcv, cf_known, ctx),
@@ -8412,9 +8456,10 @@ fn addr_to_reg(a: &mut Asm, addr: Addr) -> u32 {
     }
 }
 
-/// Direct ARMv8.1 LSE hardware atomics (`LDADDAL`, `LDCLRAL`, `LDSETAL`, `LDEORAL`,
-/// `SWPAL`, `CASAL`) for 32/64-bit `LOCK` ops and `XCHG [mem], reg`.
+/// Direct ARMv8.1 LSE hardware atomics (`LDADDAL{B,H,,}`, `LDCLRAL{B,H,,}`, `LDSETAL{B,H,,}`,
+/// `LDEORAL{B,H,,}`, `SWPAL{B,H,,}`, `CASAL{B,H,,}`) for 8/16/32/64-bit `LOCK` ops and `XCHG [mem], reg`.
 /// Faults on read-only/unmapped/unaligned memory leave all guest registers and flags untouched!
+#[allow(clippy::too_many_arguments)]
 fn emit_lock_lse(
     a: &mut Asm,
     i: &I,
@@ -8422,42 +8467,54 @@ fn emit_lock_lse(
     mask: u32,
     live_out: u32,
     need_nzcv: bool,
+    cur_nzcv: Option<Nzcv>,
+    cf_known: Option<bool>,
     ctx: EmitCtx,
 ) -> Outcome {
-    if !ctx.has_lse || !matches!(w, 32 | 64) {
+    if !ctx.has_lse || !matches!(w, 8 | 16 | 32 | 64) {
         return Outcome::UNHANDLED;
     }
     let m = i.mnemonic();
     let sf = u32::from(w == 64) << 31;
-    let sz = if w == 64 { 0xc000_0000u32 } else { 0x8000_0000u32 };
+    let sz = match w {
+        8 => 0x0000_0000u32,
+        16 => 0x4000_0000u32,
+        32 => 0x8000_0000u32,
+        64 => 0xc000_0000u32,
+        _ => unreachable!(),
+    };
 
     if m == Xchg {
-        let reg = if i.op0_kind() == OpKind::Memory && i.op1_kind() == OpKind::Register {
-            gpr(i.op1_register())
+        let reg_op = if i.op0_kind() == OpKind::Memory && i.op1_kind() == OpKind::Register {
+            i.op1_register()
         } else if i.op0_kind() == OpKind::Register && i.op1_kind() == OpKind::Memory {
-            gpr(i.op0_register())
+            i.op0_register()
         } else {
             return Outcome::UNHANDLED;
         };
         let addr = mem_addr(a, i, w, ctx);
         let rn = addr_to_reg(a, addr);
-        a.emit(sz | 0x38e0_8000 | (reg << 16) | (rn << 5) | T0); // swpal reg, T0, [rn]
-        if w == 64 {
-            a.mov(reg, T0);
+        let val = if w < 32 {
+            read_gpr_zext(a, reg_op, w, T1)
         } else {
-            a.op(0x2a000000, reg, ZR, T0);
-        }
+            gpr(reg_op)
+        };
+        a.emit(sz | 0x38e0_8000 | (val << 16) | (rn << 5) | T0); // swpal{b,h,,} val, T0, [rn]
+        write_gpr(a, reg_op, w, T0);
         return Outcome::keep();
     }
 
     if i.op0_kind() != OpKind::Memory {
         return Outcome::UNHANDLED;
     }
-    if matches!(m, Inc | Dec) && mask != 0 && (live_out & F::CF) != 0 {
+    let flush_incdec = matches!(m, Inc | Dec) && mask != 0 && (live_out & F::CF) != 0;
+    let inline_incdec_cf = flush_incdec && can_inline_incdec_cf(cf_known, cur_nzcv, ctx.lazy_clear);
+    if flush_incdec && !inline_incdec_cf {
         emit_flush_lazy(a);
     }
     let addr = mem_addr(a, i, w, ctx);
     let rn = addr_to_reg(a, addr);
+    let sh = 32u32.saturating_sub(w);
 
     match m {
         Inc | Dec => {
@@ -8467,16 +8524,11 @@ fn emit_lock_lse(
             } else {
                 a.imm(T1, 1);
             }
-            a.emit(sz | 0x38e0_0000 | (T1 << 16) | (rn << 5) | T0); // ldaddal T1, T0, [rn]
-            if need_nzcv {
-                if is_dec {
-                    a.sub_imm(ZR, T0, 1, false, w, true);
-                } else {
-                    a.add_imm(ZR, T0, 1, false, w, true);
-                }
-            }
+            a.emit(sz | 0x38e0_0000 | (T1 << 16) | (rn << 5) | T0); // ldaddal{b,h,,} T1, T0, [rn]
             if mask != 0 {
-                emit_store_lazy_unary(
+                // Emit lazy store BEFORE `need_nzcv` updates NZCV so `inline_incdec_cf` reads
+                // incoming `cur_nzcv` (`emit_store_lazy_incdec` touches only T2/T3, never T0!).
+                emit_store_lazy_incdec(
                     a,
                     if is_dec {
                         lazy_flags::KIND_DEC
@@ -8485,11 +8537,26 @@ fn emit_lock_lse(
                     },
                     w,
                     T0,
+                    inline_incdec_cf,
+                    cf_known,
+                    cur_nzcv,
+                    ctx.lazy_clear,
                 );
             }
             if need_nzcv {
+                if w < 32 {
+                    a.lsl_imm(T3, T0, sh, 32);
+                    a.imm(T2, 1u64 << sh);
+                    a.op(if is_dec { 0x6b00_0000 } else { 0x2b00_0000 }, ZR, T3, T2);
+                } else if is_dec {
+                    a.sub_imm(ZR, T0, 1, false, w, true);
+                } else {
+                    a.add_imm(ZR, T0, 1, false, w, true);
+                }
+            }
+            if need_nzcv {
                 Outcome::set(Nzcv::int(is_dec, true, false))
-            } else if mask != 0 && (live_out & F::CF) != 0 {
+            } else if flush_incdec && !inline_incdec_cf {
                 Outcome::clobber()
             } else {
                 Outcome::keep()
@@ -8498,11 +8565,16 @@ fn emit_lock_lse(
         Add | Sub => {
             let is_sub = m == Sub;
             let rhs = if i.op1_kind() == OpKind::Register {
-                let r = gpr(i.op1_register());
-                a.mov(T1, r);
-                T1
+                if w < 32 {
+                    read_gpr_zext(a, i.op1_register(), w, T1)
+                } else {
+                    let r = gpr(i.op1_register());
+                    a.mov(T1, r);
+                    T1
+                }
             } else if let Ok(v) = i.try_immediate(1) {
-                a.imm(T1, if w == 32 { v as u32 as u64 } else { v });
+                let v = if w == 64 { v } else { v & ((1u64 << w) - 1) };
+                a.imm(T1, v);
                 T1
             } else {
                 return Outcome::UNHANDLED;
@@ -8515,7 +8587,13 @@ fn emit_lock_lse(
             };
             a.emit(sz | 0x38e0_0000 | (delta << 16) | (rn << 5) | T0);
             if need_nzcv {
-                a.op(sf | if is_sub { 0x6b000000 } else { 0x2b000000 }, ZR, T0, rhs);
+                if w < 32 {
+                    a.lsl_imm(T3, T0, sh, 32);
+                    a.lsl_imm(T2, rhs, sh, 32);
+                    a.op(if is_sub { 0x6b00_0000 } else { 0x2b00_0000 }, ZR, T3, T2);
+                } else {
+                    a.op(sf | if is_sub { 0x6b000000 } else { 0x2b000000 }, ZR, T0, rhs);
+                }
             }
             if mask != 0 {
                 emit_store_lazy_binop(
@@ -8537,16 +8615,22 @@ fn emit_lock_lse(
             }
         }
         Xadd if i.op1_kind() == OpKind::Register => {
-            let r = gpr(i.op1_register());
-            a.mov(T1, r);
-            a.emit(sz | 0x38e0_0000 | (T1 << 16) | (rn << 5) | T0);
-            if w == 64 {
-                a.mov(r, T0);
+            let op1_reg = i.op1_register();
+            if w < 32 {
+                read_gpr_zext(a, op1_reg, w, T1);
             } else {
-                a.op(0x2a000000, r, ZR, T0);
+                a.mov(T1, gpr(op1_reg));
             }
+            a.emit(sz | 0x38e0_0000 | (T1 << 16) | (rn << 5) | T0);
+            write_gpr(a, op1_reg, w, T0);
             if need_nzcv {
-                a.op(sf | 0x2b000000, ZR, T0, T1);
+                if w < 32 {
+                    a.lsl_imm(T3, T0, sh, 32);
+                    a.lsl_imm(T2, T1, sh, 32);
+                    a.op(0x2b00_0000, ZR, T3, T2);
+                } else {
+                    a.op(sf | 0x2b000000, ZR, T0, T1);
+                }
             }
             if mask != 0 {
                 emit_store_lazy_binop(a, lazy_flags::KIND_ADD, w, T0, T1);
@@ -8559,29 +8643,59 @@ fn emit_lock_lse(
         }
         Cmpxchg if i.op1_kind() == OpKind::Register => {
             let rax = V2_GPRS[RAX] as u32;
-            let src = gpr(i.op1_register());
-            a.mov(T0, rax);
-            a.mov(T1, rax);
-            a.emit(sz | 0x08e0_fc00 | (T0 << 16) | (rn << 5) | src); // casal T0, src, [rn]
-            a.op(sf | 0x6b000000, ZR, T1, T0);
-            if w == 64 {
-                a.select(rax, rax, T0, EQ);
-            } else {
-                a.op(0x2a000000, T2, ZR, T0);
-                a.select(rax, rax, T2, EQ);
+            if w < 32 {
+                read_gpr_zext(a, Reg::RAX, w, T0);
+                a.op(0x2a00_0000, T1, ZR, T0); // T1 = expected (zero-extended)
+                let src = read_gpr_zext(a, i.op1_register(), w, T2);
+                a.emit(sz | 0x08e0_fc00 | (T0 << 16) | (rn << 5) | src); // casalb/h T0, src, [rn]
+                a.lsl_imm(T3, T1, sh, 32);
+                a.lsl_imm(T2, T0, sh, 32);
+                a.op(0x6b00_0000, ZR, T3, T2); // exact 8/16-bit CMP(expected, actual)
+                a.op(0x1a80_0000 | (EQ << 12), T2, T1, T0);
+                write_gpr(a, Reg::RAX, w, T2);
+                if mask != 0 {
+                    emit_store_lazy_binop(a, lazy_flags::KIND_SUB, w, T1, T0);
+                }
+                return Outcome::set(Nzcv::int(true, false, false));
             }
-            if mask != 0 {
-                emit_store_lazy_binop(a, lazy_flags::KIND_SUB, w, T1, T0);
+            let src = gpr(i.op1_register());
+            if w == 64 {
+                a.mov(T0, rax);
+                if mask != 0 {
+                    a.mov(T1, rax);
+                }
+                a.emit(sz | 0x08e0_fc00 | (T0 << 16) | (rn << 5) | src); // casal x6, src, [rn]
+                a.op(0xeb00_0000, ZR, rax, T0); // cmp x8, x6 (rax untouched by casal!)
+                a.mov(rax, T0); // == expected if EQ, == loaded if NE!
+                if mask != 0 {
+                    emit_store_lazy_binop(a, lazy_flags::KIND_SUB, 64, T1, T0);
+                }
+            } else {
+                a.op(0x2a00_0000, T0, ZR, rax); // mov w6, w8
+                if mask != 0 {
+                    a.op(0x2a00_0000, T1, ZR, rax);
+                }
+                a.emit(sz | 0x08e0_fc00 | (T0 << 16) | (rn << 5) | src); // casal w6, w_src, [rn] (zero-extends x6!)
+                a.op(0x6b00_0000, ZR, rax, T0); // cmp w8, w6
+                a.select(rax, rax, T0, EQ); // preserves upper 32b on EQ, zero-extends on NE!
+                if mask != 0 {
+                    emit_store_lazy_binop(a, lazy_flags::KIND_SUB, 32, T1, T0);
+                }
             }
             Outcome::set(Nzcv::int(true, false, false))
         }
         And | Or | Xor => {
             let rhs = if i.op1_kind() == OpKind::Register {
-                let r = gpr(i.op1_register());
-                a.mov(T1, r);
-                T1
+                if w < 32 {
+                    read_gpr_zext(a, i.op1_register(), w, T1)
+                } else {
+                    let r = gpr(i.op1_register());
+                    a.mov(T1, r);
+                    T1
+                }
             } else if let Ok(v) = i.try_immediate(1) {
-                a.imm(T1, if w == 32 { v as u32 as u64 } else { v });
+                let v = if w == 64 { v } else { v & ((1u64 << w) - 1) };
+                a.imm(T1, v);
                 T1
             } else {
                 return Outcome::UNHANDLED;
@@ -8591,7 +8705,16 @@ fn emit_lock_lse(
                     a.op(sf | 0x2a200000, T2, ZR, rhs);
                     a.emit(sz | 0x38e0_1000 | (T2 << 16) | (rn << 5) | T0);
                     if need_nzcv || mask != 0 {
-                        a.op(sf | if need_nzcv { 0x6a000000 } else { 0x0a000000 }, T2, T0, rhs);
+                        a.op(
+                            sf | if need_nzcv && w >= 32 { 0x6a000000 } else { 0x0a000000 },
+                            T2,
+                            T0,
+                            rhs,
+                        );
+                        if need_nzcv && w < 32 {
+                            a.lsl_imm(T3, T2, sh, 32);
+                            a.op(0x6a00_0000, ZR, T3, T3);
+                        }
                     }
                 }
                 Or => {
@@ -8599,7 +8722,12 @@ fn emit_lock_lse(
                     if need_nzcv || mask != 0 {
                         a.op(sf | 0x2a000000, T2, T0, rhs);
                         if need_nzcv {
-                            a.op(sf | 0x6a000000, ZR, T2, T2);
+                            if w < 32 {
+                                a.lsl_imm(T3, T2, sh, 32);
+                                a.op(0x6a00_0000, ZR, T3, T3);
+                            } else {
+                                a.op(sf | 0x6a000000, ZR, T2, T2);
+                            }
                         }
                     }
                 }
@@ -8608,7 +8736,12 @@ fn emit_lock_lse(
                     if need_nzcv || mask != 0 {
                         a.op(sf | 0x4a000000, T2, T0, rhs);
                         if need_nzcv {
-                            a.op(sf | 0x6a000000, ZR, T2, T2);
+                            if w < 32 {
+                                a.lsl_imm(T3, T2, sh, 32);
+                                a.op(0x6a00_0000, ZR, T3, T3);
+                            } else {
+                                a.op(sf | 0x6a000000, ZR, T2, T2);
+                            }
                         }
                     }
                 }
@@ -8619,6 +8752,37 @@ fn emit_lock_lse(
             }
             if need_nzcv {
                 Outcome::set(Nzcv::int(false, false, false))
+            } else {
+                Outcome::keep()
+            }
+        }
+        Bts | Btr | Btc if matches!(w, 32 | 64) && i.try_immediate(1).is_ok() => {
+            let bit = (i.immediate(1) as u32) & (w - 1);
+            a.imm(T1, 1u64 << bit);
+            let opc = match m {
+                Bts => 0x38e0_3000u32, // ldsetal
+                Btr => 0x38e0_1000u32, // ldclral
+                Btc => 0x38e0_2000u32, // ldeoral
+                _ => unreachable!(),
+            };
+            a.emit(sz | opc | (T1 << 16) | (rn << 5) | T0);
+            if need_nzcv || (mask & F::CF) != 0 {
+                a.bit(T0, T0, bit);
+            }
+            let preserve_other = (live_out & (crate::liveness::ALL & !F::CF)) != 0;
+            if (mask & F::CF) != 0 {
+                emit_bt_cf_update(a, preserve_other);
+            }
+            if need_nzcv {
+                a.op(0xeb00_0000, ZR, ZR, T0); // subs xzr, xzr, T0 -> LO (C==0) iff bit==1!
+                return Outcome::set(Nzcv::int(true, false, true));
+            }
+            if (mask & F::CF) != 0 {
+                if preserve_other {
+                    Outcome::clobber()
+                } else {
+                    Outcome::clobber().with_lazy_cleared()
+                }
             } else {
                 Outcome::keep()
             }

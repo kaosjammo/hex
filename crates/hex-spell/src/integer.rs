@@ -375,7 +375,41 @@ impl Asm {
         }
         if matches!(m, Bt | Bts | Btr | Btc) {
             if i.has_lock_prefix() {
-                return Err(());
+                if !matches!(m, Bts | Btr | Btc)
+                    || !matches!(w, 32 | 64)
+                    || i.op0_kind() != OpKind::Memory
+                    || i.try_immediate(1).is_err()
+                {
+                    return Err(());
+                }
+                let bit = (i.immediate(1) as u32) & (w - 1);
+                self.bits(4, EA, 0, (w / 8).trailing_zeros());
+                self.zero(4);
+                let aligned = self.branch(EQ);
+                self.imm(0, i.ip());
+                self.exit(ExitKind::Unimplemented, i.len() as u64);
+                self.patch(aligned);
+                self.imm(3, 1u64 << bit);
+                let start = self.pos();
+                self.emit(Self::size(w) | 0x085ffc00 | EA << 5); // ldaxr r0, [EA]
+                match m {
+                    Bts => self.or(2, 0, 3),
+                    Btr => self.op(0x8a200000, 2, 0, 3),
+                    Btc => self.xor(2, 0, 3),
+                    _ => unreachable!(),
+                }
+                self.emit(Self::size(w) | 0x0800fc00 | 4 << 16 | EA << 5 | 2); // stlxr w4, r2, [EA]
+                self.zero(4);
+                self.back(NE, start);
+                self.emit(DMB);
+                if !self.skip_flags {
+                    self.and(4, 0, 3);
+                    self.zero(4);
+                    self.set(5, NE);
+                    self.insert(9, 5, 0, 1);
+                    self.write_flags(9);
+                }
+                return Ok(());
             }
             self.read(i, 1, 1, w)?;
             if i.op0_kind() == OpKind::Memory && i.op1_kind() == OpKind::Register {

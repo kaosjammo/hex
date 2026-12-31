@@ -3922,3 +3922,506 @@ fn v2_wave9_review_regression_guards() {
         b_pure.code
     );
 }
+
+#[test]
+fn v2_wave10_atomics_switches_and_escape() {
+    let mut mt_cfg = CharmConfig::default();
+    mt_cfg.dead_flags = true;
+    mt_cfg.reg_pinning = true;
+    mt_cfg.trace_fusion = true;
+    mt_cfg.has_lrcpc = true;
+    mt_cfg.has_lse = true;
+    mt_cfg.single_thread = false;
+    mt_cfg.escape_tso = true;
+    mt_cfg.max_trace_blocks = 12;
+    mt_cfg.max_trace_insns = 96;
+    mt_cfg.img_anchor = 0x140a0_0000;
+
+    let mut st_cfg = mt_cfg;
+    st_cfg.single_thread = true;
+
+    let mut no_lse_cfg = mt_cfg;
+    no_lse_cfg.has_lse = false;
+
+    let compile_with = |cfg: CharmConfig, base: u64, code: &[u8], ro: bool| {
+        v2::compile_trace_dedup(
+            base,
+            cfg,
+            true,
+            |va, out| {
+                if va >= base && va < base + code.len() as u64 {
+                    let off = (va - base) as usize;
+                    let n = (code.len() - off).min(out.len());
+                    out[..n].copy_from_slice(&code[off..off + n]);
+                    n
+                } else {
+                    0
+                }
+            },
+            |_| false,
+            move |_| ro,
+            |_| false,
+            |_| false,
+        )
+    };
+
+    // 1. `LOCK INC` inline `OVR_CF_ONLY` (eliminates `BLR hex_v2_flush_flags`) + tight 64/32-bit
+    // `LOCK CMPXCHG` + 8/16-bit LSE (`casalb`/`swpalb`/`ldaddalh`/`ldaddalb`) + `has_lse=false` fallback
+    // + 32/64-bit `LOCK BTS/BTR/BTC [mem], imm8`.
+    // 1a. `cmp edx, ecx; je ext; lock inc qword [rdi]; jne ext; ret` (cur_nzcv live at LOCK INC,
+    //     external `jne` requires live CF preserved via inline `OVR_CF_ONLY`!):
+    let lock_inc_cf = [
+        0x39, 0xca, // cmp edx, ecx (sets cur_nzcv via je!)
+        0x0f, 0x84, 0xf8, 0x4f, 0x00, 0x00, // je 0x140009000
+        0xf0, 0x48, 0xff, 0x07, // lock inc qword [rdi]
+        0x0f, 0x85, 0xec, 0x4f, 0x00, 0x00, // jne 0x140009000
+        0xc3,
+    ];
+    let b_linc = compile_with(mt_cfg, 0x14000_4000, &lock_inc_cf, false);
+    assert!(
+        b_linc.code.iter().any(|&w| (w & 0xffff_ffff) == 0xf8e7_0346), // ldaddal x7, x6, [x26]
+        "LOCK INC qword [rdi] must emit ldaddal x7, x6, [x26], got {:08x?}",
+        b_linc.code
+    );
+    assert!(
+        !b_linc.code[..b_linc.cold_offset / 4].contains(&0xd63f_0140), // blr x10 (hex_v2_flush_flags)
+        "LOCK INC with live cur_nzcv CF must inline OVR_CF_ONLY without BLR hex_v2_flush_flags, got {:08x?}",
+        b_linc.code
+    );
+    assert!(
+        b_linc.code.contains(&0xf2f8_0009), // movk x9, #0xc000, lsl #48 (OVR_CF_ONLY)
+        "LOCK INC inline OVR_CF_ONLY must set bits [63:62] in lazy_op, got {:08x?}",
+        b_linc.code
+    );
+
+    // 1b. 64-bit `LOCK CMPXCHG [rdi], rcx` with dead flags (followed by `jne +0; xor eax, eax; ret`):
+    let cmpx64 = [
+        0xf0, 0x48, 0x0f, 0xb1, 0x0f, // lock cmpxchg [rdi], rcx
+        0x75, 0x00, // jne +0 (consumes NZCV only -> mask == 0!)
+        0x31, 0xc0, // xor eax, eax
+        0xc3,
+    ];
+    let b_cx64 = compile_with(mt_cfg, 0x14000_4000, &cmpx64, false);
+    assert!(
+        b_cx64.code.contains(&0xc8e6_ff40), // casal x6, x0, [x26]
+        "64-bit LOCK CMPXCHG must emit casal x6, x0, [x26], got {:08x?}",
+        b_cx64.code
+    );
+    assert!(
+        !b_cx64.code.contains(&0xaa08_03e7), // mov x7, x8 (unnecessary when mask == 0)
+        "64-bit LOCK CMPXCHG with mask == 0 must omit `mov x7, x8`, got {:08x?}",
+        b_cx64.code
+    );
+    assert!(
+        b_cx64.code.contains(&0xaa06_03e8), // mov x8, x6 (replaces csel!)
+        "64-bit LOCK CMPXCHG must emit `mov x8, x6` instead of csel, got {:08x?}",
+        b_cx64.code
+    );
+
+    // 1c. 32-bit `LOCK CMPXCHG [rdi], ecx` with dead flags: no `mov w7, w8` and no `mov w9, w6`:
+    let cmpx32 = [
+        0xf0, 0x0f, 0xb1, 0x0f, // lock cmpxchg [rdi], ecx
+        0x75, 0x00, // jne +0
+        0x31, 0xc0, // xor eax, eax
+        0xc3,
+    ];
+    let b_cx32 = compile_with(mt_cfg, 0x14000_4000, &cmpx32, false);
+    assert!(
+        b_cx32.code.contains(&0x88e6_ff40), // casal w6, w0, [x26]
+        "32-bit LOCK CMPXCHG must emit casal w6, w0, [x26], got {:08x?}",
+        b_cx32.code
+    );
+    assert!(
+        !b_cx32.code.contains(&0x2a08_03e7) && !b_cx32.code.contains(&0x2a06_03e9),
+        "32-bit LOCK CMPXCHG with mask == 0 must omit `mov w7, w8` and `mov w9, w6`, got {:08x?}",
+        b_cx32.code
+    );
+
+    // 1d. 8-bit & 16-bit LSE atomics (`casalb`, `swpalb`, `ldaddalh`, `ldaddalb`) + `has_lse=false` fallback!
+    let lse_8_16 = [
+        0xf0, 0x0f, 0xb0, 0x0f, // lock cmpxchg byte [rdi], cl
+        0x86, 0x07, // xchg byte [rdi], al
+        0xf0, 0x66, 0x0f, 0xc1, 0x0f, // lock xadd word [rdi], cx
+        0xf0, 0xfe, 0x07, // lock inc byte [rdi]
+        0x31, 0xc0, // xor eax, eax
+        0xc3,
+    ];
+    let b_lse8 = compile_with(mt_cfg, 0x14000_4000, &lse_8_16, false);
+    assert!(
+        b_lse8.code.iter().any(|&w| (w & 0xfffe_03e0) == 0x08e6_0340), // casalb w6, w*, [x26]
+        "8-bit LOCK CMPXCHG with has_lse=true must emit casalb, got {:08x?}",
+        b_lse8.code
+    );
+    assert!(
+        b_lse8.code.iter().any(|&w| (w & 0xffe0_ffff) == 0x38e0_8346), // swpalb w*, w6, [x26]
+        "8-bit XCHG [mem], reg with has_lse=true must emit swpalb, got {:08x?}",
+        b_lse8.code
+    );
+    assert!(
+        b_lse8.code.contains(&0x78e7_0346), // ldaddalh w7, w6, [x26]
+        "16-bit LOCK XADD with has_lse=true must emit ldaddalh, got {:08x?}",
+        b_lse8.code
+    );
+    assert!(
+        b_lse8.code.contains(&0x38e7_0346), // ldaddalb w7, w6, [x26]
+        "8-bit LOCK INC with has_lse=true must emit ldaddalb, got {:08x?}",
+        b_lse8.code
+    );
+    // `has_lse=false` MUST NOT emit any LSE `casal*`/`ldaddal*`/`swpal*` instructions (must use LL/SC):
+    let b_nolse8 = compile_with(no_lse_cfg, 0x14000_4000, &lse_8_16, false);
+    assert!(
+        !b_nolse8.code.iter().any(|&w| (w & 0x3fa0_7c00) == 0x08a0_7c00
+            || (w & 0x3f20_0c00) == 0x3820_0000),
+        "has_lse=false must NOT emit LSE instructions, got {:08x?}",
+        b_nolse8.code
+    );
+    assert!(
+        b_nolse8.code.iter().any(|&w| (w & 0x3fff_fc00) == 0x085f_fc00), // ldaxrb/h/w/x
+        "has_lse=false must fall back to LL/SC ldaxr*, got {:08x?}",
+        b_nolse8.code
+    );
+
+    // 1e. 32/64-bit `LOCK BTS/BTR/BTC [rdi], imm8` -> `ldsetal`/`ldclral`/`ldeoral` + `ubfx` + `subs`:
+    let lock_bt = [
+        0xf0, 0x0f, 0xba, 0x2f, 0x03, // lock bts dword [rdi], 3
+        0x72, 0x00, // jc +0
+        0xf0, 0x48, 0x0f, 0xba, 0x37, 0x05, // lock btr qword [rdi], 5
+        0x72, 0x00, // jc +0
+        0xf0, 0x0f, 0xba, 0x3f, 0x01, // lock btc dword [rdi], 1
+        0x72, 0x00, // jc +0
+        0x31, 0xc0, // xor eax, eax
+        0xc3,
+    ];
+    let b_lbt = compile_with(mt_cfg, 0x14000_4000, &lock_bt, false);
+    assert!(
+        b_lbt.code.contains(&0xb8e7_3346) // ldsetal w7, w6, [x26]
+            && b_lbt.code.contains(&0xf8e7_1346) // ldclral x7, x6, [x26]
+            && b_lbt.code.contains(&0xb8e7_2346), // ldeoral w7, w6, [x26]
+        "LOCK BTS/BTR/BTC must emit ldsetal/ldclral/ldeoral, got {:08x?}",
+        b_lbt.code
+    );
+    let b_lbt_nolse = compile_with(no_lse_cfg, 0x14000_4000, &lock_bt, false);
+    assert!(
+        !b_lbt_nolse.code.contains(&0xb8e7_3346)
+            && !b_lbt_nolse.code.contains(&0xf8e7_1346)
+            && !b_lbt_nolse.code.contains(&0xb8e7_2346),
+        "has_lse=false must NOT emit ldsetal/ldclral/ldeoral, got {:08x?}",
+        b_lbt_nolse.code
+    );
+
+    // 2. Multi-byte `NOP` (`0F 1F`) non-faulting + RIP-relative same-page proof + Loop-Invariant `EA`
+    // backedge reuse (`mt_lock_worker` exact loop pattern) + negative controls!
+    let lock_worker = [
+        0x81, 0xfb, 0x64, 0x00, 0x00, 0x00, // 0x4000: cmp ebx, 100
+        0x74, 0x29, // 0x4006: je 0x4031 (exit)
+        0xf0, 0x48, 0xff, 0x05, 0xf0, 0x0f, 0x00, 0x00, // 0x4008: lock inc qword [0x140005000]
+        0x66, 0x0f, 0x1f, 0x44, 0x00, 0x00, // 0x4010: nop word ptr [rax+rax*1+0]
+        0x48, 0x8b, 0x05, 0xeb, 0x0f, 0x00, 0x00, // 0x4016: mov rax, [0x140005008] (same 4KiB page!)
+        0x48, 0x8d, 0x48, 0x01, // 0x401d: lea rcx, [rax+1]
+        0xf0, 0x48, 0x0f, 0xb1, 0x0d, 0xde, 0x0f, 0x00, 0x00, // 0x4021: lock cmpxchg [0x140005008], rcx
+        0x75, 0xea, // 0x402a: jne 0x4016 (CAS retry loop!)
+        0x83, 0xc3, 0x01, // 0x402c: add ebx, 1
+        0xeb, 0xcf, // 0x402f: jmp 0x4000
+        0x31, 0xc0, // 0x4031: xor eax, eax
+        0xc3, // 0x4033: ret
+    ];
+    let b_lw = compile_with(mt_cfg, 0x14000_4000, &lock_worker, false);
+    let lw_hot = &b_lw.code[..b_lw.cold_offset / 4];
+    assert!(
+        !lw_hot.contains(&0xd63f_0140) && !lw_hot.contains(&0xf818_0209),
+        "mt_lock_worker hot loop must have ZERO BLR hex_v2_flush_flags and ZERO lazy-flag stores, got {:08x?}",
+        lw_hot
+    );
+    // Verify Loop-Invariant `EA` backedge reuse: `b.ne` must jump directly to `ldapr x8, [x12]`
+    // (`0xf8bf_c188`), skipping `sub/add x12`!
+    let bne_pos = lw_hot
+        .iter()
+        .position(|&w| (w & 0xff00_001f) == 0x5400_0001 && ((w as i32) << 8 >> 13) < 0)
+        .expect("backedge b.ne in CAS spin loop");
+    let bne_rel = ((lw_hot[bne_pos] as i32) << 8) >> 13;
+    let bne_tgt = (bne_pos as isize + bne_rel as isize) as usize;
+    assert_eq!(
+        lw_hot[bne_tgt], 0xf8bf_c188,
+        "CAS retry b.ne must jump directly to `ldapr x8, [x12]` (skipping x12 materialization), landed on {:08x} in {:08x?}",
+        lw_hot[bne_tgt], lw_hot
+    );
+
+    // 2b. Negative control: unaligned RIP-relative access (`0x140005003`, sz=8) & cross-4KiB-page
+    // (`0x140005ffc`, sz=8) MUST NOT be marked non-faulting (must keep flag recipe or lazy store)!
+    let rip_unaligned = [
+        0x48, 0x8b, 0x05, 0xf9, 0x0f, 0x00, 0x00, // 0x4000: mov rax, [0x140005000] (proves page 0x140005)
+        0x39, 0xca, // 0x4007: cmp edx, ecx
+        0x48, 0x8b, 0x05, 0xf1, 0x0f, 0x00, 0x00, // 0x4009: mov rax, [0x140005001] (UNALIGNED!)
+        0x31, 0xc0, // xor eax, eax
+        0xc3,
+    ];
+    let b_rip_u = compile_with(mt_cfg, 0x14000_4000, &rip_unaligned, false);
+    assert!(
+        !b_rip_u.flag_recipes.is_empty() || b_rip_u.code.contains(&0xf818_0209),
+        "unaligned RIP-relative load MUST stay faulting and preserve cmp flags, got {:08x?}",
+        b_rip_u.code
+    );
+    let rip_cross_page = [
+        0x48, 0x8b, 0x05, 0xf9, 0x0f, 0x00, 0x00, // 0x4000: mov rax, [0x140005000] (proves page 0x140005)
+        0x39, 0xca, // 0x4007: cmp edx, ecx
+        0x48, 0x8b, 0x05, 0xec, 0x1f, 0x00, 0x00, // 0x4009: mov rax, [0x140005ffc] (crosses 4KiB page!)
+        0x31, 0xc0, // xor eax, eax
+        0xc3,
+    ];
+    let b_rip_cp = compile_with(mt_cfg, 0x14000_4000, &rip_cross_page, false);
+    assert!(
+        !b_rip_cp.flag_recipes.is_empty() || b_rip_cp.code.contains(&0xf818_0209),
+        "cross-4KiB-page RIP-relative load MUST stay faulting, got {:08x?}",
+        b_rip_cp.code
+    );
+
+    // 3. Verified Read-Only Jump-Table Switch Dispatch (`RoSwitchTable`):
+    // 3a. Positive (MSVC pattern: `cmp r8d, 3; ja default; lea rcx, [rip+base]; movsxd r9, r8d;
+    //     mov r10d, [rcx+r9*4+0x40]; add r10, rcx; jmp r10`), with RO table at `base + 0x40`!
+    let sw_base = 0x14000_4000u64;
+    let mut msvc_sw = alloc::vec![0x90u8; 0x100];
+    let msvc_code = [
+        0x41, 0x83, 0xf8, 0x03, // 0x4000: cmp r8d, 3
+        0x77, 0x24, // 0x4004: ja 0x402a (default)
+        0x48, 0x8d, 0x0d, 0xf3, 0xff, 0xff, 0xff, // 0x4006: lea rcx, [0x140004000]
+        0x4d, 0x63, 0xc8, // 0x400d: movsxd r9, r8d
+        0x46, 0x8b, 0x54, 0x89, 0x40, // 0x4010: mov r10d, [rcx+r9*4+0x40]
+        0x49, 0x01, 0xca, // 0x4015: add r10, rcx
+        0x41, 0xff, 0xe2, // 0x4018: jmp r10
+    ];
+    msvc_sw[..msvc_code.len()].copy_from_slice(&msvc_code);
+    // Default block at +0x2a (`xor eax, eax; ret`):
+    msvc_sw[0x2a..0x2d].copy_from_slice(&[0x31, 0xc0, 0xc3]);
+    // 4-entry RO jump table at +0x40 pointing to cases at +0x60, +0x70, +0x80, +0x90:
+    for (ci, off) in [0x60u32, 0x70, 0x80, 0x90].iter().enumerate() {
+        msvc_sw[0x40 + ci * 4..0x44 + ci * 4].copy_from_slice(&off.to_le_bytes());
+        // Each case starts with `xor eax, eax; ret` (kills all flags -> exit_flags == 0!):
+        msvc_sw[*off as usize..*off as usize + 3].copy_from_slice(&[0x31, 0xc0, 0xc3]);
+    }
+    let b_sw_msvc = compile_with(mt_cfg, sw_base, &msvc_sw, true);
+    let sw_hot = &b_sw_msvc.code[..b_sw_msvc.cold_offset / 4];
+    assert!(
+        sw_hot.contains(&0x1000_006c) && sw_hot.contains(&0xd61f_0180),
+        "RO MSVC switch must emit `adr x12, .+12` + `br x12`, got {:08x?}",
+        sw_hot
+    );
+    assert!(
+        !sw_hot.contains(&0xf818_0209),
+        "RO MSVC switch where all cases kill flags must emit ZERO lazy-flag stores, got {:08x?}",
+        sw_hot
+    );
+    assert!(
+        b_sw_msvc
+            .guest_ranges
+            .iter()
+            .any(|&(va, len)| va == sw_base + 0x40 && len == 16),
+        "RO switch must record jump table in guest_ranges for SMC protection, got {:x?}",
+        b_sw_msvc.guest_ranges
+    );
+    for target in [0x60u64, 0x70, 0x80, 0x90] {
+        assert!(
+            b_sw_msvc
+                .link_sites
+                .iter()
+                .any(|ls| ls.target_rip == sw_base + target && !ls.is_call),
+            "RO switch must create LinkSite for target {:#x}, got {:x?}",
+            sw_base + target,
+            b_sw_msvc.link_sites
+        );
+    }
+    assert!(
+        !b_sw_msvc
+            .alt_entries
+            .iter()
+            .any(|&(ip, _, _)| ip > sw_base && ip <= sw_base + 0x18),
+        "RO switch must suppress alt_entries inside (anchor..=jmp), got {:x?}",
+        b_sw_msvc.alt_entries
+    );
+
+    // 3b. Positive (Clang pattern: `and r8d, 3; lea r9, [rip+base]; movsxd r8, [r9+r8*4+0x2000];
+    //     add r8, r9; jmp r8`) — exercises `dst_reg == idx_reg` AND large displacement (`0x2000`)
+    //     proving `mem_addr` runs BEFORE saving `w_idx` into `w7` (`T1`)!
+    let mut clang_sw = alloc::vec![0x90u8; 0x2080];
+    let clang_code = [
+        0x41, 0x83, 0xe0, 0x03, // 0x4000: and r8d, 3
+        0x4c, 0x8d, 0x0d, 0xf5, 0xff, 0xff, 0xff, // 0x4004: lea r9, [0x140004000]
+        0x4f, 0x63, 0x84, 0x81, 0x00, 0x20, 0x00, 0x00, // 0x400b: movsxd r8, [r9+r8*4+0x2000]
+        0x4d, 0x01, 0xc8, // 0x4013: add r8, r9
+        0x41, 0xff, 0xe0, // 0x4016: jmp r8
+    ];
+    clang_sw[..clang_code.len()].copy_from_slice(&clang_code);
+    for (ci, off) in [0x40i32, 0x50, 0x60, 0x70].iter().enumerate() {
+        clang_sw[0x2000 + ci * 4..0x2004 + ci * 4].copy_from_slice(&off.to_le_bytes());
+        clang_sw[*off as usize..*off as usize + 3].copy_from_slice(&[0x31, 0xc0, 0xc3]);
+    }
+    let b_sw_clang = compile_with(mt_cfg, sw_base, &clang_sw, true);
+    let cl_hot = &b_sw_clang.code[..b_sw_clang.cold_offset / 4];
+    let mov_w7_pos = cl_hot
+        .iter()
+        .position(|&w| w == 0x2a02_03e7) // mov w7, w2 (R8 -> x2)
+        .expect("dst==idx switch must save w_idx in w7");
+    let ldrsw_pos = cl_hot
+        .iter()
+        .position(|&w| (w & 0xffc0_001f) == 0xb980_0002 || (w & 0xffe0_0c1f) == 0xb880_0002 || (w & 0xffe0_0c1f) == 0xb8a0_0802)
+        .expect("ldrsw x2, [...] in Clang switch");
+    assert!(
+        mov_w7_pos + 1 == ldrsw_pos,
+        "mov w7, w2 must be emitted AFTER large-disp mem_addr and right BEFORE ldrsw, got {:08x?}",
+        cl_hot
+    );
+    assert!(
+        cl_hot.contains(&0x8b27_498c) && cl_hot.contains(&0x1000_006c),
+        "dst==idx Clang switch must dispatch via `add x12, x12, w7, uxtw #2`, got {:08x?}",
+        cl_hot
+    );
+
+    // 3c. Negative controls for `RoSwitchTable`: non-RO memory AND `n_cases > 32` MUST NOT emit `adr x12, .+12`!
+    let b_sw_nonro = compile_with(mt_cfg, sw_base, &msvc_sw, false);
+    assert!(
+        !b_sw_nonro.code.contains(&0x1000_006c),
+        "non-RO jump table must NOT use RoSwitchTable dispatch, got {:08x?}",
+        b_sw_nonro.code
+    );
+    let mut big_sw = msvc_sw.clone();
+    big_sw[3] = 40; // `cmp r8d, 40` -> 41 cases (> 32)
+    let b_sw_big = compile_with(mt_cfg, sw_base, &big_sw, true);
+    assert!(
+        !b_sw_big.code.contains(&0x1000_006c),
+        "n_cases > 32 must NOT use RoSwitchTable dispatch, got {:08x?}",
+        b_sw_big.code
+    );
+
+    // 4. `rsp_pub_escaped` (thread-publication escape) positive & negative controls:
+    // 4a. Positive: `lea rdx, [rsp+0x20]; movdqu [rsp+0x20], xmm0; call ext; mov [rsp+0x20], eax; ret`
+    //     Pre-call `movdqu [rsp+0x20], xmm0` has NO `dmb ishst` (`0xd503_3abf`), while post-call
+    //     `mov [rsp+0x20], eax` MUST emit `stlr` (because `rdx` crossed `call`)!
+    let pub_ok = [
+        0x48, 0x8d, 0x54, 0x24, 0x20, // lea rdx, [rsp+0x20]
+        0xf3, 0x0f, 0x7f, 0x44, 0x24, 0x20, // movdqu [rsp+0x20], xmm0 (still thread-private!)
+        0xe8, 0x00, 0x10, 0x00, 0x00, // call +0x1000 (publishes rdx!)
+        0x89, 0x44, 0x24, 0x20, // mov [rsp+0x20], eax (post-call -> MUST use STLR!)
+        0xc3,
+    ];
+    let b_pub_ok = compile_with(mt_cfg, 0x14000_4000, &pub_ok, false);
+    let pub_hot = &b_pub_ok.code[..b_pub_ok.cold_offset / 4];
+    assert!(
+        !pub_hot.contains(&0xd503_3abf), // DMB ISHST
+        "pre-call movdqu [rsp+0x20] after lea rdx, [rsp+0x20] must omit DMB ISHST, got {:08x?}",
+        pub_hot
+    );
+    assert!(
+        pub_hot.iter().any(|&w| (w & 0x3fff_fc00) == 0x089f_fc00), // stlr
+        "post-call mov [rsp+0x20], eax must emit STLR after rdx crossed call, got {:08x?}",
+        pub_hot
+    );
+
+    // 4b. Negative controls: storing `rdx` to memory, `push rdx`, `movq xmm0, rdx`, and partial
+    // `mov dl, 0; call ext` MUST all mark subsequent `[rsp+0x20]` writes as `STLR`!
+    let pub_neg_cases: [(&str, &[u8]); 4] = [
+        (
+            "store alias to [rdi]",
+            &[
+                0x48, 0x8d, 0x54, 0x24, 0x20, // lea rdx, [rsp+0x20]
+                0x48, 0x89, 0x17, // mov [rdi], rdx
+                0x89, 0x44, 0x24, 0x20, // mov [rsp+0x20], eax
+                0xc3,
+            ],
+        ),
+        (
+            "push alias",
+            &[
+                0x48, 0x8d, 0x54, 0x24, 0x20, // lea rdx, [rsp+0x20]
+                0x52, // push rdx
+                0x89, 0x44, 0x24, 0x28, // mov [rsp+0x28], eax
+                0xc3,
+            ],
+        ),
+        (
+            "smuggle alias into XMM",
+            &[
+                0x48, 0x8d, 0x54, 0x24, 0x20, // lea rdx, [rsp+0x20]
+                0x66, 0x48, 0x0f, 0x6e, 0xc2, // movq xmm0, rdx
+                0x89, 0x44, 0x24, 0x20, // mov [rsp+0x20], eax
+                0xc3,
+            ],
+        ),
+        (
+            "partial-reg write must not clear alias before call",
+            &[
+                0x48, 0x8d, 0x54, 0x24, 0x20, // lea rdx, [rsp+0x20]
+                0xb2, 0x00, // mov dl, 0 (upper 56 bits still hold stack ptr!)
+                0xe8, 0x00, 0x10, 0x00, 0x00, // call +0x1000
+                0x89, 0x44, 0x24, 0x20, // mov [rsp+0x20], eax
+                0xc3,
+            ],
+        ),
+    ];
+    for (name, bytes) in pub_neg_cases {
+        let b = compile_with(mt_cfg, 0x14000_4000, bytes, false);
+        let hot = &b.code[..b.cold_offset / 4];
+        assert!(
+            hot.iter().any(|&w| (w & 0x3fff_fc00) == 0x089f_fc00),
+            "rsp_pub_escaped negative case '{name}' MUST emit STLR for [rsp+disp], got {:08x?}",
+            hot
+        );
+    }
+
+    // 4c. Intra-thread alias safety in `MemValCache` MUST still use strict `rsp_escaped`:
+    // `mov [rsp+0x10], eax; lea rcx, [rsp+0x10]; mov [rcx], ebx; add edx, [rsp+0x10]; ret`
+    // MUST reload `[rsp+0x10]` instead of forwarding stale `eax`!
+    let mem_alias = [
+        0x89, 0x44, 0x24, 0x10, // mov [rsp+0x10], eax
+        0x48, 0x8d, 0x4c, 0x24, 0x10, // lea rcx, [rsp+0x10]
+        0x89, 0x19, // mov [rcx], ebx
+        0x03, 0x54, 0x24, 0x10, // add edx, [rsp+0x10]
+        0x31, 0xc0, // xor eax, eax
+        0xc3,
+    ];
+    let b_ma = compile_with(st_cfg, 0x14000_4000, &mem_alias, false);
+    assert!(
+        b_ma.code.iter().any(|&w| (w & 0xffff_ffe0) == 0xb940_11e0), // ldr w*, [x15, #0x10]
+        "MemValCache must keep strict rsp_escaped and reload [rsp+0x10] after [rcx] write, got {:08x?}",
+        b_ma.code
+    );
+
+    // 5. `emit_const_anchor` 1-word page-aligned + `EaCache::Const` delta reuse + low-8/16-bit `zext`:
+    // 5a. `lea r14, [0x140000000]` with `img_anchor = 0x140a00000` -> 1-word `sub x21, x11, #2560, lsl #12`!
+    let lea_base = [
+        0x4c, 0x8d, 0x35, 0xf9, 0xbf, 0xff, 0xff, // 0x140004000: lea r14, [0x140000000]
+        0xc3,
+    ];
+    let b_lea = compile_with(st_cfg, 0x14000_4000, &lea_base, false);
+    assert!(
+        b_lea.code.contains(&0xd168_0175), // sub x21, x11, #0xa00, lsl #12
+        "page-aligned `lea r14, [0x140000000]` must emit 1-word `sub x21, x11, #0xa00, lsl #12`, got {:08x?}",
+        b_lea.code
+    );
+    // 5b. `EaCache::Const` delta reuse: consecutive RIP-relative loads 4 bytes apart reuse `x12`!
+    let rip_pair = [
+        0x8b, 0x0d, 0xfa, 0x0f, 0x00, 0x00, // 0x140004000: mov ecx, [0x140005000]
+        0x8b, 0x15, 0xf8, 0x0f, 0x00, 0x00, // 0x140004006: mov edx, [0x140005004]
+        0xc3,
+    ];
+    let b_rp = compile_with(st_cfg, 0x14000_4000, &rip_pair, false);
+    assert!(
+        b_rp.code.contains(&0xb940_0581), // ldr w1, [x12, #4]
+        "consecutive RIP-relative loads must reuse EaCache::Const (`ldr w1, [x12, #4]`), got {:08x?}",
+        b_rp.code
+    );
+    // 5c. Low-8-bit `zext` preservation across `inc r8b`:
+    // `movzx r8d, byte [rcx]; inc r8b; cmp r8b, dl; jb +0; xor eax, eax; ret`
+    let zext8 = [
+        0x44, 0x0f, 0xb6, 0x01, // movzx r8d, byte [rcx]
+        0x41, 0xfe, 0xc0, // inc r8b (preserves zext[R8] == 8!)
+        0x41, 0x38, 0xd0, // cmp r8b, dl (no `ubfx x6, x2, #0, #8`!)
+        0x72, 0x00, // jb +0
+        0x31, 0xc0, // xor eax, eax
+        0xc3,
+    ];
+    let b_z8 = compile_with(st_cfg, 0x14000_4000, &zext8, false);
+    assert!(
+        !b_z8.code.contains(&0xd340_1c46), // ubfx x6, x2, #0, #8
+        "low-8-bit `inc r8b` after `movzx` must preserve zext[R8]=8 and omit `ubfx x6, x2, #0, #8`, got {:08x?}",
+        b_z8.code
+    );
+}
