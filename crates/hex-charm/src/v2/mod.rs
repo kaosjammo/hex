@@ -6499,9 +6499,7 @@ pub fn compile_trace_into_scratch(
                 xmm_hi64_zero = hi64_zero_in.get(k).copied().unwrap_or(0);
                 xmm_hi96_zero = hi96_zero_in.get(k).copied().unwrap_or(0);
                 xmm_alias = [0xffu8; 16];
-                if !(t.insns[k - 1].mnemonic() == Call && t.insns[k].ip() == t.insns[k - 1].next_ip()) {
-                    ras_checked = ras_checked_in.get(k).copied().unwrap_or(false);
-                }
+                ras_checked = ras_checked_in.get(k).copied().unwrap_or(false);
             }
         }
         let prev_t0_mem = t0_mem.take();

@@ -3849,4 +3849,76 @@ fn v2_wave9_review_regression_guards() {
         "10-hop unguarded path must reach call_2 and keep 2 RAS guards, got {:08x?}",
         &b_ras10.code[..b_ras10.cold_offset / 4]
     );
+
+    // Final Review Fix #1: `ADC`/`SBB` with live flags falls back to hex-spell plain `LDR`+`DMB`
+    // and must NOT populate `proven_mod16` for a following MT `LDAPR` (`add eax, [rdi]`)!
+    // adc eax, [rdi]; jc +0; cmp edx, ecx; cmovl edx, ecx; add eax, [rdi]; xor eax, eax; ret
+    let adc_add = [
+        0x13, 0x07, // adc eax, [rdi] (falls back to hex-spell when CF is live!)
+        0x72, 0x00, // jc +0 (makes ADC's CF live -> mask != 0!)
+        0x39, 0xca, // cmp edx, ecx
+        0x0f, 0x4c, 0xd1, // cmovl edx, ecx
+        0x03, 0x07, // add eax, [rdi] (MT LDAPR w -> CAN alignment-fault!)
+        0x31, 0xc0, // xor eax, eax
+        0xc3,
+    ];
+    let b_adc = compile_with(mt_cfg, 0x4000, &adc_add);
+    assert!(
+        !b_adc.flag_recipes.is_empty() || b_adc.code.contains(&0xf818_0209),
+        "`adc eax, [rdi]` with live flags must NOT populate proven_mod16 for following MT `add`, got {:08x?}",
+        b_adc.code
+    );
+
+    // Final Review Fix #2: Multi-predecessor join immediately after `call_1` must load
+    // `ras_checked_in[k]` unconditionally so unguarded jumps to `call_2` keep their RAS guard!
+    let ras_post_call_join = [
+        0x85, 0xc0, // 0x4000: test eax, eax
+        0x74, 0x09, // 0x4002: je 0x400d (unguarded path #1 to call_2!)
+        0x85, 0xc9, // 0x4004: test ecx, ecx
+        0x74, 0x05, // 0x4006: je 0x400d (unguarded path #2 to call_2!)
+        0xe8, 0xf3, 0x0f, 0x00, 0x00, // 0x4008: call 0x5000 (call_1 right before call_2!)
+        0xe8, 0xee, 0x10, 0x00, 0x00, // 0x400d: call 0x5100 (call_2: multi-pred join!)
+        0xc3,
+    ];
+    let b_ras_join2 = compile_with(mt_cfg, 0x4000, &ras_post_call_join);
+    let ras_chks_join2 = b_ras_join2.code[..b_ras_join2.cold_offset / 4]
+        .iter()
+        .filter(|&&w| w == 0x9100_03e9)
+        .count();
+    assert_eq!(
+        ras_chks_join2, 2,
+        "multi-pred join immediately after call_1 must NOT elide call_2's RAS guard, got {:08x?}",
+        &b_ras_join2.code[..b_ras_join2.cold_offset / 4]
+    );
+
+    // Final Review Fix #3: Pure non-faulting inlined leaf (`InlinedRet::Unchecked { needs_pop: false }`)
+    // leaves RSP unchanged and must NOT shift `w_span[RSP]` by +8 (which would falsely shift `[rsp+8]` to `[rsp]`)!
+    // 0x4000: mov [rsp+8], eax; call 0x4020; cmp edx, ecx; mov [rsp], edx; xor eax, eax; ret
+    // 0x4020: inc r8d; ret
+    let mut pure_leaf_buf = [0x90u8; 40];
+    let caller_p = [
+        0x89, 0x44, 0x24, 0x08, // 0x4000: mov [rsp+8], eax (w_span[RSP] = [8, 12))
+        0xe8, 0x17, 0x00, 0x00, 0x00, // 0x4004: call 0x4020 (pure leaf -> needs_pop = false!)
+        0x39, 0xca, // 0x4009: cmp edx, ecx
+        0x89, 0x14, 0x24, // 0x400b: mov [rsp], edx (unproven `[rsp]` -> MUST stay faulting!)
+        0x31, 0xc0, // 0x400e: xor eax, eax
+        0xc3, // 0x4010: ret
+    ];
+    let leaf_p = [
+        0x41, 0xff, 0xc0, // 0x4020: inc r8d (pure non-faulting leaf!)
+        0xc3, // 0x4023: ret
+    ];
+    pure_leaf_buf[..caller_p.len()].copy_from_slice(&caller_p);
+    pure_leaf_buf[0x20..0x20 + leaf_p.len()].copy_from_slice(&leaf_p);
+    let b_pure = compile_with(st_cfg, 0x4000, &pure_leaf_buf);
+    assert!(
+        b_pure.insn_map.iter().any(|&(_, ip, _)| ip == 0x4020),
+        "test setup: pure leaf 0x4020 must be inlined (got insn_map {:x?})",
+        b_pure.insn_map
+    );
+    assert!(
+        !b_pure.flag_recipes.is_empty() || b_pure.code.contains(&0xf818_0209),
+        "InlinedRet::Unchecked(needs_pop=false) must NOT shift w_span[RSP] by +8 onto `[rsp]`, got {:08x?}",
+        b_pure.code
+    );
 }

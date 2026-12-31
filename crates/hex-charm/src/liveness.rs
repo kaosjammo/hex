@@ -1279,7 +1279,6 @@ pub(crate) fn analyse_v2_into(
             let emits_lrcpc_ordered = match i.mnemonic() {
                 Mov => is_write,
                 Add | Sub | Cmp | Test | And | Or | Xor | Inc | Dec | Neg | Not => true,
-                Adc | Sbb => matches!(sz, 4 | 8),
                 _ => false,
             };
             if may_align_fault
@@ -1454,21 +1453,29 @@ pub(crate) fn analyse_v2_into(
                 i.immediate16() as i64
             };
             let delta = match iret {
-                crate::trace::InlinedRet::Unchecked { .. } => 8i64 + extra,
+                crate::trace::InlinedRet::Unchecked { needs_pop, .. } => {
+                    if needs_pop {
+                        8i64 + extra
+                    } else {
+                        extra
+                    }
+                }
                 crate::trace::InlinedRet::Checked { .. } => {
                     extend_rsp_span(&mut r_span, &mut w_span, &mut active_span, 0, 8, false);
                     8i64 + extra
                 }
             };
-            shift_rsp_span(
-                &mut r_span,
-                &mut w_span,
-                &mut proven_mod16,
-                &mut aligned16,
-                &mut gpr_max_u,
-                &mut active_bound,
-                delta,
-            );
+            if delta != 0 {
+                shift_rsp_span(
+                    &mut r_span,
+                    &mut w_span,
+                    &mut proven_mod16,
+                    &mut aligned16,
+                    &mut gpr_max_u,
+                    &mut active_bound,
+                    delta,
+                );
+            }
         } else if t.leaf_entry_push[k].is_some() {
             // Inlined leaf entry push writes `[RSP - 8, RSP)` then shifts RSP by -8,
             // AND still executes the instruction `i` itself (fall through to handle `i`!).
