@@ -187,8 +187,24 @@ impl InsnMeta {
                 gpr_write |= (1u16 << hex_state::RAX) | (1u16 << hex_state::RDX);
                 gpr_read |= 1u16 << hex_state::RAX;
             }
-            Div | Idiv | Rdtsc | Xgetbv | Cmpxchg8b | Cmpxchg16b => {
+            Div | Idiv => {
+                let b = (1u16 << hex_state::RAX) | (1u16 << hex_state::RDX);
+                gpr_write |= b;
+                gpr_read |= b;
+            }
+            Rdtsc => {
                 gpr_write |= (1u16 << hex_state::RAX) | (1u16 << hex_state::RDX);
+            }
+            Xgetbv => {
+                gpr_write |= (1u16 << hex_state::RAX) | (1u16 << hex_state::RDX);
+                gpr_read |= 1u16 << hex_state::RCX;
+            }
+            Cmpxchg8b | Cmpxchg16b => {
+                gpr_write |= (1u16 << hex_state::RAX) | (1u16 << hex_state::RDX);
+                gpr_read |= (1u16 << hex_state::RAX)
+                    | (1u16 << hex_state::RBX)
+                    | (1u16 << hex_state::RCX)
+                    | (1u16 << hex_state::RDX);
             }
             Rdtscp => {
                 gpr_write |= (1u16 << hex_state::RAX)
@@ -200,9 +216,21 @@ impl InsnMeta {
                     | (1u16 << hex_state::RBX)
                     | (1u16 << hex_state::RCX)
                     | (1u16 << hex_state::RDX);
+                gpr_read |= (1u16 << hex_state::RAX) | (1u16 << hex_state::RCX);
             }
-            Pcmpestri | Pcmpistri | Vpcmpestri | Vpcmpistri | Loop | Loope | Loopne => {
+            Mulx => {
+                gpr_read |= 1u16 << hex_state::RDX;
+            }
+            Pcmpestri | Vpcmpestri => {
                 gpr_write |= 1u16 << hex_state::RCX;
+                gpr_read |= (1u16 << hex_state::RAX) | (1u16 << hex_state::RDX);
+            }
+            Pcmpistri | Vpcmpistri => {
+                gpr_write |= 1u16 << hex_state::RCX;
+            }
+            Loop | Loope | Loopne => {
+                gpr_write |= 1u16 << hex_state::RCX;
+                gpr_read |= 1u16 << hex_state::RCX;
             }
             _ => {}
         }

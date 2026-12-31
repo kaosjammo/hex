@@ -2971,12 +2971,13 @@ fn v2_wave8_insn_meta_parity_and_peepholes() {
     }
 
     // 2. Optimal `PSHUFD` NEON lane lowering (OpenTTD 0x00bda606 mask 0xD8 + copy fusion + all 256 masks).
-    // pshufd xmm2, xmm1, 0xd8; ret -> rev64 v2.4s, v1.4s (0x4ea00822) + uzp2 v2.4s, v2.4s, v1.4s (0x4e815842)
+    // pshufd xmm2, xmm1, 0xd8; ret -> 2-insn `rev64 v2.4s, v1.4s` + `uzp1 v2.4s, v1.4s, v2.4s` (or `uzp2`)
     let pshufd_d8 = [0x66, 0x0f, 0x70, 0xd1, 0xd8, 0xc3];
     let b_d8 = v2::compile_block(0x4000, &pshufd_d8, mt_cfg, false);
     assert!(
-        b_d8.code.contains(&0x4ea0_0822) && b_d8.code.contains(&0x4e81_5842),
-        "expected `rev64 v2.4s, v1.4s; uzp2 v2.4s, v2.4s, v1.4s` for pshufd 0xd8, got {:08x?}",
+        b_d8.code.contains(&0x4ea0_0822)
+            && (b_d8.code.contains(&0x4e82_1822) || b_d8.code.contains(&0x4e81_5842)),
+        "expected 2-insn `rev64 + uzp1/uzp2` for pshufd 0xd8, got {:08x?}",
         b_d8.code
     );
     // Copy + in-place PSHUFD (`movdqa xmm2, xmm1; pshufd xmm2, xmm2, 0xd8; ret`) -> same 2 words, NO copy!
@@ -2984,13 +2985,96 @@ fn v2_wave8_insn_meta_parity_and_peepholes() {
     let b_mov_d8 = v2::compile_block(0x4000, &mov_pshufd_d8, mt_cfg, false);
     assert!(
         b_mov_d8.code.contains(&0x4ea0_0822)
-            && b_mov_d8.code.contains(&0x4e81_5842)
+            && (b_mov_d8.code.contains(&0x4e82_1822) || b_mov_d8.code.contains(&0x4e81_5842))
             && !b_mov_d8.code.contains(&0x4ea1_1c22),
-        "movdqa+pshufd 0xd8 must fuse directly into rev64+uzp2 without mov v2,v1, got {:08x?}",
+        "movdqa+pshufd 0xd8 must fuse directly into rev64+uzp1/uzp2 without mov v2,v1, got {:08x?}",
         b_mov_d8.code
     );
-    // Exhaustive check of all 256 masks (distinct-source <= 3 insns, in-place <= 4 insns).
+    // Exhaustive 256-mask semantic simulation of the ACTUAL emitted AArch64 NEON machine words
+    // across distinct-source, in-place, and fused `movdqa+pshufd` (768 end-to-end checks!).
+    fn sim_neon_pshufd(words: &[u32], init_v: &[[u32; 4]; 16]) -> [[u32; 4]; 16] {
+        let mut v = *init_v;
+        for &w in words {
+            // Stop once we reach the RET epilogue (`ldr x6, [x15], #8` = 0xf84085e6).
+            if w == 0xf840_85e6 {
+                break;
+            }
+            let rd = (w & 31) as usize;
+            let rn = ((w >> 5) & 31) as usize;
+            let rm = ((w >> 16) & 31) as usize;
+            assert!(rd < 16 && rn < 16, "unexpected NEON register in {w:#010x}");
+            if (w & 0xffff_fc00) == 0x4ea0_0800 {
+                // rev64 vd.4s, vn.4s
+                let s = v[rn];
+                v[rd] = [s[1], s[0], s[3], s[2]];
+            } else if (w & 0xffe0_fc00) == 0x4ea0_1c00 && rn == rm {
+                // mov vd.16b, vn.16b (orr vd.16b, vn.16b, vn.16b)
+                v[rd] = v[rn];
+            } else if (w & 0xffe0_fc00) == 0x4e00_0400 {
+                // dup vd.4s, vn.s[k] or dup vd.2d, vn.d[k]
+                let imm5 = (w >> 16) & 31;
+                let s = v[rn];
+                if (imm5 & 7) == 4 {
+                    let k = ((imm5 >> 3) & 3) as usize;
+                    v[rd] = [s[k]; 4];
+                } else if (imm5 & 15) == 8 {
+                    let k = ((imm5 >> 4) & 1) as usize;
+                    v[rd] = if k == 0 {
+                        [s[0], s[1], s[0], s[1]]
+                    } else {
+                        [s[2], s[3], s[2], s[3]]
+                    };
+                } else {
+                    panic!("unexpected dup imm5={imm5:#x} in {w:#010x}");
+                }
+            } else if (w & 0xffe0_8400) == 0x6e00_0400 && ((w >> 16) & 7) == 4 {
+                // mov vd.s[j], vn.s[k] (INS element)
+                let j = ((w >> 19) & 3) as usize;
+                let k = ((w >> 13) & 3) as usize;
+                v[rd][j] = v[rn][k];
+            } else if (w & 0xffe0_8400) == 0x6e00_0000 {
+                // ext vd.16b, vn.16b, vm.16b, #imm4
+                let imm4 = ((w >> 11) & 15) as usize;
+                assert_eq!(imm4 % 4, 0, "non-dword ext offset {imm4} in {w:#010x}");
+                let j = imm4 / 4;
+                let cat = [
+                    v[rn][0], v[rn][1], v[rn][2], v[rn][3], v[rm][0], v[rm][1], v[rm][2], v[rm][3],
+                ];
+                v[rd] = [cat[j], cat[j + 1], cat[j + 2], cat[j + 3]];
+            } else if (w & 0xffe0_8c00) == 0x4e80_0800 {
+                // zip1/zip2/uzp1/uzp2/trn1/trn2 .4s
+                let a = v[rn];
+                let b = v[rm];
+                v[rd] = match w & 0xffe0_fc00 {
+                    0x4e80_3800 => [a[0], b[0], a[1], b[1]], // zip1
+                    0x4e80_7800 => [a[2], b[2], a[3], b[3]], // zip2
+                    0x4e80_1800 => [a[0], a[2], b[0], b[2]], // uzp1
+                    0x4e80_5800 => [a[1], a[3], b[1], b[3]], // uzp2
+                    0x4e80_2800 => [a[0], b[0], a[2], b[2]], // trn1
+                    0x4e80_6800 => [a[1], b[1], a[3], b[3]], // trn2
+                    _ => panic!("unexpected NEON perm {w:#010x}"),
+                };
+            } else {
+                panic!("unexpected instruction {w:#010x} in PSHUFD sequence: {words:08x?}");
+            }
+        }
+        v
+    }
+
+    let mut init_v = [[0xdead_beefu32; 4]; 16];
+    init_v[0] = [0xa000, 0xa001, 0xa002, 0xa003];
+    init_v[1] = [0x1111_0000, 0x2222_1111, 0x3333_2222, 0x4444_3333];
+    init_v[2] = [0x9999_0000, 0x9999_1111, 0x9999_2222, 0x9999_3333];
+    init_v[15] = [0x5555_0000, 0x5555_1111, 0x5555_2222, 0x5555_3333];
+
     for imm in 0..=255u8 {
+        let expect = [
+            init_v[1][(imm & 3) as usize],
+            init_v[1][((imm >> 2) & 3) as usize],
+            init_v[1][((imm >> 4) & 3) as usize],
+            init_v[1][((imm >> 6) & 3) as usize],
+        ];
+        // (a) Distinct-source: `pshufd xmm2, xmm1, imm; ret` (<= 3 NEON insns, v1 & v15 untouched!)
         let dist = [0x66, 0x0f, 0x70, 0xd1, imm, 0xc3];
         let bd = v2::compile_block(0x4000, &dist, st_cfg, false);
         assert!(
@@ -2998,6 +3082,16 @@ fn v2_wave8_insn_meta_parity_and_peepholes() {
             "distinct pshufd imm={imm:#04x} emitted too many words: {}",
             bd.code.len()
         );
+        let out_d = sim_neon_pshufd(&bd.code, &init_v);
+        assert_eq!(
+            out_d[2], expect,
+            "distinct pshufd imm={imm:#04x} wrong lanes: got {:08x?}, expect {:08x?}, code={:08x?}",
+            out_d[2], expect, bd.code
+        );
+        assert_eq!(out_d[1], init_v[1], "distinct pshufd imm={imm:#04x} clobbered source v1");
+        assert_eq!(out_d[15], init_v[15], "distinct pshufd imm={imm:#04x} clobbered v15");
+
+        // (b) In-place: `pshufd xmm1, xmm1, imm; ret` (<= 4 NEON insns, v0 & v2 untouched!)
         let same = [0x66, 0x0f, 0x70, 0xc9, imm, 0xc3];
         let bs = v2::compile_block(0x4000, &same, st_cfg, false);
         assert!(
@@ -3005,6 +3099,25 @@ fn v2_wave8_insn_meta_parity_and_peepholes() {
             "in-place pshufd imm={imm:#04x} emitted too many words: {}",
             bs.code.len()
         );
+        let out_s = sim_neon_pshufd(&bs.code, &init_v);
+        assert_eq!(
+            out_s[1], expect,
+            "in-place pshufd imm={imm:#04x} wrong lanes: got {:08x?}, expect {:08x?}, code={:08x?}",
+            out_s[1], expect, bs.code
+        );
+        assert_eq!(out_s[0], init_v[0], "in-place pshufd imm={imm:#04x} clobbered v0");
+        assert_eq!(out_s[2], init_v[2], "in-place pshufd imm={imm:#04x} clobbered v2");
+
+        // (c) Fused copy + in-place: `movdqa xmm2, xmm1; pshufd xmm2, xmm2, imm; ret`
+        let fused = [0x66, 0x0f, 0x6f, 0xd1, 0x66, 0x0f, 0x70, 0xd2, imm, 0xc3];
+        let bf = v2::compile_block(0x4000, &fused, st_cfg, false);
+        let out_f = sim_neon_pshufd(&bf.code, &init_v);
+        assert_eq!(
+            out_f[2], expect,
+            "movdqa+pshufd imm={imm:#04x} wrong lanes: got {:08x?}, expect {:08x?}, code={:08x?}",
+            out_f[2], expect, bf.code
+        );
+        assert_eq!(out_f[1], init_v[1], "movdqa+pshufd imm={imm:#04x} clobbered source v1");
     }
 
     // 3. Legacy SSE copy + PCMPEQ / PCMPGT / PMIN / PMAX / PUNPCK (including R == D self-aliasing!).
