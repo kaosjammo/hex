@@ -491,20 +491,24 @@ pub(super) fn mem_addr(a: &mut Asm, i: &I, access_w: u32, ctx: EmitCtx) -> Addr 
                         a.sub_imm(EA, EA, (-delta) as u32, false, 64, false);
                         return Addr::Base(EA);
                     }
-                } else if pdisp == 0 && !force_base {
-                    if disp == 0 {
+                } else if !force_base {
+                    let delta = disp.wrapping_sub(pdisp);
+                    if delta == 0 {
                         return Addr::Base(EA);
                     }
-                    if disp >= 0 && (disp as usize) % bytes == 0 && (disp as usize) / bytes < 4096 {
+                    if delta >= 0
+                        && (delta as usize) % bytes == 0
+                        && (delta as usize) / bytes < 4096
+                    {
                         return Addr::UImm12 {
                             base: EA,
-                            off: disp as usize,
+                            off: delta as usize,
                         };
                     }
-                    if (-256..=255).contains(&disp) {
+                    if (-256..=255).contains(&delta) {
                         return Addr::SImm9 {
                             base: EA,
-                            simm9: disp as i32,
+                            simm9: delta as i32,
                         };
                     }
                 }
@@ -564,6 +568,16 @@ pub(super) fn mem_addr(a: &mut Asm, i: &I, access_w: u32, ctx: EmitCtx) -> Addr 
                         base: dst_ea,
                         simm9: disp as i32,
                     };
+                }
+                // Fold 12-bit scaled UImm12 out of large positive disp (e.g. `[r14+rax*8+0xE60890]`
+                // -> `add x12, x12, #3680, lsl #12` + `ldr x8, [x12, #2192]`, saving 1 hot word!).
+                if disp > 0 {
+                    let lo = (disp as usize) & 0xfff;
+                    let hi = (disp as u64) >> 12;
+                    if hi > 0 && hi < 4096 && lo % bytes == 0 {
+                        a.add_imm(EA, dst_ea, hi as u32, true, 64, false);
+                        return Addr::UImm12 { base: EA, off: lo };
+                    }
                 }
             } else if ctx.use_lrcpc2 && (-256..=255).contains(&disp) {
                 return Addr::SImm9 {
@@ -3720,12 +3734,27 @@ pub(super) fn load_indirect_target(a: &mut Asm, i: &I, ctx: EmitCtx) -> bool {
 }
 
 #[derive(Clone, Copy)]
+pub(super) enum ColdDivKind {
+    Restore128 {
+        slow_hi: usize,
+        done_word: usize,
+        signed: bool,
+        div: u32,
+    },
+    FusedSigned {
+        w: u32,
+        check_min: usize,
+        sdiv_word: usize,
+    },
+    FusedUnsigned {
+        xor_w: u32,
+    },
+}
+
+#[derive(Clone, Copy)]
 pub(super) struct ColdDiv {
     pub slow_zero: usize,
-    pub slow_hi: usize,
-    pub done_word: usize,
-    pub signed: bool,
-    pub div: u32,
+    pub kind: ColdDivKind,
     pub ip: u64,
     pub img_anchor: u64,
 }
@@ -4830,13 +4859,13 @@ fn emit_alu(
             emit_load(a, T0, addr.unwrap(), w, ord, ctx);
             T0
         } else if !is_high_byte(i.op0_register())
-            && ((need_nzcv && !(write && mask != 0 && !matches!(m, And | Or | Xor | Test)))
-                || (!need_nzcv
-                    && mask == 0
-                    && matches!(m, Add | Sub | Inc | Dec | Neg | And | Or | Xor)))
+            && (need_nzcv
+                || (mask == 0 && matches!(m, Add | Sub | Inc | Dec | Neg | And | Or | Xor)))
         {
             // Upper bits are ignored by `lsl #(32 - w)`, `hex_v2_flush_flags`, and
             // flag-dead low-width arithmetic (`bfxil` writes only the low `w` bits!).
+            // For `need_nzcv && !mem_dest`, lazy-flag binop/incdec stores run BEFORE writing
+            // `op0` (without disturbing NZCV or `T3`), so `l` never needs a pre-copy to `T0`!
             gpr(i.op0_register())
         } else {
             read_gpr_zext(a, i.op0_register(), w, T0)
@@ -5029,13 +5058,7 @@ fn emit_alu(
         } else {
             let ru = match i.op1_kind() {
                 OpKind::Register => {
-                    if !is_high_byte(i.op1_register())
-                        && !(write
-                            && !mem_dest
-                            && mask != 0
-                            && !matches!(m, And | Or | Xor | Test)
-                            && i.op1_register().full_register() == i.op0_register().full_register())
-                    {
+                    if !is_high_byte(i.op1_register()) {
                         gpr(i.op1_register())
                     } else {
                         read_gpr_zext(a, i.op1_register(), w, T1)
@@ -5093,19 +5116,79 @@ fn emit_alu(
         } else {
             T3
         };
-        if write || (m == Test && mask != 0) {
-            a.lsr_imm(out_reg, T3, sh, 32);
-        }
-        if write {
-            if mem_dest {
-                emit_store(a, out_reg, addr.unwrap(), w, ord, ctx);
-            } else {
-                write_gpr(a, i.op0_register(), w, out_reg);
+        // For non-faulting register destinations (`!mem_dest`), emit pre-op lazy-flag stores
+        // (`Add`/`Sub`/`Neg`/`Inc`/`Dec`) BEFORE writing `op0` (none of them touch `T3` or NZCV!),
+        // eliminating the `ubfx T0, op0` pre-copy; and when `zext[dst] <= w`, write directly via
+        // `lsr w_d, w10, #sh` (preserving upper zero bits without a trailing `bfxil`)!
+        let lazy_before_write =
+            mask != 0 && !mem_dest && matches!(m, Add | Sub | Neg | Inc | Dec);
+        if lazy_before_write {
+            match m {
+                Add => {
+                    if let Some(im) = imm_lazy {
+                        emit_store_lazy_binop_imm(a, lazy_flags::KIND_ADD, w, l, im);
+                    } else {
+                        emit_store_lazy_binop(a, lazy_flags::KIND_ADD, w, l, r_unshifted);
+                    }
+                }
+                Sub => {
+                    if let Some(im) = imm_lazy {
+                        emit_store_lazy_binop_imm(a, lazy_flags::KIND_SUB, w, l, im);
+                    } else {
+                        emit_store_lazy_binop(a, lazy_flags::KIND_SUB, w, l, r_unshifted);
+                    }
+                }
+                Neg => emit_store_lazy_binop(a, lazy_flags::KIND_SUB, w, ZR, l),
+                Inc => emit_store_lazy_incdec(
+                    a,
+                    lazy_flags::KIND_INC,
+                    w,
+                    l,
+                    inline_incdec_cf,
+                    cf_known,
+                    None,
+                    ctx.lazy_clear,
+                ),
+                Dec => emit_store_lazy_incdec(
+                    a,
+                    lazy_flags::KIND_DEC,
+                    w,
+                    l,
+                    inline_incdec_cf,
+                    cf_known,
+                    None,
+                    ctx.lazy_clear,
+                ),
+                _ => unreachable!(),
             }
         }
-        if mask != 0 {
+        let direct_lsr_dst = write
+            && !mem_dest
+            && !is_high_byte(i.op0_register())
+            && {
+                let zw = zext[i.op0_register().full_register().number()];
+                zw > 0 && zw <= w as u8
+            };
+        let logic_res_reg = if direct_lsr_dst {
+            let dst = gpr(i.op0_register());
+            a.lsr_imm(dst, T3, sh, 32);
+            dst
+        } else {
+            if write || (m == Test && mask != 0) {
+                a.lsr_imm(out_reg, T3, sh, 32);
+            }
+            if write {
+                if mem_dest {
+                    emit_store(a, out_reg, addr.unwrap(), w, ord, ctx);
+                } else {
+                    write_gpr(a, i.op0_register(), w, out_reg);
+                }
+            }
+            T3
+        };
+        if mask != 0 && !lazy_before_write {
             match m {
-                And | Or | Xor | Test => emit_store_lazy_logic(a, w, T3),
+                And | Or | Xor | Test => emit_store_lazy_logic(a, w, logic_res_reg),
                 Add => {
                     if let Some(im) = imm_lazy {
                         emit_store_lazy_binop_imm(a, lazy_flags::KIND_ADD, w, l, im);
@@ -6281,6 +6364,88 @@ fn emit_mul(a: &mut Asm, i: &I, w: u32, mask: u32, _live_out: u32, ctx: EmitCtx)
     Outcome::clobber()
 }
 
+/// Fuse `CDQ; IDIV r32` / `CQO; IDIV r64` (6 hot words, fast native `SDIV`, zero 128-bit
+/// restoring cold loop!) and `XOR EDX/RDX, EDX/RDX; DIV r32/r64` (4 hot words, fast native `UDIV`!).
+/// Cold trap stubs materialize exact pre-fault `RDX` (and `XOR` lazy flags) before delivering `#DE`.
+pub(super) fn try_fuse_div_prep(
+    a: &mut Asm,
+    i0: &I,
+    i1: &I,
+    img_anchor: u64,
+    cold_divs: &mut alloc::vec::Vec<ColdDiv>,
+) -> Option<u32> {
+    if i0.has_lock_prefix()
+        || i1.has_lock_prefix()
+        || i1.op0_kind() != OpKind::Register
+        || !i1.op0_register().is_gpr()
+    {
+        return None;
+    }
+    let w = width(i1, 0);
+    if !matches!(w, 32 | 64) {
+        return None;
+    }
+    let div_full = i1.op0_register().full_register();
+    if div_full == Reg::RDX || div_full == Reg::RSP {
+        return None;
+    }
+    let rax = V2_GPRS[RAX] as u32;
+    let rdx = V2_GPRS[RDX] as u32;
+    let div = gpr(div_full);
+
+    if i1.mnemonic() == Idiv && ((w == 32 && i0.mnemonic() == Cdq) || (w == 64 && i0.mnemonic() == Cqo))
+    {
+        let slow_zero = a.cbz(div, w);
+        a.add_imm(T2, div, 1, false, w, false);
+        let check_min = a.cbz(T2, w);
+        let sdiv_word = a.pos();
+        a.sdiv_w(T2, rax, div, w);
+        a.msub_w(rdx, T2, div, rax, w);
+        if w == 64 {
+            a.mov(rax, T2);
+        } else {
+            a.op(0x2a00_0000, rax, ZR, T2); // mov w8, w9 (zero-extends x8!)
+        }
+        cold_divs.push(ColdDiv {
+            slow_zero,
+            kind: ColdDivKind::FusedSigned {
+                w,
+                check_min,
+                sdiv_word,
+            },
+            ip: i1.ip(),
+            img_anchor,
+        });
+        return Some(w);
+    }
+
+    if i1.mnemonic() == Div
+        && i0.mnemonic() == Xor
+        && i0.op0_kind() == OpKind::Register
+        && i0.op1_kind() == OpKind::Register
+        && i0.op0_register() == i0.op1_register()
+        && matches!(i0.op0_register(), Reg::EDX | Reg::RDX)
+    {
+        let xor_w = width(i0, 0);
+        let slow_zero = a.cbz(div, w);
+        a.udiv_w(T2, rax, div, w);
+        a.msub_w(rdx, T2, div, rax, w);
+        if w == 64 {
+            a.mov(rax, T2);
+        } else {
+            a.op(0x2a00_0000, rax, ZR, T2); // mov w8, w9 (zero-extends x8!)
+        }
+        cold_divs.push(ColdDiv {
+            slow_zero,
+            kind: ColdDivKind::FusedUnsigned { xor_w },
+            ip: i1.ip(),
+            img_anchor,
+        });
+        return Some(w);
+    }
+    None
+}
+
 /// Hardware UDIV/SDIV fast-path for 32-bit and 64-bit DIV/IDIV!
 /// Moves all trap stubs and the 128-by-64 restoring slow path into the cold section
 /// so hot L1i lines contain only the ~10-instruction hardware UDIV/SDIV fast path.
@@ -6319,6 +6484,7 @@ fn emit_div(
 
     if w == 32 {
         // Every 32-bit DIV/IDIV fits in native 64-bit hardware UDIV/SDIV!
+        // Uses `EA` (`x12`) instead of `T4` (`x11`) so `IMG_ANCHOR` is never clobbered/reloaded.
         let trap_zero = a.cbz(div, 32);
         // Combine 64-bit dividend T1 = (RDX << 32) | (RAX & 0xffffffff)
         a.op(0x2a000000, T1, ZR, rax);
@@ -6326,23 +6492,20 @@ fn emit_div(
         let trap_ovf = if signed {
             a.sext_to(T2, div, 32, 64);
             a.sdiv_w(T3, T1, T2, 64);
-            a.sext_to(T4, T3, 32, 64);
-            a.cmp(T3, T4);
+            a.sext_to(EA, T3, 32, 64);
+            a.cmp(T3, EA);
             a.branch(NE)
         } else {
             a.op(0x2a000000, T2, ZR, div);
             a.udiv_w(T3, T1, T2, 64);
-            a.lsr_imm(T4, T3, 32, 64);
-            a.cbnz(T4, 64)
+            a.lsr_imm(EA, T3, 32, 64);
+            a.cbnz(EA, 64)
         };
-        a.msub_w(T4, T3, T2, T1, 64); // remainder = T1 - T3 * T2
+        a.msub_w(EA, T3, T2, T1, 64); // remainder = T1 - T3 * T2
         a.op(0x2a000000, rax, ZR, T3); // RAX = low 32 of quotient
-        a.op(0x2a000000, rdx, ZR, T4); // RDX = low 32 of remainder
+        a.op(0x2a000000, rdx, ZR, EA); // RDX = low 32 of remainder
         cold_traps.push((trap_zero, i.ip()));
         cold_traps.push((trap_ovf, i.ip()));
-        if ctx.img_anchor != 0 {
-            a.ldur(IMG_ANCHOR, 16, lazy_flags::ANCHOR_OFF, 64);
-        }
         return Outcome::clobber();
     }
 
@@ -6373,85 +6536,135 @@ fn emit_div(
     let done_word = a.pos();
     cold_divs.push(ColdDiv {
         slow_zero,
-        slow_hi,
-        done_word,
-        signed,
-        div,
+        kind: ColdDivKind::Restore128 {
+            slow_hi,
+            done_word,
+            signed,
+            div,
+        },
         ip: i.ip(),
         img_anchor: ctx.img_anchor,
     });
     Outcome::clobber()
 }
 
-/// Emit out-of-line 128-by-64 restoring division slow path in the cold section.
+/// Emit out-of-line 128-by-64 restoring division slow path or fused-div trap stubs in the cold section.
 pub(super) fn emit_cold_div(a: &mut Asm, d: ColdDiv) {
     let rax = V2_GPRS[RAX] as u32;
     let rdx = V2_GPRS[RDX] as u32;
-    a.patch(d.slow_zero);
-    a.patch(d.slow_hi);
-    a.mov(T1, rax);
-    a.mov(T2, rdx);
-    if d.signed {
-        a.lsr_imm(T3, T2, 63, 64); // rem_sign
-        a.lsr_imm(T4, d.div, 63, 64);
-        a.xor(EA, T3, T4); // quot_sign in bit 0
-        a.insert(EA, T3, 1, 1); // rem_sign in bit 1
-        a.sub(T4, ZR, d.div);
-        a.cmp(d.div, ZR);
-        a.select(T0, T4, d.div, LT);
-        let pos = a.cbz(T3, 64);
-        a.op(0xeb000000, T1, ZR, T1);
-        a.op(0xda000000, T2, ZR, T2);
-        a.patch(pos);
-    } else if d.div != T0 {
-        a.mov(T0, d.div);
+    match d.kind {
+        ColdDivKind::FusedSigned {
+            w,
+            check_min,
+            sdiv_word,
+        } => {
+            a.patch(check_min);
+            if w == 64 {
+                a.emit(0xd2f0_0009); // movz x9, #0x8000, lsl #48 (= i64::MIN)
+                a.op(0xcb00_0000, T2, rax, T2); // sub x9, x8, x9 (NZCV untouched!)
+            } else {
+                a.emit(0x52b0_0009); // movz w9, #0x8000, lsl #16 (= i32::MIN)
+                a.op(0x4b00_0000, T2, rax, T2); // sub w9, w8, w9 (NZCV untouched!)
+            }
+            let resume = a.cbnz(T2, w);
+            a.target(resume, sdiv_word);
+            a.patch(d.slow_zero);
+            if w == 64 {
+                a.asr_imm(rdx, rax, 63, 64);
+            } else {
+                a.asr_imm(rdx, rax, 31, 32);
+            }
+            emit_const_anchor(a, T0, d.ip, d.img_anchor);
+            a.imm(T1, ExitKind::Trap as u64);
+            a.imm(T2, 0);
+            a.ldur(T3, 16, lazy_flags::EXIT_FN_OFF, 64);
+            a.emit(0xd61f0140);
+            return;
+        }
+        ColdDivKind::FusedUnsigned { xor_w } => {
+            a.patch(d.slow_zero);
+            a.mov(rdx, ZR);
+            emit_store_lazy_logic(a, xor_w, ZR);
+            emit_const_anchor(a, T0, d.ip, d.img_anchor);
+            a.imm(T1, ExitKind::Trap as u64);
+            a.imm(T2, 0);
+            a.ldur(T3, 16, lazy_flags::EXIT_FN_OFF, 64);
+            a.emit(0xd61f0140);
+            return;
+        }
+        ColdDivKind::Restore128 {
+            slow_hi,
+            done_word,
+            signed,
+            div,
+        } => {
+            a.patch(d.slow_zero);
+            a.patch(slow_hi);
+            a.mov(T1, rax);
+            a.mov(T2, rdx);
+            if signed {
+                a.lsr_imm(T3, T2, 63, 64); // rem_sign
+                a.lsr_imm(T4, div, 63, 64);
+                a.xor(EA, T3, T4); // quot_sign in bit 0
+                a.insert(EA, T3, 1, 1); // rem_sign in bit 1
+                a.sub(T4, ZR, div);
+                a.cmp(div, ZR);
+                a.select(T0, T4, div, LT);
+                let pos = a.cbz(T3, 64);
+                a.op(0xeb000000, T1, ZR, T1);
+                a.op(0xda000000, T2, ZR, T2);
+                a.patch(pos);
+            } else if div != T0 {
+                a.mov(T0, div);
+            }
+            a.cmp(T2, T0);
+            let ok = a.branch(LO);
+            let trap_at = a.pos();
+            a.imm(T0, d.ip);
+            a.imm(T1, ExitKind::Trap as u64);
+            a.imm(T2, 0);
+            a.ldur(T3, 16, lazy_flags::EXIT_FN_OFF, 64);
+            a.emit(0xd61f0140);
+            a.patch(ok);
+            a.imm(T3, 64);
+            let loop_hd = a.pos();
+            a.lsr_imm(T4, T2, 63, 64);
+            a.lsl_imm(T2, T2, 1, 64);
+            a.cmp(T1, ZR);
+            a.op(0x9a800400 | (LT ^ 1) << 12, T2, T2, T2);
+            a.lsl_imm(T1, T1, 1, 64);
+            a.cmp(T2, T0);
+            let do_sub = a.branch(HS);
+            let skip_sub = a.cbz(T4, 64);
+            a.patch(do_sub);
+            a.sub(T2, T2, T0);
+            a.emit(0xb2400000 | (T1 << 5) | T1);
+            a.patch(skip_sub);
+            a.sub_imm(T3, T3, 1, false, 64, true);
+            a.back(NE, loop_hd);
+            if signed {
+                a.imm(T4, i64::MAX as u64);
+                a.bit(T3, EA, 0);
+                a.add(T4, T4, T3);
+                a.cmp(T1, T4);
+                a.back(HI, trap_at);
+                a.sub(T4, ZR, T1);
+                a.zero(T3);
+                a.select(T1, T4, T1, NE);
+                a.bit(T3, EA, 1);
+                a.sub(T4, ZR, T2);
+                a.zero(T3);
+                a.select(T2, T4, T2, NE);
+            }
+            a.mov(rax, T1);
+            a.mov(rdx, T2);
+            if d.img_anchor != 0 {
+                a.ldur(IMG_ANCHOR, 16, lazy_flags::ANCHOR_OFF, 64);
+            }
+            let back = a.b_uncond();
+            a.target(back, done_word);
+        }
     }
-    a.cmp(T2, T0);
-    let ok = a.branch(LO);
-    let trap_at = a.pos();
-    a.imm(T0, d.ip);
-    a.imm(T1, ExitKind::Trap as u64);
-    a.imm(T2, 0);
-    a.ldur(T3, 16, lazy_flags::EXIT_FN_OFF, 64);
-    a.emit(0xd61f0140);
-    a.patch(ok);
-    a.imm(T3, 64);
-    let loop_hd = a.pos();
-    a.lsr_imm(T4, T2, 63, 64);
-    a.lsl_imm(T2, T2, 1, 64);
-    a.cmp(T1, ZR);
-    a.op(0x9a800400 | (LT ^ 1) << 12, T2, T2, T2);
-    a.lsl_imm(T1, T1, 1, 64);
-    a.cmp(T2, T0);
-    let do_sub = a.branch(HS);
-    let skip_sub = a.cbz(T4, 64);
-    a.patch(do_sub);
-    a.sub(T2, T2, T0);
-    a.emit(0xb2400000 | (T1 << 5) | T1);
-    a.patch(skip_sub);
-    a.sub_imm(T3, T3, 1, false, 64, true);
-    a.back(NE, loop_hd);
-    if d.signed {
-        a.imm(T4, i64::MAX as u64);
-        a.bit(T3, EA, 0);
-        a.add(T4, T4, T3);
-        a.cmp(T1, T4);
-        a.back(HI, trap_at);
-        a.sub(T4, ZR, T1);
-        a.zero(T3);
-        a.select(T1, T4, T1, NE);
-        a.bit(T3, EA, 1);
-        a.sub(T4, ZR, T2);
-        a.zero(T3);
-        a.select(T2, T4, T2, NE);
-    }
-    a.mov(rax, T1);
-    a.mov(rdx, T2);
-    if d.img_anchor != 0 {
-        a.ldur(IMG_ANCHOR, 16, lazy_flags::ANCHOR_OFF, 64);
-    }
-    let back = a.b_uncond();
-    a.target(back, d.done_word);
 }
 
 fn emit_bit_scan(a: &mut Asm, i: &I, w: u32, mask: u32, _live_out: u32, ctx: EmitCtx) -> Outcome {

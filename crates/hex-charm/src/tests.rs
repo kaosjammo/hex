@@ -3330,3 +3330,339 @@ fn v2_wave8_insn_meta_parity_and_peepholes() {
         "select_zero must reject high-byte AH"
     );
 }
+
+#[test]
+fn v2_wave9_transfer_div_liveness_and_ea() {
+    let mut mt_cfg = CharmConfig::default();
+    mt_cfg.dead_flags = true;
+    mt_cfg.reg_pinning = true;
+    mt_cfg.trace_fusion = true;
+    mt_cfg.has_lrcpc = true;
+    mt_cfg.has_lse = true;
+    mt_cfg.single_thread = false;
+    mt_cfg.escape_tso = true;
+    mt_cfg.max_trace_blocks = 8;
+    mt_cfg.max_trace_insns = 96;
+
+    let mut st_cfg = mt_cfg;
+    st_cfg.single_thread = true;
+
+    let compile_mt = |code: &[u8], is_unaligned: fn(u64) -> bool| {
+        let base = 0x4000u64;
+        v2::compile_trace_dedup(
+            base,
+            mt_cfg,
+            true,
+            |va, out| {
+                if va >= base && va < base + code.len() as u64 {
+                    let off = (va - base) as usize;
+                    let n = (code.len() - off).min(out.len());
+                    out[..n].copy_from_slice(&code[off..off + n]);
+                    n
+                } else {
+                    0
+                }
+            },
+            is_unaligned,
+            |_| false,
+            |_| false,
+            |_| false,
+        )
+    };
+
+    // 1. `arm64_may_write_gpr` fix: MT `stlr` must NOT clobber `EaCache` (`x12 = r8 + rdx`).
+    // mov eax, [r8+rdx]; mov [r9], eax; movzx eax, byte [r8+rdx+4]; ret
+    // R8=x2, RDX=x1, R9=x3. With EaCache preserved across `stlr w8, [x3]`, `[r8+rdx+4]`
+    // emits `add x12, x12, #4` (0x9100_118c) and ONLY ONE `add x12, x2, x1` (0x8b01_004c)!
+    let ea_stlr = [
+        0x41, 0x8b, 0x04, 0x10, 0x41, 0x89, 0x01, 0x41, 0x0f, 0xb6, 0x44, 0x10, 0x04, 0xc3,
+    ];
+    let b_ea = compile_mt(&ea_stlr, |_| false);
+    let add_base_idx = b_ea.code.iter().filter(|&&w| w == 0x8b01_004c).count();
+    assert_eq!(
+        add_base_idx, 1,
+        "MT stlr must preserve EaCache x12=r8+rdx (expected 1 `add x12,x2,x1`), got {:08x?}",
+        b_ea.code
+    );
+    assert!(
+        b_ea.code.contains(&0x9100_118c),
+        "second `[r8+rdx+4]` should emit `add x12, x12, #4` (0x9100118c), got {:08x?}",
+        b_ea.code
+    );
+
+    // 2. `[base + idx*scale + large_disp]` UImm12 folding + `BaseIdxDisp` EaCache reuse.
+    // mov rax, [r14+rcx*8+0xE60890]; mov rdx, [r14+rcx*8+0xE60898]; ret
+    // R14=x21, RCX=x0. 0xE60890 = (0xE60 << 12) + 0x890 (2192 = 274*8).
+    // 1st load: `add x12, x12, #0xE60, lsl #12` (0x9179_818c) + `ldr x8, [x12, #2192]` (0xf944_4988)
+    // 2nd load reuses x12 directly: `ldr x1, [x12, #2200]` (0xf944_4d81)!
+    let big_disp = [
+        0x49, 0x8b, 0x84, 0xce, 0x90, 0x08, 0xe6, 0x00, 0x49, 0x8b, 0x94, 0xce, 0x98, 0x08, 0xe6,
+        0x00, 0xc3,
+    ];
+    let b_disp = v2::compile_block(0x4000, &big_disp, st_cfg, false);
+    assert!(
+        b_disp.code.contains(&0x9179_818c)
+            && b_disp.code.contains(&0xf944_4988)
+            && b_disp.code.contains(&0xf944_4d81),
+        "large `[r14+rcx*8+disp]` should fold UImm12 and reuse x12 on adjacent load, got {:08x?}",
+        b_disp.code
+    );
+    assert_eq!(
+        b_disp.code.iter().filter(|&&w| w == 0x9179_818c).count(),
+        1,
+        "high disp `add x12, x12, #0xE60, lsl #12` should only be emitted once, got {:08x?}",
+        b_disp.code
+    );
+
+    // 3. `try_fuse_div_prep`: `CDQ; IDIV r32`, `CQO; IDIV r64`, `XOR EDX,EDX; DIV r32` + negatives.
+    // 3a. `cdq; idiv edi; ret` -> 32-bit `sdiv w9, w8, w26` (0x1ada_0d09), cold `movz w9, #0x8000, lsl #16` (0x52b0_0009) + `asr w1, w8, #31` (0x131f_7d01)
+    let div_cdq = [0x99, 0xf7, 0xff, 0xc3];
+    let b_cdq = compile_mt(&div_cdq, |_| false);
+    assert!(
+        b_cdq.code.contains(&0x1ada_0d09)
+            && b_cdq.code.contains(&0x52b0_0009)
+            && b_cdq.code.contains(&0x131f_7d01),
+        "cdq; idiv edi should emit fused 32-bit sdiv + cold INT_MIN/asr trap, got {:08x?}",
+        b_cdq.code
+    );
+    // 3b. `cqo; idiv rbx; ret` -> 64-bit `sdiv x9, x8, x27` (0x9adb_0d09), cold `movz x9, #0x8000, lsl #48` (0xd2f0_0009), NO 48-word restoring loop!
+    let div_cqo = [0x48, 0x99, 0x48, 0xf7, 0xfb, 0xc3];
+    let b_cqo = compile_mt(&div_cqo, |_| false);
+    assert!(
+        b_cqo.code.contains(&0x9adb_0d09) && b_cqo.code.contains(&0xd2f0_0009),
+        "cqo; idiv rbx should emit fused 64-bit sdiv + cold INT64_MIN trap, got {:08x?}",
+        b_cqo.code
+    );
+    assert!(
+        b_cqo.code.len() <= 24,
+        "cqo; idiv rbx must eliminate the 128-bit restoring cold loop (len={}), got {:08x?}",
+        b_cqo.code.len(),
+        b_cqo.code
+    );
+    // 3c. `xor edx, edx; div edi; ret` -> 32-bit `udiv w9, w8, w26` (0x1ada_0909), cold `mov x1, xzr` (0xaa1f_03e1) + lazy logic store!
+    let div_xor = [0x31, 0xd2, 0xf7, 0xf7, 0xc3];
+    let b_xor = compile_mt(&div_xor, |_| false);
+    assert!(
+        b_xor.code.contains(&0x1ada_0909) && b_xor.code.contains(&0xaa1f_03e1),
+        "xor edx,edx; div edi should emit fused 32-bit udiv + cold RDX zeroing, got {:08x?}",
+        b_xor.code
+    );
+    // 3d. `cdq; idiv eax; ret` (divisor == RAX is safe!)
+    let div_rax = [0x99, 0xf7, 0xf8, 0xc3];
+    let b_drax = compile_mt(&div_rax, |_| false);
+    assert!(
+        b_drax.code.contains(&0x1ac8_0d09),
+        "cdq; idiv eax should emit fused `sdiv w9, w8, w8` (0x1ac80d09), got {:08x?}",
+        b_drax.code
+    );
+    // 3e. Negative controls: divisor == EDX (`cdq; idiv edx`), wrong xor reg (`xor eax, eax; div edi`), mem divisor (`cdq; idiv dword [rcx]`).
+    let div_neg_rdx = [0x99, 0xf7, 0xfa, 0xc3];
+    assert!(
+        !compile_mt(&div_neg_rdx, |_| false).code.contains(&0x52b0_0009),
+        "cdq; idiv edx must NOT fuse"
+    );
+    let div_neg_eax = [0x31, 0xc0, 0xf7, 0xf7, 0xc3];
+    assert!(
+        !compile_mt(&div_neg_eax, |_| false).code.contains(&0x1ada_0909),
+        "xor eax,eax; div edi must NOT fuse"
+    );
+    let div_neg_mem = [0x99, 0xf7, 0x39, 0xc3];
+    assert!(
+        !compile_mt(&div_neg_mem, |_| false).code.contains(&0x52b0_0009),
+        "cdq; idiv [rcx] must NOT fuse"
+    );
+
+    // 4. `proven_mod16` MT alignment proof + negative control (`is_unaligned`).
+    // mov [rbx+0x11c], eax; cmp edx, ecx; cmovl edx, ecx; mov [rbx+0x11c], edx; xor eax, eax; ret
+    // Second `[rbx+0x11c]` is proven non-faulting when first store is aligned -> `cmp edx, ecx`
+    // does NOT emit `stur x9, [x16, #-128]` (0xf818_0209)!
+    let mod16_seq = [
+        0x89, 0x83, 0x1c, 0x01, 0x00, 0x00, 0x39, 0xca, 0x0f, 0x4c, 0xd1, 0x89, 0x93, 0x1c, 0x01,
+        0x00, 0x00, 0x31, 0xc0, 0xc3,
+    ];
+    let b_m16_ok = compile_mt(&mod16_seq, |_| false);
+    assert!(
+        !b_m16_ok.code.contains(&0xf818_0209),
+        "proven_mod16 MT repeat store should eliminate dead lazy-flag store on cmp, got {:08x?}",
+        b_m16_ok.code
+    );
+    let b_m16_unaligned = compile_mt(&mod16_seq, |_| true);
+    assert!(
+        b_m16_unaligned.code.contains(&0xf818_0209),
+        "unaligned first store must NOT prove mod16 alignment (lazy-flag store must stay!), got {:08x?}",
+        b_m16_unaligned.code
+    );
+
+    // 5. `loop_hdr_cf_bridge`: `mov eax, ecx; inc ecx; cdq; idiv edi; cmp ecx, eax; jl 0x4000; ret`
+    // Entry bridge flushes lazy flags ONCE before loop header; `inc ecx` packs `OVR_CF_ONLY`
+    // (`movk x9, #0xc000, lsl #48` = 0xf2f8_0009, `cset x10, lo` = 0x9a9f_27ea) with ZERO `blr`
+    // inside the loop body (`0xd63f_0140` only appears in entry bridge before `mov w8, w0`)!
+    let cf_loop = [
+        0x89, 0xc8, // 0x4000: mov eax, ecx
+        0xff, 0xc1, // 0x4002: inc ecx
+        0x99, // 0x4004: cdq
+        0xf7, 0xff, // 0x4005: idiv edi
+        0x39, 0xc1, // 0x4007: cmp ecx, eax
+        0x7c, 0xf5, // 0x4009: jl 0x4000
+        0xc3, // 0x400b: ret
+    ];
+    let b_cf = compile_mt(&cf_loop, |_| false);
+    let mov_w8_w0 = b_cf
+        .code
+        .iter()
+        .position(|&w| w == 0x2a00_03e8)
+        .expect("loop header `mov w8, w0`");
+    let blr_pos = b_cf
+        .code
+        .iter()
+        .position(|&w| w == 0xd63f_0140)
+        .expect("entry CF bridge `blr x10`");
+    assert!(
+        blr_pos < mov_w8_w0,
+        "CF bridge `blr x10` must be BEFORE loop header `mov w8, w0`, got {:08x?}",
+        b_cf.code
+    );
+    assert!(
+        !b_cf.code[mov_w8_w0..b_cf.cold_offset / 4].contains(&0xd63f_0140),
+        "loop body must contain ZERO `blr x10` calls, got {:08x?}",
+        &b_cf.code[mov_w8_w0..b_cf.cold_offset / 4]
+    );
+    assert!(
+        b_cf.code[mov_w8_w0..b_cf.cold_offset / 4].contains(&0xf2f8_0009)
+            && b_cf.code[mov_w8_w0..b_cf.cold_offset / 4].contains(&0x9a9f_27ea),
+        "loop header `inc ecx` MUST pack OVR_CF_ONLY from live NZCV.C on every iteration, got {:08x?}",
+        &b_cf.code[mov_w8_w0..b_cf.cold_offset / 4]
+    );
+    // Negative control: faulting `mov eax, [rsi]` at k=0 before `inc ecx` must NOT emit CF bridge!
+    let cf_loop_fault = [
+        0x8b, 0x06, // 0x4000: mov eax, [rsi] (can fault!)
+        0xff, 0xc1, // 0x4002: inc ecx
+        0x99, // 0x4004: cdq
+        0xf7, 0xff, // 0x4005: idiv edi
+        0x39, 0xc1, // 0x4007: cmp ecx, eax
+        0x7c, 0xf5, // 0x4009: jl 0x4000
+        0xc3, // 0x400b: ret
+    ];
+    let b_cf_neg = compile_mt(&cf_loop_fault, |_| false);
+    assert!(
+        b_cf_neg.code[0] != 0xf858_0209,
+        "faulting k=0 before inc must NOT hoist CF bridge before offsets[0], got {:08x?}",
+        &b_cf_neg.code[..12.min(b_cf_neg.code.len())]
+    );
+
+    // 6. `ras_checked_in` forward CFG propagation + negative control.
+    // Two sequential direct calls (non-inlined): only 1 `mov x9, sp` (0x9100_03e9)!
+    let two_calls = [
+        0xe8, 0xfb, 0x0f, 0x00, 0x00, // 0x4000: call 0x5000
+        0xe8, 0xf6, 0x10, 0x00, 0x00, // 0x4005: call 0x5100
+        0xc3, // 0x400a: ret
+    ];
+    let b_ras = compile_mt(&two_calls, |_| false);
+    let ras_chks = b_ras.code[..b_ras.cold_offset / 4]
+        .iter()
+        .filter(|&&w| w == 0x9100_03e9)
+        .count();
+    assert_eq!(
+        ras_chks, 1,
+        "dominated second CALL should reuse RAS guard (expected 1 `mov x9, sp`), got {:08x?}",
+        &b_ras.code[..b_ras.cold_offset / 4]
+    );
+    // Negative control: `test eax, eax; je +5; call 0x5000; call 0x5100; ret` (2nd call NOT dominated!)
+    let two_calls_join = [
+        0x85, 0xc0, // 0x4000: test eax, eax
+        0x74, 0x05, // 0x4002: je 0x4009 (skips 1st call!)
+        0xe8, 0xf7, 0x0f, 0x00, 0x00, // 0x4004: call 0x5000
+        0xe8, 0xf2, 0x10, 0x00, 0x00, // 0x4009: call 0x5100
+        0xc3,
+    ];
+    let b_ras_join = compile_mt(&two_calls_join, |_| false);
+    let ras_chks_join = b_ras_join.code[..b_ras_join.cold_offset / 4]
+        .iter()
+        .filter(|&&w| w == 0x9100_03e9)
+        .count();
+    assert_eq!(
+        ras_chks_join, 2,
+        "non-dominated second CALL must keep its own RAS guard (expected 2 `mov x9, sp`), got {:08x?}",
+        &b_ras_join.code[..b_ras_join.cold_offset / 4]
+    );
+
+    // 7. `direct_exits` deduplication: two branches to the same external RIP share ONE cold stub!
+    let dedup_exits = [
+        0x83, 0xf8, 0x01, // 0x4000: cmp eax, 1
+        0x0f, 0x84, 0xf7, 0x4f, 0x00, 0x00, // 0x4003: je 0x9000
+        0x83, 0xf8, 0x02, // 0x4009: cmp eax, 2
+        0x0f, 0x84, 0xee, 0x4f, 0x00, 0x00, // 0x400c: je 0x9000
+        0xc3, // 0x4012: ret
+    ];
+    let b_dedup = compile_mt(&dedup_exits, |_| false);
+    let mov_9000 = b_dedup.code[b_dedup.cold_offset / 4..]
+        .iter()
+        .filter(|&&w| w == 0xd292_0006) // mov x6, #0x9000
+        .count();
+    assert_eq!(
+        mov_9000, 1,
+        "duplicate direct_exits to 0x9000 must share 1 cold stub, got cold {:08x?}",
+        &b_dedup.code[b_dedup.cold_offset / 4..]
+    );
+
+    // 8. 16-bit `CMOVcc` `zext` preservation + 8/16-bit reg-dest `emit_alu` (`lazy_before_write` + `direct_lsr_dst`).
+    // movzx eax, word [rdi]; movzx ecx, word [rdi+2]; cmp cx, ax; cmovb ax, cx; sub ax, r15w; mov [rdi], ax; jne 0x9000; ret
+    let cmov16_sub = [
+        0x0f, 0xb7, 0x07, // movzx eax, word [rdi]
+        0x0f, 0xb7, 0x4f, 0x02, // movzx ecx, word [rdi+2]
+        0x66, 0x39, 0xc1, // cmp cx, ax
+        0x66, 0x0f, 0x42, 0xc1, // cmovb ax, cx
+        0x66, 0x44, 0x29, 0xf8, // sub ax, r15w
+        0x66, 0x89, 0x07, // mov [rdi], ax
+        0x0f, 0x85, 0xe5, 0x4f, 0x00, 0x00, // jne 0x9000
+        0xc3,
+    ];
+    let b_c16 = v2::compile_block(0x4000, &cmov16_sub, st_cfg, false);
+    assert!(
+        b_c16.code.contains(&0x5310_7d48),
+        "16-bit cmovb + sub ax, r15w should emit direct `lsr w8, w10, #16` (0x53107d48), got {:08x?}",
+        b_c16.code
+    );
+    assert!(
+        !b_c16.code.contains(&0xd340_3d06) && !b_c16.code.contains(&0xb340_3d48),
+        "16-bit reg-dest sub must omit both `ubfx x6, x8, #0, #16` and `bfxil x8, x10, #0, #16`, got {:08x?}",
+        b_c16.code
+    );
+    // Negative control: without `movzx`, upper 48 bits of RAX are unknown -> `bfxil x8, x10, #0, #16` MUST remain!
+    let cmov16_neg = [
+        0x66, 0x39, 0xc1, // cmp cx, ax
+        0x66, 0x0f, 0x42, 0xc1, // cmovb ax, cx
+        0x66, 0x44, 0x29, 0xf8, // sub ax, r15w
+        0x66, 0x89, 0x07, // mov [rdi], ax
+        0x0f, 0x85, 0xec, 0x4f, 0x00, 0x00, // jne 0x9000
+        0xc3,
+    ];
+    let b_c16_neg = v2::compile_block(0x4000, &cmov16_neg, st_cfg, false);
+    assert!(
+        b_c16_neg.code.contains(&0xb340_3d48),
+        "unknown upper bits of RAX must keep `bfxil x8, x10, #0, #16` (0xb3403d48), got {:08x?}",
+        b_c16_neg.code
+    );
+    // Negative control (SEH): `sub word [rdi], r15w; jne 0x9000; ret` -> lazy store MUST stay AFTER `strh`!
+    let sub16_mem = [
+        0x66, 0x44, 0x29, 0x3f, // sub word [rdi], r15w
+        0x0f, 0x85, 0xf6, 0x4f, 0x00, 0x00, // jne 0x9000
+        0xc3,
+    ];
+    let b_s16m = v2::compile_block(0x4000, &sub16_mem, st_cfg, false);
+    let strh_pos = b_s16m
+        .code
+        .iter()
+        .position(|&w| w == 0x7900_034a) // strh w10, [x26]
+        .expect("strh w10, [x26]");
+    let lazy_pos = b_s16m
+        .code
+        .iter()
+        .position(|&w| w == 0xf818_0209) // stur x9, [x16, #-128]
+        .expect("lazy op store");
+    assert!(
+        lazy_pos > strh_pos,
+        "mem_dest 16-bit sub MUST emit lazy-flag store AFTER strh for SEH precision, got {:08x?}",
+        b_s16m.code
+    );
+}

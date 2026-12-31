@@ -813,6 +813,10 @@ pub(crate) struct V2Live {
     /// Index of a loop-closing register `DEC`/`INC` whose incoming CF is saved in host `T2` (`x9[0]`)
     /// and whose lazy-flag materialization is sunk onto loop exit (`DecT2Cf`/`IncT2Cf`).
     pub dec_t2_idx: Option<u16>,
+    /// When `Some(sub)`, emit a 1-time external-entry CF bridge before `offsets[0]` so a loop
+    /// headed at `k = 0` with a leading reg `INC`/`DEC` inherits hardware `NZCV.C` from both
+    /// external entry and all backedges (eliminating per-iteration `BLR hex_v2_flush_flags`).
+    pub loop_hdr_cf_bridge: Option<bool>,
     /// True if instruction `k`'s hardware NZCV is consumed ONLY by unsigned/equality ops (`Z`/`C`, never `N`/`V`).
     pub unsigned_cmp_only: Vec<bool>,
     /// True if instruction `k` must save its pre-op LHS in `T0` (`x6`) for a downstream fault recipe.
@@ -1071,6 +1075,8 @@ pub(crate) fn analyse_v2_into(
     fast_fp: bool,
     allow_loop_peel: bool,
     allow_dec_t2: bool,
+    allow_cf_bridge: bool,
+    is_unaligned: &mut impl FnMut(u64) -> bool,
 ) {
     let n = t.insns.len();
     let linear = t.is_linear;
@@ -1093,6 +1099,7 @@ pub(crate) fn analyse_v2_into(
         out_live.loop_peel_recipe = hex_state::FlagRecipe::NONE;
         out_live.loop_peel_rsp_safe = false;
         out_live.dec_t2_idx = None;
+        out_live.loop_hdr_cf_bridge = None;
         reset_vec(&mut out_live.unsigned_cmp_only, n, false);
         reset_vec(&mut out_live.save_t0, n, false);
         reset_vec(&mut out_live.exit_recipes, n, hex_state::FlagRecipe::NONE);
@@ -1111,8 +1118,12 @@ pub(crate) fn analyse_v2_into(
     // [a, b] lies on the same OS page(s) and cannot fault!
     let mut r_span = [(i64::MAX, i64::MIN); 16];
     let mut w_span = [(i64::MAX, i64::MIN); 16];
+    // Per-GPR proven non-alignment-faulting `(disp & 15)` bitmasks for 2/4/8-byte `LDAPR`/`STLR`
+    // (index 0 = 2B, 1 = 4B, 2 = 8B). Only populated from non-`unaligned_site` stores and
+    // non-`Mov*` loads (which are never `addr_dep_elided`), sound on both LSE2 and non-LSE2 CPUs.
+    let mut proven_mod16 = [[0u16; 3]; 16];
     let mut gpr_max_u = [u64::MAX; 16];
-    let mut active_span: u16 = 0; // bitmask of GPRs with active r_span/w_span
+    let mut active_span: u16 = 0; // bitmask of GPRs with active r_span/w_span/proven_mod16
     let mut active_bound: u16 = 0; // bitmask of GPRs with gpr_max_u < u64::MAX
     let mut aligned16: u16 = 0;
     reset_vec(&mut sc.span_pinned, n, false);
@@ -1178,6 +1189,16 @@ pub(crate) fn analyse_v2_into(
                 to_clear &= to_clear - 1;
                 r_span[r] = (i64::MAX, i64::MIN);
                 w_span[r] = (i64::MAX, i64::MIN);
+                proven_mod16[r] = [0; 3];
+            }
+            // Clear `proven_mod16` even for preserved loop bases (non-escaped RSP doesn't need it).
+            if preserved_mask != 0 {
+                let mut pm = preserved_mask;
+                while pm != 0 {
+                    let r = pm.trailing_zeros() as usize;
+                    pm &= pm - 1;
+                    proven_mod16[r] = [0; 3];
+                }
             }
             active_span &= preserved_mask;
             let mut cb = active_bound;
@@ -1220,14 +1241,25 @@ pub(crate) fn analyse_v2_into(
             let hi = disp.saturating_add(sz);
             let needs_align16 = matches!(i.mnemonic(), Movaps | Movapd | Movdqa);
             let align_ok = !needs_align16 || ((aligned16 & (1u16 << base)) != 0 && (disp & 15) == 0);
+            let is_priv_rsp = base == hex_state::RSP && !rsp_escaped.get(k).copied().unwrap_or(true);
+            let sz_cls = match sz {
+                2 => Some(0usize),
+                4 => Some(1usize),
+                8 => Some(2usize),
+                _ => None,
+            };
+            let mod16_bit = 1u16 << ((disp & 15) as u32);
+            let mod16_ok = sz_cls.is_some_and(|c| (proven_mod16[base][c] & mod16_bit) != 0);
             // Multi-byte LDAPR/STLR can raise EXCEPTION_DATATYPE_MISALIGNMENT even on a proven-valid
-            // page (self-healed via ResetToConsistentState); only suppress `mf` when plain LDR/STR
-            // is guaranteed (1-byte, 16-byte, unordered/single-thread, non-escaped RSP, or aligned16).
+            // page (self-healed via ResetToConsistentState); suppress `mf` only when plain LDR/STR
+            // is guaranteed OR the exact same `(base, disp & 15)` alignment was already proven by
+            // an earlier non-`unaligned_site` LDAPR/STLR of width >= `sz` (sound on LSE2 & non-LSE2!).
             let no_align_fault = !may_align_fault
                 || sz <= 1
                 || sz >= 16
-                || (base == hex_state::RSP && !rsp_escaped.get(k).copied().unwrap_or(true))
-                || ((aligned16 & (1u16 << base)) != 0 && (disp & (sz - 1)) == 0);
+                || is_priv_rsp
+                || ((aligned16 & (1u16 << base)) != 0 && (disp & (sz - 1)) == 0)
+                || mod16_ok;
             let is_write = i.op0_kind() == OpKind::Memory
                 && !matches!(
                     i.mnemonic(),
@@ -1242,6 +1274,17 @@ pub(crate) fn analyse_v2_into(
             // Record this access as proven-valid after `i` succeeds:
             if needs_align16 && (disp & 15) == 0 {
                 aligned16 |= 1u16 << base;
+            }
+            if may_align_fault
+                && !is_priv_rsp
+                && !ro_safe.get(k).copied().unwrap_or(false)
+                && (is_write || !matches!(i.mnemonic(), Mov | Movzx | Movsx | Movsxd))
+                && let Some(c) = sz_cls
+                && !is_unaligned(i.ip())
+            {
+                for ci in 0..=c {
+                    proven_mod16[base][ci] |= mod16_bit;
+                }
             }
             active_span |= 1u16 << base;
             let upd = |sp: &mut (i64, i64)| {
@@ -1300,10 +1343,188 @@ pub(crate) fn analyse_v2_into(
                     }
                 }
             }
+        } else if mf
+            && !mk.is_string()
+            && !i.has_lock_prefix()
+            && ((t.leaf_entry_push[k].is_some()
+                && !mk.has_mem_op()
+                && !matches!(
+                    i.mnemonic(),
+                    Div | Idiv | Push | Pop | Call | Ret | Leave | Enter | Ud2 | Int | Int1 | Int3
+                ))
+                || (t.leaf_entry_push[k].is_none()
+                    && ((i.mnemonic() == Call && i.op0_kind() == OpKind::NearBranch64)
+                        || (i.mnemonic() == Push
+                            && i.op0_kind() != OpKind::Memory
+                            && i.stack_pointer_increment() == -8)
+                        || (i.mnemonic() == Pop
+                            && i.op0_kind() == OpKind::Register
+                            && i.op0_register().is_gpr64()
+                            && i.stack_pointer_increment() == 8))))
+        {
+            // Stack-pointer span theorem for PUSH / POP / direct CALL / inlined leaf push:
+            // RSP accesses use plain `LDR`/`STR` (never alignment-faulting); if the exact
+            // 8-byte slot lies strictly within the proven `< 4096 B` mapped RSP span, it
+            // cannot page-fault!
+            let rsp = hex_state::RSP;
+            let is_pop = i.mnemonic() == Pop && t.leaf_entry_push[k].is_none();
+            let (lo, hi) = if is_pop { (0i64, 8i64) } else { (-8i64, 0i64) };
+            let sp = if is_pop { r_span[rsp] } else { w_span[rsp] };
+            if sp.0 <= lo && hi <= sp.1 && sp.1.saturating_sub(sp.0) <= 4096 {
+                mf = false;
+            }
         }
         faults_arr[k] = mf;
         // Update/invalidate spans & unsigned GPR upper bounds for instructions modifying registers:
-        if i.flow_control() != iced_x86::FlowControl::Next
+        let shift_rsp_span = |r_span: &mut [(i64, i64); 16],
+                              w_span: &mut [(i64, i64); 16],
+                              proven_mod16: &mut [[u16; 3]; 16],
+                              aligned16: &mut u16,
+                              gpr_max_u: &mut [u64; 16],
+                              active_bound: &mut u16,
+                              delta: i64| {
+            let rsp = hex_state::RSP;
+            if r_span[rsp].0 <= r_span[rsp].1 {
+                r_span[rsp] = (
+                    r_span[rsp].0.wrapping_sub(delta),
+                    r_span[rsp].1.wrapping_sub(delta),
+                );
+            }
+            if w_span[rsp].0 <= w_span[rsp].1 {
+                w_span[rsp] = (
+                    w_span[rsp].0.wrapping_sub(delta),
+                    w_span[rsp].1.wrapping_sub(delta),
+                );
+            }
+            let rot = delta.rem_euclid(16) as u32;
+            if rot != 0 {
+                for m in &mut proven_mod16[rsp] {
+                    *m = m.rotate_right(rot);
+                }
+            }
+            if (delta & 15) != 0 {
+                *aligned16 &= !(1u16 << rsp);
+            }
+            gpr_max_u[rsp] = u64::MAX;
+            *active_bound &= !(1u16 << rsp);
+        };
+        let extend_rsp_span = |r_span: &mut [(i64, i64); 16],
+                               w_span: &mut [(i64, i64); 16],
+                               active_span: &mut u16,
+                               lo: i64,
+                               hi: i64,
+                               is_write: bool| {
+            let rsp = hex_state::RSP;
+            *active_span |= 1u16 << rsp;
+            let upd = |sp: &mut (i64, i64)| {
+                if sp.0 > sp.1 {
+                    *sp = (lo, hi);
+                } else {
+                    let nlo = sp.0.min(lo);
+                    let nhi = sp.1.max(hi);
+                    if nhi.saturating_sub(nlo) <= 4096 {
+                        *sp = (nlo, nhi);
+                    } else if hi.saturating_sub(lo) <= 4096 {
+                        *sp = (lo, hi);
+                    }
+                }
+            };
+            upd(&mut r_span[rsp]);
+            if is_write {
+                upd(&mut w_span[rsp]);
+            }
+        };
+        if let Some(iret) = t.inlined_ret[k] {
+            // Inlined leaf RET only adjusts RSP (no opaque call/jump barrier!).
+            let extra = if i.op_count() == 0 {
+                0i64
+            } else {
+                i.immediate16() as i64
+            };
+            let delta = match iret {
+                crate::trace::InlinedRet::Unchecked { .. } => 8i64 + extra,
+                crate::trace::InlinedRet::Checked { .. } => {
+                    extend_rsp_span(&mut r_span, &mut w_span, &mut active_span, 0, 8, false);
+                    8i64 + extra
+                }
+            };
+            shift_rsp_span(
+                &mut r_span,
+                &mut w_span,
+                &mut proven_mod16,
+                &mut aligned16,
+                &mut gpr_max_u,
+                &mut active_bound,
+                delta,
+            );
+        } else if t.leaf_entry_push[k].is_some() {
+            // Inlined leaf entry push writes `[RSP - 8, RSP)` then shifts RSP by -8,
+            // AND still executes the instruction `i` itself (fall through to handle `i`!).
+            extend_rsp_span(&mut r_span, &mut w_span, &mut active_span, -8, 0, true);
+            shift_rsp_span(
+                &mut r_span,
+                &mut w_span,
+                &mut proven_mod16,
+                &mut aligned16,
+                &mut gpr_max_u,
+                &mut active_bound,
+                -8,
+            );
+            // Conservatively invalidate any other GPR clobbered by `i` itself:
+            let clob = meta[k].gpr_write & !(1u16 << hex_state::RSP);
+            let mut cs = clob & active_span;
+            while cs != 0 {
+                let r = cs.trailing_zeros() as usize;
+                cs &= cs - 1;
+                r_span[r] = (i64::MAX, i64::MIN);
+                w_span[r] = (i64::MAX, i64::MIN);
+                proven_mod16[r] = [0; 3];
+            }
+            active_span &= !clob;
+            aligned16 &= !clob;
+            let mut cb = clob & active_bound;
+            while cb != 0 {
+                let r = cb.trailing_zeros() as usize;
+                cb &= cb - 1;
+                gpr_max_u[r] = u64::MAX;
+            }
+            active_bound &= !clob;
+            // Re-apply `SUB/ADD RSP, imm` if `i` itself was `sub/add rsp, imm` at leaf entry!
+            if matches!(i.mnemonic(), Add | Sub)
+                && i.op0_kind() == OpKind::Register
+                && i.op0_register() == iced_x86::Register::RSP
+                && let Ok(imm) = i.try_immediate(1)
+            {
+                let delta = if i.mnemonic() == Sub {
+                    -(imm as i64)
+                } else {
+                    imm as i64
+                };
+                shift_rsp_span(
+                    &mut r_span,
+                    &mut w_span,
+                    &mut proven_mod16,
+                    &mut aligned16,
+                    &mut gpr_max_u,
+                    &mut active_bound,
+                    delta,
+                );
+            } else if i.mnemonic() == Push
+                && i.op0_kind() != OpKind::Memory
+                && i.stack_pointer_increment() == -8
+            {
+                extend_rsp_span(&mut r_span, &mut w_span, &mut active_span, -8, 0, true);
+                shift_rsp_span(
+                    &mut r_span,
+                    &mut w_span,
+                    &mut proven_mod16,
+                    &mut aligned16,
+                    &mut gpr_max_u,
+                    &mut active_bound,
+                    -8,
+                );
+            }
+        } else if i.flow_control() != iced_x86::FlowControl::Next
             || i.is_string_instruction()
             || i.has_lock_prefix()
             || matches!(i.mnemonic(), Call | Ret | Jmp | Leave | Enter)
@@ -1311,10 +1532,50 @@ pub(crate) fn analyse_v2_into(
             if !i.is_jcc_short_or_near() {
                 r_span = [(i64::MAX, i64::MIN); 16];
                 w_span = [(i64::MAX, i64::MIN); 16];
+                proven_mod16 = [[0; 3]; 16];
                 gpr_max_u = [u64::MAX; 16];
                 active_span = 0;
                 active_bound = 0;
                 aligned16 = 0;
+            }
+        } else if i.mnemonic() == Push
+            && i.op0_kind() != OpKind::Memory
+            && i.stack_pointer_increment() == -8
+        {
+            extend_rsp_span(&mut r_span, &mut w_span, &mut active_span, -8, 0, true);
+            shift_rsp_span(
+                &mut r_span,
+                &mut w_span,
+                &mut proven_mod16,
+                &mut aligned16,
+                &mut gpr_max_u,
+                &mut active_bound,
+                -8,
+            );
+        } else if i.mnemonic() == Pop
+            && i.op0_kind() == OpKind::Register
+            && i.op0_register().is_gpr64()
+            && i.stack_pointer_increment() == 8
+        {
+            extend_rsp_span(&mut r_span, &mut w_span, &mut active_span, 0, 8, false);
+            shift_rsp_span(
+                &mut r_span,
+                &mut w_span,
+                &mut proven_mod16,
+                &mut aligned16,
+                &mut gpr_max_u,
+                &mut active_bound,
+                8,
+            );
+            let d = i.op0_register().full_register().number();
+            if d != hex_state::RSP {
+                r_span[d] = (i64::MAX, i64::MIN);
+                w_span[d] = (i64::MAX, i64::MIN);
+                proven_mod16[d] = [0; 3];
+                active_span &= !(1u16 << d);
+                aligned16 &= !(1u16 << d);
+                gpr_max_u[d] = u64::MAX;
+                active_bound &= !(1u16 << d);
             }
         } else if matches!(i.mnemonic(), Add | Sub)
             && i.op0_kind() == OpKind::Register
@@ -1326,18 +1587,15 @@ pub(crate) fn analyse_v2_into(
             } else {
                 imm as i64
             };
-            let rsp = hex_state::RSP;
-            if r_span[rsp].0 <= r_span[rsp].1 {
-                r_span[rsp] = (r_span[rsp].0.wrapping_sub(delta), r_span[rsp].1.wrapping_sub(delta));
-            }
-            if w_span[rsp].0 <= w_span[rsp].1 {
-                w_span[rsp] = (w_span[rsp].0.wrapping_sub(delta), w_span[rsp].1.wrapping_sub(delta));
-            }
-            if (delta & 15) != 0 {
-                aligned16 &= !(1u16 << rsp);
-            }
-            gpr_max_u[rsp] = u64::MAX;
-            active_bound &= !(1u16 << rsp);
+            shift_rsp_span(
+                &mut r_span,
+                &mut w_span,
+                &mut proven_mod16,
+                &mut aligned16,
+                &mut gpr_max_u,
+                &mut active_bound,
+                delta,
+            );
         } else {
             // Compute exact unsigned upper bound for `op0` BEFORE invalidating clobbered regs.
             let m = i.mnemonic();
@@ -1418,6 +1676,7 @@ pub(crate) fn analyse_v2_into(
                 cs &= cs - 1;
                 r_span[r] = (i64::MAX, i64::MIN);
                 w_span[r] = (i64::MAX, i64::MIN);
+                proven_mod16[r] = [0; 3];
             }
             active_span &= !mk.gpr_write;
             aligned16 &= !mk.gpr_write;
@@ -1600,6 +1859,49 @@ pub(crate) fn analyse_v2_into(
     let loop_hdr_rec = &mut sc.loop_hdr_rec;
     reset_vec(&mut sc.loop_hdr_cf, if has_back_edge { n } else { 0 }, None);
     let loop_hdr_cf = &mut sc.loop_hdr_cf;
+    // Detect candidate `k = 0` loop-header CF-seeding bridge: straight-line non-faulting prefix
+    // `0..inc_idx` leading to a 32/64-bit register `INC`/`DEC` inside a loop targeting `k = 0`.
+    let cf_bridge_inc_idx: Option<usize> = if allow_cf_bridge
+        && has_back_edge
+        && !linear
+        && n >= 3
+        && !(0..n).any(|p| t.fall_idx[p] == Some(0))
+        && (0..n).any(|p| t.target_idx[p] == Some(0))
+    {
+        let mut found_inc = None;
+        for m in 0..n.min(4) {
+            let im = &t.insns[m];
+            if (m > 0
+                && (t.fall_idx[m - 1] != Some(m)
+                    || unique_pred[m] != Some(((m - 1) as u16, false))))
+                || faults_arr[m]
+                || t.unsupported == Some(im.ip())
+                || t.leaf_entry_push[m].is_some()
+                || t.inlined_ret[m].is_some()
+            {
+                break;
+            }
+            if matches!(im.mnemonic(), Inc | Dec)
+                && im.op0_kind() == OpKind::Register
+                && matches!(hex_spell::width(im, 0), 32 | 64)
+                && !im.has_lock_prefix()
+            {
+                found_inc = Some(m);
+                break;
+            }
+            if meta[m].flags_write != 0
+                || meta[m].flags_read != 0
+                || im.flow_control() != iced_x86::FlowControl::Next
+                || !preserves_nzcv_in_v2(im, fast_fp)
+            {
+                break;
+            }
+        }
+        found_inc
+    } else {
+        None
+    };
+    let mut loop_hdr_cf_bridge: Option<bool> = None;
     let mut pass1_iter = 0u8;
     'pass1: loop {
     if pass1_iter > 0 {
@@ -1631,6 +1933,16 @@ pub(crate) fn analyse_v2_into(
         taken_state.fill(FwdState::default());
     }
     let mut st = FwdState::default();
+    if let Some(sub) = loop_hdr_cf_bridge {
+        st.nzcv = Some(NzcvState {
+            sub,
+            keeps_cf: false,
+            cf_only: true,
+            fp_cmp: false,
+            prods: [NONE_IDX; 4],
+            count: 0,
+        });
+    }
     for (k, i) in t.insns.iter().enumerate() {
         if k > 0 {
             if linear {
@@ -2300,6 +2612,36 @@ pub(crate) fn analyse_v2_into(
                     }
                 }
             }
+            if cf_bridge_inc_idx.is_some() {
+                let mut sub_opt: Option<bool> = None;
+                let mut ok = true;
+                for kb in 0..n {
+                    if t.target_idx[kb] != Some(0) {
+                        continue;
+                    }
+                    if let Some(nz) = taken_state[kb].nzcv
+                        && !nz.keeps_cf
+                        && !nz.fp_cmp
+                        && nz.count > 0
+                    {
+                        match sub_opt {
+                            None => sub_opt = Some(nz.sub),
+                            Some(prev) if prev == nz.sub => {}
+                            _ => {
+                                ok = false;
+                                break;
+                            }
+                        }
+                    } else {
+                        ok = false;
+                        break;
+                    }
+                }
+                if ok && let Some(sub) = sub_opt {
+                    loop_hdr_cf_bridge = Some(sub);
+                    found = true;
+                }
+            }
             if found {
                 pass1_iter = 1;
                 continue 'pass1;
@@ -2308,6 +2650,24 @@ pub(crate) fn analyse_v2_into(
             // Fixpoint soundness verification: every seeded loop header MUST still have all
             // predecessors (forward and backedge) agreeing on its seeded recipe / CF value!
             let mut broke = false;
+            if let Some(want_sub) = loop_hdr_cf_bridge {
+                let mut ok = true;
+                for kb in 0..n {
+                    if t.target_idx[kb] != Some(0) {
+                        continue;
+                    }
+                    if !(taken_state[kb].nzcv.is_some_and(|nz| {
+                        !nz.keeps_cf && !nz.fp_cmp && nz.sub == want_sub && nz.count > 0
+                    })) {
+                        ok = false;
+                        break;
+                    }
+                }
+                if !ok {
+                    loop_hdr_cf_bridge = None;
+                    broke = true;
+                }
+            }
             for k in 1..n {
                 let want_rec = if enable_recipes { loop_hdr_rec[k] } else { None };
                 let want_cf = loop_hdr_cf[k];
@@ -2347,6 +2707,7 @@ pub(crate) fn analyse_v2_into(
                         loop_hdr_rec.fill(None);
                     }
                     loop_hdr_cf.fill(None);
+                    loop_hdr_cf_bridge = None;
                 }
                 pass1_iter = pass1_iter.saturating_add(1);
                 continue 'pass1;
@@ -2354,6 +2715,35 @@ pub(crate) fn analyse_v2_into(
         }
     }
     break 'pass1;
+    }
+
+    // If `loop_hdr_cf_bridge` succeeded, ensure every backedge producer keeps hardware NZCV
+    // live (preventing `cbz`/`cbnz` fusion on backedges) and pin `1..=inc_idx` against alt-entry.
+    if loop_hdr_cf_bridge.is_some() {
+        if let Some(inc_idx) = cf_bridge_inc_idx
+            && inc_cf_nzcv[inc_idx].is_some()
+        {
+            for kb in 0..n {
+                if t.target_idx[kb] != Some(0) {
+                    continue;
+                }
+                if let Some(nz) = taken_state[kb].nzcv {
+                    for &p in &nz.prods[..nz.count as usize] {
+                        if p != NONE_IDX {
+                            let pi = p as usize;
+                            need_nzcv[pi] = true;
+                            nzcv_users[pi] = nzcv_users[pi].saturating_add(1);
+                            cpsr_cf_needed[pi] = true;
+                        }
+                    }
+                }
+            }
+            for c in &mut clean_entry[1..=inc_idx] {
+                *c = false;
+            }
+        } else {
+            loop_hdr_cf_bridge = None;
+        }
     }
 
     // Validate CpsrC fault recipes (skipped for ~99% of traces):
@@ -3017,9 +3407,17 @@ pub(crate) fn analyse_v2_into(
         }
     }
 
+    if loop_hdr_cf_bridge.is_some()
+        && let Some(inc_idx) = cf_bridge_inc_idx
+        && (mem_out[inc_idx] & F::CF) == 0
+    {
+        loop_hdr_cf_bridge = None;
+    }
+
     out_live.has_t1_recipe = has_t1_recipe;
     out_live.loop_peel_len = loop_peel_len;
     out_live.loop_peel_recipe = loop_peel_recipe;
     out_live.loop_peel_rsp_safe = loop_peel_rsp_safe;
     out_live.dec_t2_idx = dec_t2_idx;
+    out_live.loop_hdr_cf_bridge = loop_hdr_cf_bridge;
 }
