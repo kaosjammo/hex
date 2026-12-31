@@ -265,9 +265,11 @@ impl RoSpanCache {
     }
 
     pub(crate) fn invalidate_range(&self, addr: u64, size: usize) {
-        // Bump generation with SeqCst before clearing slots so any concurrent probe
-        // either observes the new generation after its publish fence or is cleared here.
+        // Fence after bumping `ro_gen`: under C++20/Rust [atomics.order] and ARMv8.3+
+        // FEAT_LRCPC (`LDAPR`), an Acquire load in `read_state` may reorder before
+        // `fetch_add(SeqCst)` unless separated by `fence(SeqCst)` (`dmb ish`).
         self.ro_gen.fetch_add(1, Ordering::SeqCst);
+        fence(Ordering::SeqCst);
         self.ro.invalidate_range(addr, size);
         self.rw.invalidate_range(addr, size);
     }
