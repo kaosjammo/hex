@@ -14,6 +14,7 @@ mod isa;
 mod loops;
 mod lower;
 pub mod pic;
+mod pshufd;
 pub(crate) use isa::supports as supports_ext;
 
 #[cfg(target_arch = "aarch64")]
@@ -1922,6 +1923,8 @@ pub struct V2Scratch {
     cold_fp_daz: Vec<emit::ColdFpCvtPd2DqDaz>,
     out_zext: Vec<[u8; 16]>,
     out_nzcv: Vec<Option<emit::Nzcv>>,
+    live_scratch: liveness::LiveScratch,
+    live: liveness::V2Live,
 }
 
 impl V2Scratch {
@@ -1953,6 +1956,8 @@ impl V2Scratch {
         trim_vec(&mut self.cold_fp_daz, 32, 8);
         trim_vec(&mut self.out_zext, 256, 128);
         trim_vec(&mut self.out_nzcv, 256, 128);
+        self.live_scratch.trim_if_oversized();
+        self.live.trim_if_oversized();
     }
 }
 
@@ -1978,6 +1983,8 @@ impl Default for V2Scratch {
             cold_fp_daz: Vec::new(),
             out_zext: Vec::new(),
             out_nzcv: Vec::new(),
+            live_scratch: liveness::LiveScratch::default(),
+            live: liveness::V2Live::default(),
         }
     }
 }
@@ -3642,7 +3649,7 @@ fn analyze_private_frame_gpr_loop(
             || i.is_stack_instruction()
             || i.is_string_instruction()
             || live.save_t0[k]
-            || (live.mem_out[k] & live.writes[k] as u32) != 0
+            || (live.mem_out[k] & t.meta[k].flags_write as u32) != 0
             || matches!(
                 m,
                 Call | Ret
@@ -3865,8 +3872,8 @@ fn analyze_byte_zero_scan_loop(
             || t.leaf_entry_push[h + 1].is_some()
             || t.inlined_ret[h + 1].is_some()
             || publish_alt[h + 1]
-            || spec_fp_in_win[h]
-            || spec_fp_start[h].is_some()
+            || spec_fp_in_win.get(h).copied().unwrap_or(false)
+            || spec_fp_start.get(h).copied().flatten().is_some()
             || t.fall_idx[h] != Some(h + 1)
         {
             continue;
@@ -4855,7 +4862,7 @@ fn compute_spec_fp_windows(
             } else {
                 sink_recipe[k] = active_sink;
             }
-            let w = l.writes[k] as u32;
+            let w = t.meta[k].flags_write as u32;
             if w != 0 {
                 if (l.mem_out[k] & w) != 0 {
                     active_blocked = false;
@@ -5553,17 +5560,21 @@ pub fn compile_trace_into_scratch(
     };
     let mut ro_load = liveness::SmallArr::<bool, 64>::filled(false, n_insns);
     let mut ro_safe = liveness::SmallArr::<bool, 64>::filled(false, n_insns);
-    for (idx, ins) in t.insns.iter().enumerate() {
-        if ins.is_ip_rel_memory_operand()
-            && (ins.op0_kind() != OpKind::Memory || matches!(ins.mnemonic(), Cmp | Test | Bt | Call | Jmp))
-            && !ins.is_string_instruction()
-            && is_readonly(ins.memory_displacement64())
-        {
-            ro_load[idx] = true;
-            let align_ok = !matches!(ins.mnemonic(), Movaps | Movapd | Movdqa)
-                || (ins.memory_displacement64() & 15) == 0;
-            if align_ok && !matches!(ins.mnemonic(), Call | Jmp) {
-                ro_safe[idx] = true;
+    if t.has_ip_rel_mem {
+        for (idx, ins) in t.insns.iter().enumerate() {
+            if t.meta[idx].has_mem_op()
+                && ins.is_ip_rel_memory_operand()
+                && (ins.op0_kind() != OpKind::Memory
+                    || matches!(ins.mnemonic(), Cmp | Test | Bt | Call | Jmp))
+                && !t.meta[idx].is_string()
+                && is_readonly(ins.memory_displacement64())
+            {
+                ro_load[idx] = true;
+                let align_ok = !matches!(ins.mnemonic(), Movaps | Movapd | Movdqa)
+                    || (ins.memory_displacement64() & 15) == 0;
+                if align_ok && !matches!(ins.mnemonic(), Call | Jmp) {
+                    ro_safe[idx] = true;
+                }
             }
         }
     }
@@ -5629,8 +5640,12 @@ pub fn compile_trace_into_scratch(
     let may_align_fault = !no_tso;
     let mut allow_loop_peel = true;
     let mut allow_dec_t2 = true;
-    let mut live = cfg.dead_flags.then(|| {
-        liveness::analyse_v2(
+    let live_scratch = &mut scratch.live_scratch;
+    let live_buf = &mut scratch.live;
+    if cfg.dead_flags {
+        liveness::analyse_v2_into(
+            live_scratch,
+            live_buf,
             t,
             &unique_pred,
             &ro_safe,
@@ -5640,8 +5655,9 @@ pub fn compile_trace_into_scratch(
             !cfg.strict_fp_nan,
             allow_loop_peel,
             allow_dec_t2,
-        )
-    });
+        );
+    }
+    let has_live = cfg.dead_flags;
     // Multi-entry canonical region publishing: expose safe internal block heads in WARD
     // so subsequent jumps/calls/IBCs into them reuse this compiled region instead of
     // recompiling duplicate copies (cuts compile time, L1i footprint, and split TAGE entries!).
@@ -5688,7 +5704,7 @@ pub fn compile_trace_into_scratch(
                 && t.inlined_ret[idx].is_none()
                 && t.unsupported != Some(ip)
                 && !priv_reach[idx]
-                && live.as_ref().is_none_or(|l| l.clean_entry[idx])
+                && (!has_live || live_buf.clean_entry[idx])
                 && !is_compiled(ip)
             {
                 publish_alt[idx] = true;
@@ -5705,7 +5721,8 @@ pub fn compile_trace_into_scratch(
                 continue;
             }
             let i1 = &t.insns[idx];
-            if !matches!(i1.mnemonic(), Mov | Movzx | Movsx | Movsxd)
+            if !t.meta[idx].has_mem_op()
+                || !matches!(i1.mnemonic(), Mov | Movzx | Movsx | Movsxd)
                 || i1.has_lock_prefix()
                 || i1.op0_kind() != OpKind::Register
                 || !(i1.op0_register().is_gpr64() || i1.op0_register().is_gpr32())
@@ -5725,7 +5742,7 @@ pub fn compile_trace_into_scratch(
                 if t.unsupported == Some(i2.ip()) || t.leaf_entry_push[k2].is_some() || t.inlined_ret[k2].is_some() {
                     break;
                 }
-                let has_mem2 = (0..i2.op_count()).any(|o| i2.op_kind(o) == OpKind::Memory);
+                let has_mem2 = t.meta[k2].has_mem_op();
                 if has_mem2 && i2.mnemonic() != Lea {
                     let loads_mem2 = match i2.mnemonic() {
                         Mov | Movzx | Movsx | Movsxd => i2.op1_kind() == OpKind::Memory,
@@ -5817,36 +5834,58 @@ pub fn compile_trace_into_scratch(
     }
 
     let mut xmm_peek_ranges: Vec<(u64, usize)> = Vec::new();
-    let (xmm_nan_live, xmm_hi64_live, xmm_hi96_live) = analyse_xmm_liveness(
-        t,
-        &ro_safe,
-        live.as_ref().map(|l| &l.may_fault[..]),
-        has_back_edge,
-        &mut read,
-        &mut is_ec,
-        &mut is_readonly,
-        &mut xmm_peek_ranges,
-    );
-    let mut xmm_remap = compute_xmm_remap(t, has_back_edge, cfg.daz_active);
+    let (xmm_nan_live, xmm_hi64_live, xmm_hi96_live) = if t.has_xmm {
+        analyse_xmm_liveness(
+            t,
+            &ro_safe,
+            has_live.then_some(&live_buf.may_fault[..]),
+            has_back_edge,
+            &mut read,
+            &mut is_ec,
+            &mut is_readonly,
+            &mut xmm_peek_ranges,
+        )
+    } else {
+        (
+            liveness::SmallArr::filled(0xffff, 0),
+            liveness::SmallArr::filled(0xffff, 0),
+            liveness::SmallArr::filled(0xffff, 0),
+        )
+    };
+    let mut xmm_remap = if t.has_xmm {
+        compute_xmm_remap(t, has_back_edge, cfg.daz_active)
+    } else {
+        [0xff, 0xff]
+    };
     let mut has_xmm_remap = xmm_remap != [0xff, 0xff];
     if has_xmm_remap {
         publish_alt.fill(false);
     }
-    let (mut spec_fp_in_win, mut spec_fp_start, mut spec_fp_end) = compute_spec_fp_windows(
-        t,
-        live.as_ref(),
-        &joins,
-        &publish_alt,
-        &ro_safe,
-        &xmm_nan_live,
-        xmm_remap,
-        cfg,
-    );
+    let (mut spec_fp_in_win, mut spec_fp_start, mut spec_fp_end) = if t.has_xmm {
+        compute_spec_fp_windows(
+            t,
+            has_live.then_some(&*live_buf),
+            &joins,
+            &publish_alt,
+            &ro_safe,
+            &xmm_nan_live,
+            xmm_remap,
+            cfg,
+        )
+    } else {
+        (
+            liveness::SmallArr::filled(false, 0),
+            liveness::SmallArr::filled(None, 0),
+            liveness::SmallArr::filled(None, 0),
+        )
+    };
     // Forward fixed-point `xmm_hi64_zero` / `xmm_hi96_zero` across CFG joins & loop back-edges:
     // preserves loop-invariant `movsd`/`movss` zero-upper-lane facts (e.g. `trace_ray` `xmm6..12`)!
-    let mut hi64_zero_in = liveness::SmallArr::<u16, 64>::filled(0, if linear { 0 } else { n_insns });
-    let mut hi96_zero_in = liveness::SmallArr::<u16, 64>::filled(0, if linear { 0 } else { n_insns });
-    if !linear && n_insns > 1 {
+    let mut hi64_zero_in =
+        liveness::SmallArr::<u16, 64>::filled(0, if linear || !t.has_xmm { 0 } else { n_insns });
+    let mut hi96_zero_in =
+        liveness::SmallArr::<u16, 64>::filled(0, if linear || !t.has_xmm { 0 } else { n_insns });
+    if !linear && t.has_xmm && n_insns > 1 {
         let mut seen = liveness::SmallArr::<bool, 64>::filled(false, n_insns);
         seen[0] = true;
         for idx in 1..n_insns {
@@ -5936,16 +5975,7 @@ pub fn compile_trace_into_scratch(
         let mut ea_cache = emit::EaCache::None;
         let mut ea_extra = EA_EXTRA_EMPTY;
         let mut mem_cache = MemValCache::default();
-        let has_t1_recipe = live.as_ref().is_some_and(|l| {
-            let is_t1 = |r: &hex_state::FlagRecipe| {
-                r.uses_rhs_reg() && r.rhs_reg == hex_state::SCRATCH_T1
-            };
-            l.fault_recipes.iter().any(is_t1)
-                || l.push_recipes.iter().any(is_t1)
-                || l.exit_recipes.iter().any(is_t1)
-                || l.fall_recipes.iter().any(is_t1)
-                || is_t1(&l.loop_peel_recipe)
-        });
+        let has_t1_recipe = has_live && live_buf.has_t1_recipe;
         // 1-instruction `T0` (`x6`) forwarding after `CMP [base+disp], 0; JE/JNE` -> `MOV/MOVZX dst, [base+disp]`
         // (eliminates the redundant second `LDAPR` in loops like OpenTTD `VehicleTick` `140b06c0f..140b06c1d`!).
         let mut t0_mem: Option<(u8, i32, u8)> = None;
@@ -5957,26 +5987,38 @@ pub fn compile_trace_into_scratch(
             out_zext.resize(n_insns, [0u8; 16]);
             out_nzcv.resize(n_insns, None);
         }
-        let aes_2x_loop = if cfg.has_crypto
+        let aes_2x_loop = if t.has_aes
+            && cfg.has_crypto
             && no_tso
             && has_back_edge
             && !has_xmm_remap
             && t.unsupported.is_none()
         {
-            find_aes_ctr_2x_loop(t, live.as_ref(), &publish_alt)
+            find_aes_ctr_2x_loop(t, has_live.then_some(&*live_buf), &publish_alt)
         } else {
             None
         };
-        let pfl = if aes_2x_loop.is_none() {
+        let pfl = if t.has_xmm
+            && has_back_edge
+            && !linear
+            && t.unsupported.is_none()
+            && aes_2x_loop.is_none()
+        {
             analyze_private_frame_loop(t, cfg, &rsp_escaped, &publish_alt, &spec_fp_end)
         } else {
             None
         };
-        let pf_gpr = if allow_pf_gpr && aes_2x_loop.is_none() && pfl.is_none() {
+        let pf_gpr = if allow_pf_gpr
+            && has_back_edge
+            && !linear
+            && t.unsupported.is_none()
+            && aes_2x_loop.is_none()
+            && pfl.is_none()
+        {
             analyze_private_frame_gpr_loop(
                 t,
                 cfg,
-                live.as_ref(),
+                has_live.then_some(&*live_buf),
                 &rsp_escaped,
                 &publish_alt,
                 &spec_fp_end,
@@ -5993,7 +6035,7 @@ pub fn compile_trace_into_scratch(
         {
             analyze_byte_zero_scan_loop(
                 t,
-                live.as_ref(),
+                has_live.then_some(&*live_buf),
                 &unique_pred,
                 &publish_alt,
                 &spec_fp_in_win,
@@ -6011,7 +6053,7 @@ pub fn compile_trace_into_scratch(
             && pfl.is_none()
             && pf_gpr.is_none()
             && zero_scan.is_none()
-            && live.as_ref().is_none_or(|l| l.dec_t2_idx.is_none())
+            && (!has_live || live_buf.dec_t2_idx.is_none())
         {
             loops::analyze_priv_stack_fold(
                 t,
@@ -6042,7 +6084,7 @@ pub fn compile_trace_into_scratch(
             && pf_gpr.is_none()
             && zero_scan.is_none()
             && priv_stack_fold.is_none()
-            && live.as_ref().is_none_or(|l| l.dec_t2_idx.is_none())
+            && (!has_live || live_buf.dec_t2_idx.is_none())
         {
             loops::analyze_strip_mine_loop(
                 t,
@@ -6062,7 +6104,7 @@ pub fn compile_trace_into_scratch(
             && priv_stack_fold.is_none()
             && strip_mine.is_none()
         {
-            live.as_ref().map_or(0, |l| l.loop_peel_len as usize)
+            if has_live { live_buf.loop_peel_len as usize } else { 0 }
         } else {
             0
         };
@@ -6080,42 +6122,43 @@ pub fn compile_trace_into_scratch(
         // If liveness assumed `0..loop_peel_len` would be peeled (eliding backedge `mem_out`
         // flag stores) but a loop pass suppressed peeling, recompute liveness & `spec_fp_*`
         // with peeling disabled BEFORE emitting code so backedge flags stay 100% SEH-exact!
-        if live.as_ref().is_some_and(|l| l.loop_peel_len > 0) && !loop_peel {
+        if has_live && live_buf.loop_peel_len > 0 && !loop_peel {
             allow_loop_peel = false;
             allow_dec_t2 = false;
-            live = cfg.dead_flags.then(|| {
-                liveness::analyse_v2(
-                    t,
-                    &unique_pred,
-                    &ro_safe,
-                    &rsp_escaped,
-                    may_align_fault,
-                    true,
-                    !cfg.strict_fp_nan,
-                    allow_loop_peel,
-                    allow_dec_t2,
-                )
-            });
-            if let Some(ref l) = live {
-                for idx in 0..n_insns {
-                    if !l.clean_entry[idx] {
-                        publish_alt[idx] = false;
-                    }
+            liveness::analyse_v2_into(
+                live_scratch,
+                live_buf,
+                t,
+                &unique_pred,
+                &ro_safe,
+                &rsp_escaped,
+                may_align_fault,
+                true,
+                !cfg.strict_fp_nan,
+                allow_loop_peel,
+                allow_dec_t2,
+            );
+            for idx in 0..n_insns {
+                if !live_buf.clean_entry[idx] {
+                    publish_alt[idx] = false;
                 }
             }
-            (spec_fp_in_win, spec_fp_start, spec_fp_end) = compute_spec_fp_windows(
-                t,
-                live.as_ref(),
-                &joins,
-                &publish_alt,
-                &ro_safe,
-                &xmm_nan_live,
-                xmm_remap,
-                cfg,
-            );
+            if t.has_xmm {
+                (spec_fp_in_win, spec_fp_start, spec_fp_end) = compute_spec_fp_windows(
+                    t,
+                    Some(&*live_buf),
+                    &joins,
+                    &publish_alt,
+                    &ro_safe,
+                    &xmm_nan_live,
+                    xmm_remap,
+                    cfg,
+                );
+            }
             a.code.clear();
             continue;
         }
+        let live: Option<&liveness::V2Live> = has_live.then_some(&*live_buf);
         let mut retry_no_dec_t2 = false;
         let mut zs_scalar_pos: usize = 0;
         let mut zs_order_mem: bool = false;
@@ -6266,8 +6309,8 @@ pub fn compile_trace_into_scratch(
                     lazy_clear = false;
                     ras_checked = false;
                     aligned16_mask = 0;
-                    xmm_hi64_zero = hi64_zero_in[k];
-                    xmm_hi96_zero = hi96_zero_in[k];
+                    xmm_hi64_zero = hi64_zero_in.get(k).copied().unwrap_or(0);
+                    xmm_hi96_zero = hi96_zero_in.get(k).copied().unwrap_or(0);
                     xmm_alias = [0xffu8; 16];
                 }
             } else {
@@ -6288,8 +6331,8 @@ pub fn compile_trace_into_scratch(
                 t0_mem = None;
                 prev_store = None;
                 aligned16_mask = 0;
-                xmm_hi64_zero = hi64_zero_in[k];
-                xmm_hi96_zero = hi96_zero_in[k];
+                xmm_hi64_zero = hi64_zero_in.get(k).copied().unwrap_or(0);
+                xmm_hi96_zero = hi96_zero_in.get(k).copied().unwrap_or(0);
                 xmm_alias = [0xffu8; 16];
                 if !(t.insns[k - 1].mnemonic() == Call && t.insns[k].ip() == t.insns[k - 1].next_ip()) {
                     ras_checked = false;
@@ -6505,7 +6548,7 @@ pub fn compile_trace_into_scratch(
             }
         }
         let start = a.pos();
-        if let Some(save_mask) = spec_fp_start[k] {
+        if let Some(save_mask) = spec_fp_start.get(k).copied().flatten() {
             emit_spec_fp_save(&mut a, save_mask, xmm_remap);
         }
         if !peel_entry_phase {
@@ -6529,9 +6572,7 @@ pub fn compile_trace_into_scratch(
         let use_lrcpc = cfg.has_lrcpc && !unaligned_site;
         let use_lrcpc2 = cfg.has_lrcpc2 && !unaligned_site;
         let live_out = live.as_ref().map_or(liveness::ALL, |l| l.mem_out[k]);
-        let writes_k = live
-            .as_ref()
-            .map_or_else(|| liveness::writes(i), |l| l.writes[k] as u32);
+        let writes_k = t.meta[k].flags_write as u32;
         let mask = live_out & writes_k;
         let need_nzcv = live.as_ref().is_some_and(|l| l.need_nzcv[k]);
         let recipe = if loop_peel && k < loop_peel_len {
@@ -6657,14 +6698,14 @@ pub fn compile_trace_into_scratch(
             },
             rax_dead,
             aligned16_mask,
-            nan_payload_live: xmm_nan_live[k],
-            xmm_hi64_clobber_ok: xmm_hi64_zero | !xmm_hi64_live[k],
-            xmm_hi96_clobber_ok: xmm_hi96_zero | !xmm_hi96_live[k],
-            xmm_hi64_dead: !xmm_hi64_live[k],
-            xmm_hi96_dead: !xmm_hi96_live[k],
+            nan_payload_live: xmm_nan_live.get(k).copied().unwrap_or(0xffff),
+            xmm_hi64_clobber_ok: xmm_hi64_zero | !xmm_hi64_live.get(k).copied().unwrap_or(0xffff),
+            xmm_hi96_clobber_ok: xmm_hi96_zero | !xmm_hi96_live.get(k).copied().unwrap_or(0xffff),
+            xmm_hi64_dead: !xmm_hi64_live.get(k).copied().unwrap_or(0xffff),
+            xmm_hi96_dead: !xmm_hi96_live.get(k).copied().unwrap_or(0xffff),
             save_t0: live.as_ref().is_some_and(|l| l.save_t0[k]),
             daz_active: cfg.daz_active,
-            spec_fp: spec_fp_in_win[k],
+            spec_fp: spec_fp_in_win.get(k).copied().unwrap_or(false),
             xmm_remap,
             xmm_alias,
             zext_hi32_zero,
@@ -7514,8 +7555,8 @@ pub fn compile_trace_into_scratch(
             && t.fall_idx[k] == Some(k + 1)
             && (linear || !joins[k + 1])
             && !publish_alt[k + 1]
-            && spec_fp_end[k].is_none()
-            && spec_fp_start[k + 1].is_none()
+            && spec_fp_end.get(k).copied().flatten().is_none()
+            && spec_fp_start.get(k + 1).copied().flatten().is_none()
             && t.leaf_entry_push[k + 1].is_none()
             && t.inlined_ret[k + 1].is_none()
             && t.unsupported != Some(t.insns[k + 1].ip())
@@ -7617,10 +7658,7 @@ pub fn compile_trace_into_scratch(
                 &t.insns[k + 1],
                 &t.insns[k + 2],
                 live.as_ref().map_or(liveness::ALL, |l| l.mem_out[k + 2])
-                    & live.as_ref().map_or_else(
-                        || liveness::writes(&t.insns[k + 2]),
-                        |l| l.writes[k + 2] as u32,
-                    ),
+                    & (t.meta[k + 2].flags_write as u32),
                 live.as_ref().is_some_and(|l| l.need_nzcv[k + 2]),
             )
         {
@@ -7648,12 +7686,7 @@ pub fn compile_trace_into_scratch(
             );
             if let Some(nz) = out.nzcv {
                 cur_nzcv = Some(nz);
-            } else if !out.preserved_nzcv
-                || live.as_ref().map_or_else(
-                    || liveness::writes(last) != 0,
-                    |l| l.writes[k + 2] != 0,
-                )
-            {
+            } else if !out.preserved_nzcv || t.meta[k + 2].flags_write != 0 {
                 cur_nzcv = None;
             }
             k += 1;
@@ -7670,6 +7703,127 @@ pub fn compile_trace_into_scratch(
                 Some((ip, n)) if ip.wrapping_add(*n as u64) == last.ip() => *n += last.len(),
                 _ => guest_ranges.push((last.ip(), last.len())),
             }
+            fall = Some(last.next_ip());
+        } else if !no_fuse_peel
+            && k + 2 < t.insns.len()
+            && i.mnemonic() == Mov
+            && t.insns[k + 1].mnemonic() == Shr
+            && t.insns[k + 2].mnemonic() == And
+            && t.fall_idx[k] == Some(k + 1)
+            && t.fall_idx[k + 1] == Some(k + 2)
+            && (linear || (!joins[k + 1] && !joins[k + 2]))
+            && !publish_alt[k + 1]
+            && !publish_alt[k + 2]
+            && t.leaf_entry_push[k + 1].is_none()
+            && t.leaf_entry_push[k + 2].is_none()
+            && t.inlined_ret[k + 1].is_none()
+            && t.inlined_ret[k + 2].is_none()
+            && t.unsupported != Some(t.insns[k + 1].ip())
+            && t.unsupported != Some(t.insns[k + 2].ip())
+            && !live.as_ref().is_some_and(|l| {
+                l.save_t0[k]
+                    || l.save_t0[k + 1]
+                    || l.save_t0[k + 2]
+                    || l.need_nzcv[k + 2]
+                    || l.cpsr_cf_needed[k + 2]
+            })
+            && (live.as_ref().map_or(liveness::ALL, |l| l.mem_out[k + 2])
+                & (t.meta[k + 2].flags_write as u32))
+                == 0
+            && let Some(out_zext_w) =
+                emit::try_fuse_mov_shr_and(&mut a, i, &t.insns[k + 1], &t.insns[k + 2])
+        {
+            if a.pos() != start {
+                insn_map.push(((start * 4) as u32, i.ip(), i.len() as u8));
+            }
+            emitted_map = true;
+            cur_nzcv = None;
+            let mid = &t.insns[k + 1];
+            let last = &t.insns[k + 2];
+            let d_num = i.op0_register().full_register().number();
+            aligned16_mask &= !(1u16 << d_num);
+            zext[d_num] = out_zext_w;
+            mem_cache.update(i, false, false, false, &zext);
+            mem_cache.update(mid, false, false, false, &zext);
+            mem_cache.update(last, false, false, false, &zext);
+            kill_ea_reg(&mut ea_cache, &mut ea_extra, emit::gpr(i.op0_register()));
+            k += 1;
+            offsets[k] = a.pos();
+            guest_len += mid.len();
+            match guest_ranges.last_mut() {
+                Some((ip, n)) if ip.wrapping_add(*n as u64) == mid.ip() => *n += mid.len(),
+                _ => guest_ranges.push((mid.ip(), mid.len())),
+            }
+            k += 1;
+            offsets[k] = a.pos();
+            guest_len += last.len();
+            match guest_ranges.last_mut() {
+                Some((ip, n)) if ip.wrapping_add(*n as u64) == last.ip() => *n += last.len(),
+                _ => guest_ranges.push((last.ip(), last.len())),
+            }
+            fall = Some(last.next_ip());
+        } else if !no_fuse_peel
+            && k + 3 < t.insns.len()
+            && i.mnemonic() == Mov
+            && t.insns[k + 1].mnemonic() == Neg
+            && t.insns[k + 2].mnemonic() == Test
+            && t.fall_idx[k] == Some(k + 1)
+            && t.fall_idx[k + 1] == Some(k + 2)
+            && t.fall_idx[k + 2] == Some(k + 3)
+            && (linear || (!joins[k + 1] && !joins[k + 2] && !joins[k + 3]))
+            && !publish_alt[k + 1]
+            && !publish_alt[k + 2]
+            && !publish_alt[k + 3]
+            && t.leaf_entry_push[k + 1].is_none()
+            && t.leaf_entry_push[k + 2].is_none()
+            && t.leaf_entry_push[k + 3].is_none()
+            && t.inlined_ret[k + 1].is_none()
+            && t.inlined_ret[k + 2].is_none()
+            && t.inlined_ret[k + 3].is_none()
+            && t.unsupported != Some(t.insns[k + 1].ip())
+            && t.unsupported != Some(t.insns[k + 2].ip())
+            && t.unsupported != Some(t.insns[k + 3].ip())
+            && !live.as_ref().is_some_and(|l| {
+                l.save_t0[k]
+                    || l.save_t0[k + 1]
+                    || l.save_t0[k + 2]
+                    || l.save_t0[k + 3]
+                    || l.cpsr_cf_needed[k + 2]
+                    || (l.need_nzcv[k + 2] && l.nzcv_users[k + 2] > 1)
+            })
+            && (live.as_ref().map_or(liveness::ALL, |l| l.mem_out[k + 3])
+                & (t.meta[k + 2].flags_write as u32))
+                == 0
+            && emit::try_fuse_select_neg(
+                &mut a,
+                i,
+                &t.insns[k + 1],
+                &t.insns[k + 2],
+                &t.insns[k + 3],
+            )
+        {
+            if a.pos() != start {
+                insn_map.push(((start * 4) as u32, i.ip(), i.len() as u8));
+            }
+            emitted_map = true;
+            cur_nzcv = None;
+            let last = &t.insns[k + 3];
+            aligned16_mask &= !(1u16 << i.op0_register().full_register().number());
+            update_zext(&mut zext, last);
+            for step in 0..=3 {
+                mem_cache.update(&t.insns[k + step], false, false, false, &zext);
+            }
+            kill_ea_reg(&mut ea_cache, &mut ea_extra, emit::gpr(i.op0_register()));
+            for step in 1..=3 {
+                let ni = &t.insns[k + step];
+                offsets[k + step] = a.pos();
+                guest_len += ni.len();
+                match guest_ranges.last_mut() {
+                    Some((ip, n)) if ip.wrapping_add(*n as u64) == ni.ip() => *n += ni.len(),
+                    _ => guest_ranges.push((ni.ip(), ni.len())),
+                }
+            }
+            k += 3;
             fall = Some(last.next_ip());
         } else if !no_fuse_peel
             && k + 1 < t.insns.len()
@@ -7703,6 +7857,85 @@ pub fn compile_trace_into_scratch(
             }
             fall = Some(next.next_ip());
         } else if !no_fuse_peel
+            && k + 4 < t.insns.len()
+            && i.mnemonic() == Xor
+            && t.insns[k + 1].mnemonic() == Cmp
+            && t.insns[k + 2].mnemonic() == Setae
+            && t.insns[k + 3].mnemonic() == Sbb
+            && t.insns[k + 4].mnemonic() == Add
+            && t.fall_idx[k] == Some(k + 1)
+            && t.fall_idx[k + 1] == Some(k + 2)
+            && t.fall_idx[k + 2] == Some(k + 3)
+            && t.fall_idx[k + 3] == Some(k + 4)
+            && (linear || (!joins[k + 1] && !joins[k + 2] && !joins[k + 3] && !joins[k + 4]))
+            && !publish_alt[k + 1]
+            && !publish_alt[k + 2]
+            && !publish_alt[k + 3]
+            && !publish_alt[k + 4]
+            && t.leaf_entry_push[k + 1].is_none()
+            && t.leaf_entry_push[k + 2].is_none()
+            && t.leaf_entry_push[k + 3].is_none()
+            && t.leaf_entry_push[k + 4].is_none()
+            && t.inlined_ret[k + 1].is_none()
+            && t.inlined_ret[k + 2].is_none()
+            && t.inlined_ret[k + 3].is_none()
+            && t.inlined_ret[k + 4].is_none()
+            && t.unsupported != Some(t.insns[k + 1].ip())
+            && t.unsupported != Some(t.insns[k + 2].ip())
+            && t.unsupported != Some(t.insns[k + 3].ip())
+            && t.unsupported != Some(t.insns[k + 4].ip())
+            && !live.as_ref().is_some_and(|l| {
+                l.save_t0[k]
+                    || l.save_t0[k + 1]
+                    || l.save_t0[k + 2]
+                    || l.save_t0[k + 3]
+                    || l.save_t0[k + 4]
+                    || l.need_nzcv[k + 4]
+                    || l.cpsr_cf_needed[k + 4]
+            })
+            && (live.as_ref().map_or(liveness::ALL, |l| l.mem_out[k + 4])
+                & (t.meta[k + 4].flags_write as u32))
+                == 0
+            && emit::try_fuse_carry_pair(
+                &mut a,
+                i,
+                &t.insns[k + 1],
+                &t.insns[k + 2],
+                &t.insns[k + 3],
+                &t.insns[k + 4],
+            )
+        {
+            if a.pos() != start {
+                insn_map.push(((start * 4) as u32, i.ip(), i.len() as u8));
+            }
+            emitted_map = true;
+            cur_nzcv = None;
+            let d_num = i.op0_register().full_register().number();
+            let t_num = t.insns[k + 3].op0_register().full_register().number();
+            aligned16_mask &= !((1u16 << d_num) | (1u16 << t_num));
+            zext[d_num] = 8;
+            zext[t_num] = 16;
+            for step in 0..=4 {
+                mem_cache.update(&t.insns[k + step], false, false, false, &zext);
+            }
+            kill_ea_reg(&mut ea_cache, &mut ea_extra, emit::gpr(i.op0_register()));
+            kill_ea_reg(
+                &mut ea_cache,
+                &mut ea_extra,
+                emit::gpr(t.insns[k + 3].op0_register()),
+            );
+            for step in 1..=4 {
+                let ni = &t.insns[k + step];
+                offsets[k + step] = a.pos();
+                guest_len += ni.len();
+                match guest_ranges.last_mut() {
+                    Some((ip, n)) if ip.wrapping_add(*n as u64) == ni.ip() => *n += ni.len(),
+                    _ => guest_ranges.push((ni.ip(), ni.len())),
+                }
+            }
+            k += 4;
+            fall = Some(t.insns[k].next_ip());
+        } else if !no_fuse_peel
             && k + 2 < t.insns.len()
             && i.mnemonic() == Xor
             && matches!(t.insns[k + 1].mnemonic(), Cmp | Test)
@@ -7724,10 +7957,7 @@ pub fn compile_trace_into_scratch(
                 &t.insns[k + 1],
                 &t.insns[k + 2],
                 live.as_ref().map_or(liveness::ALL, |l| l.mem_out[k + 2])
-                    & live.as_ref().map_or_else(
-                        || liveness::writes(&t.insns[k + 1]),
-                        |l| l.writes[k + 1] as u32,
-                    ),
+                    & (t.meta[k + 1].flags_write as u32),
             )
         {
             if a.pos() != start {
@@ -7743,6 +7973,70 @@ pub fn compile_trace_into_scratch(
                 &mut ea_cache,
                 &mut ea_extra,
                 i,
+                false,
+                use_lrcpc,
+                cfg.img_anchor,
+                &a.code[start..],
+            );
+            cur_nzcv = out.nzcv;
+            k += 1;
+            offsets[k] = a.pos();
+            guest_len += mid.len();
+            match guest_ranges.last_mut() {
+                Some((ip, n)) if ip.wrapping_add(*n as u64) == mid.ip() => *n += mid.len(),
+                _ => guest_ranges.push((mid.ip(), mid.len())),
+            }
+            k += 1;
+            offsets[k] = a.pos();
+            guest_len += last.len();
+            match guest_ranges.last_mut() {
+                Some((ip, n)) if ip.wrapping_add(*n as u64) == last.ip() => *n += last.len(),
+                _ => guest_ranges.push((last.ip(), last.len())),
+            }
+            fall = Some(last.next_ip());
+        } else if !no_fuse_peel
+            && k + 2 < t.insns.len()
+            && i.mnemonic() == Xor
+            && t.insns[k + 1].mnemonic() == Test
+            && t.fall_idx[k] == Some(k + 1)
+            && t.fall_idx[k + 1] == Some(k + 2)
+            && (linear || (!joins[k + 1] && !joins[k + 2]))
+            && !publish_alt[k + 1]
+            && !publish_alt[k + 2]
+            && t.leaf_entry_push[k + 1].is_none()
+            && t.leaf_entry_push[k + 2].is_none()
+            && t.inlined_ret[k + 1].is_none()
+            && t.inlined_ret[k + 2].is_none()
+            && t.unsupported != Some(t.insns[k + 1].ip())
+            && t.unsupported != Some(t.insns[k + 2].ip())
+            && !live.as_ref().is_some_and(|l| l.save_t0[k] || l.save_t0[k + 1] || l.save_t0[k + 2])
+            && let Some(out) = emit::try_fuse_select_zero(
+                &mut a,
+                i,
+                &t.insns[k + 1],
+                &t.insns[k + 2],
+                live.as_ref().map_or(liveness::ALL, |l| l.mem_out[k + 2])
+                    & (t.meta[k + 1].flags_write as u32),
+                live.as_ref().is_some_and(|l| {
+                    l.cpsr_cf_needed[k + 1] || (l.need_nzcv[k + 1] && l.nzcv_users[k + 1] > 1)
+                }),
+            )
+        {
+            if a.pos() != start {
+                insn_map.push(((start * 4) as u32, i.ip(), i.len() as u8));
+            }
+            emitted_map = true;
+            let mid = &t.insns[k + 1];
+            let last = &t.insns[k + 2];
+            aligned16_mask &= !(1u16 << i.op0_register().full_register().number());
+            update_zext(&mut zext, last);
+            mem_cache.update(i, false, false, false, &zext);
+            mem_cache.update(mid, false, false, false, &zext);
+            mem_cache.update(last, false, false, false, &zext);
+            update_ea_cache(
+                &mut ea_cache,
+                &mut ea_extra,
+                last,
                 false,
                 use_lrcpc,
                 cfg.img_anchor,
@@ -7788,10 +8082,7 @@ pub fn compile_trace_into_scratch(
                 live.as_ref().map_or(liveness::ALL, |l| l.mem_out[k + 2])
                     & {
                         let qi = if matches!(i.mnemonic(), Cmp | Test) { k } else { k + 1 };
-                        live.as_ref().map_or_else(
-                            || liveness::writes(&t.insns[qi]),
-                            |l| l.writes[qi] as u32,
-                        )
+                        t.meta[qi].flags_write as u32
                     },
             )
         {
@@ -7904,9 +8195,10 @@ pub fn compile_trace_into_scratch(
             k += consumed - 1;
             fall = Some(last.next_ip());
         } else if !no_fuse_peel
+            && t.has_xmm
             && k + 1 < t.insns.len()
-            && (emit_ctx.fast_fp || spec_fp_in_win[k])
-            && spec_fp_end[k].is_none()
+            && (emit_ctx.fast_fp || spec_fp_in_win.get(k).copied().unwrap_or(false))
+            && spec_fp_end.get(k).copied().flatten().is_none()
             && (matches!(
                 i.mnemonic(),
                 Addss | Subss | Mulss | Divss | Addsd | Subsd | Mulsd | Divsd
@@ -7925,9 +8217,9 @@ pub fn compile_trace_into_scratch(
                 |idx| {
                     (linear || !joins[idx])
                         && !publish_alt[idx]
-                        && (emit_ctx.fast_fp || spec_fp_in_win[idx])
-                        && spec_fp_start[idx].is_none()
-                        && (idx == k || spec_fp_end[idx - 1].is_none())
+                        && (emit_ctx.fast_fp || spec_fp_in_win.get(idx).copied().unwrap_or(false))
+                        && spec_fp_start.get(idx).copied().flatten().is_none()
+                        && (idx == k || spec_fp_end.get(idx - 1).copied().flatten().is_none())
                         && t.leaf_entry_push[idx].is_none()
                         && t.inlined_ret[idx].is_none()
                         && t.unsupported != Some(t.insns[idx].ip())
@@ -7985,8 +8277,8 @@ pub fn compile_trace_into_scratch(
             && t.fall_idx[k] == Some(k + 1)
             && (linear || !joins[k + 1])
             && !publish_alt[k + 1]
-            && spec_fp_end[k].is_none()
-            && spec_fp_start[k + 1].is_none()
+            && spec_fp_end.get(k).copied().flatten().is_none()
+            && spec_fp_start.get(k + 1).copied().flatten().is_none()
             && t.leaf_entry_push[k + 1].is_none()
             && t.inlined_ret[k + 1].is_none()
             && t.unsupported != Some(t.insns[k + 1].ip())
@@ -8000,12 +8292,12 @@ pub fn compile_trace_into_scratch(
                 let next_order = !no_tso && !next_ro && !next_priv && !addr_dep_elided[k + 1];
                 let ctx1 = emit::EmitCtx {
                     order_memory: next_order,
-                    nan_payload_live: xmm_nan_live[k + 1],
-                    xmm_hi64_clobber_ok: h64_after_i0 | !xmm_hi64_live[k + 1],
-                    xmm_hi96_clobber_ok: h96_after_i0 | !xmm_hi96_live[k + 1],
-                    xmm_hi64_dead: !xmm_hi64_live[k + 1],
-                    xmm_hi96_dead: !xmm_hi96_live[k + 1],
-                    spec_fp: spec_fp_in_win[k + 1],
+                    nan_payload_live: xmm_nan_live.get(k + 1).copied().unwrap_or(0xffff),
+                    xmm_hi64_clobber_ok: h64_after_i0 | !xmm_hi64_live.get(k + 1).copied().unwrap_or(0xffff),
+                    xmm_hi96_clobber_ok: h96_after_i0 | !xmm_hi96_live.get(k + 1).copied().unwrap_or(0xffff),
+                    xmm_hi64_dead: !xmm_hi64_live.get(k + 1).copied().unwrap_or(0xffff),
+                    xmm_hi96_dead: !xmm_hi96_live.get(k + 1).copied().unwrap_or(0xffff),
+                    spec_fp: spec_fp_in_win.get(k + 1).copied().unwrap_or(false),
                     ..emit_ctx
                 };
                 let i1_nf = !can_fault(next_i) || ro_safe[k + 1];
@@ -8071,10 +8363,7 @@ pub fn compile_trace_into_scratch(
                 i,
                 &t.insns[k + 1],
                 live.as_ref().map_or(liveness::ALL, |l| l.mem_out[k + 1])
-                    & live.as_ref().map_or_else(
-                        || liveness::writes(&t.insns[k + 1]),
-                        |l| l.writes[k + 1] as u32,
-                    ),
+                    & (t.meta[k + 1].flags_write as u32),
                 live.as_ref().is_some_and(|l| l.need_nzcv[k + 1]),
             )
         {
@@ -8098,12 +8387,7 @@ pub fn compile_trace_into_scratch(
             );
             if let Some(nz) = out.nzcv {
                 cur_nzcv = Some(nz);
-            } else if !out.preserved_nzcv
-                || live.as_ref().map_or_else(
-                    || liveness::writes(next) != 0,
-                    |l| l.writes[k + 1] != 0,
-                )
-            {
+            } else if !out.preserved_nzcv || t.meta[k + 1].flags_write != 0 {
                 cur_nzcv = None;
             }
             k += 1;
@@ -8126,10 +8410,7 @@ pub fn compile_trace_into_scratch(
             && t.unsupported != Some(t.insns[k + 1].ip())
             && !live.as_ref().is_some_and(|l| l.save_t0[k + 1])
             && (live.as_ref().map_or(liveness::ALL, |l| l.mem_out[k + 1])
-                & live.as_ref().map_or_else(
-                    || liveness::writes(&t.insns[k + 1]),
-                    |l| l.writes[k + 1] as u32,
-                ))
+                & (t.meta[k + 1].flags_write as u32))
                 == 0
             && !live.as_ref().is_some_and(|l| l.need_nzcv[k + 1])
             && emit::try_fuse_lea_inc_dec(&mut a, i, &t.insns[k + 1], emit_ctx)
@@ -8207,10 +8488,7 @@ pub fn compile_trace_into_scratch(
             && t.unsupported != Some(t.insns[k + 1].ip())
             && !live.as_ref().is_some_and(|l| l.save_t0[k + 1])
             && (live.as_ref().map_or(liveness::ALL, |l| l.mem_out[k + 1])
-                & live.as_ref().map_or_else(
-                    || liveness::writes(&t.insns[k + 1]),
-                    |l| l.writes[k + 1] as u32,
-                ))
+                & (t.meta[k + 1].flags_write as u32))
                 == 0
             && !live.as_ref().is_some_and(|l| l.need_nzcv[k + 1])
             && emit::try_fuse_not_sar(&mut a, i, &t.insns[k + 1])
@@ -8263,10 +8541,7 @@ pub fn compile_trace_into_scratch(
             && t.unsupported != Some(t.insns[k + 2].ip())
             && !live.as_ref().is_some_and(|l| l.save_t0[k + 2] || l.need_nzcv[k + 2])
             && (live.as_ref().map_or(liveness::ALL, |l| l.mem_out[k + 2])
-                & live.as_ref().map_or_else(
-                    || liveness::writes(&t.insns[k + 2]),
-                    |l| l.writes[k + 2] as u32,
-                ))
+                & (t.meta[k + 2].flags_write as u32))
                 == 0
             && emit::try_fuse_mov_not_sar(&mut a, i, &t.insns[k + 1], &t.insns[k + 2])
         {
@@ -8323,10 +8598,7 @@ pub fn compile_trace_into_scratch(
                 i,
                 &t.insns[k + 1],
                 live.as_ref().map_or(liveness::ALL, |l| l.mem_out[k + 1])
-                    & live.as_ref().map_or_else(
-                        || liveness::writes(&t.insns[k + 1]),
-                        |l| l.writes[k + 1] as u32,
-                    ),
+                    & (t.meta[k + 1].flags_write as u32),
                 live.as_ref().is_some_and(|l| l.need_nzcv[k + 1]),
                 live.as_ref().is_some_and(|l| l.save_t0[k + 1]),
             )
@@ -8354,12 +8626,7 @@ pub fn compile_trace_into_scratch(
             );
             if let Some(nz) = out.nzcv {
                 cur_nzcv = Some(nz);
-            } else if !out.preserved_nzcv
-                || live.as_ref().map_or_else(
-                    || liveness::writes(next) != 0,
-                    |l| l.writes[k + 1] != 0,
-                )
-            {
+            } else if !out.preserved_nzcv || t.meta[k + 1].flags_write != 0 {
                 cur_nzcv = None;
             }
             k += 1;
@@ -8385,10 +8652,7 @@ pub fn compile_trace_into_scratch(
                 i,
                 &t.insns[k + 1],
                 live.as_ref().map_or(liveness::ALL, |l| l.mem_out[k + 1])
-                    & live.as_ref().map_or_else(
-                        || liveness::writes(&t.insns[k + 1]),
-                        |l| l.writes[k + 1] as u32,
-                    ),
+                    & (t.meta[k + 1].flags_write as u32),
                 live.as_ref().is_some_and(|l| l.need_nzcv[k + 1]),
             )
         {
@@ -8812,9 +9076,7 @@ pub fn compile_trace_into_scratch(
         if !handled_lazy_update && lazy_clear {
             for j in k_start..=k {
                 let ji = &t.insns[j];
-                let wj = live
-                    .as_ref()
-                    .map_or_else(|| liveness::writes(ji) as u16, |l| l.writes[j]);
+                let wj = t.meta[j].flags_write;
                 if wj != 0
                     || matches!(
                         ji.mnemonic(),
@@ -8832,7 +9094,7 @@ pub fn compile_trace_into_scratch(
             out_zext[k] = zext;
             out_nzcv[k] = cur_nzcv;
         }
-        if let Some(end) = spec_fp_end[k] {
+        if let Some(end) = spec_fp_end.get(k).copied().flatten() {
             let nan_start = a.pos();
             if emit_fp_nan_checks(&mut a, end, xmm_remap, &mut cold_fp_deopts) {
                 cur_nzcv = None;
@@ -8941,8 +9203,8 @@ pub fn compile_trace_into_scratch(
             } else {
                 0
             };
-            xmm_hi64_zero = hi64_zero_in[0];
-            xmm_hi96_zero = hi96_zero_in[0];
+            xmm_hi64_zero = hi64_zero_in.get(0).copied().unwrap_or(0);
+            xmm_hi96_zero = hi96_zero_in.get(0).copied().unwrap_or(0);
             xmm_alias = [0xffu8; 16];
             k = 0;
             continue;
@@ -8975,8 +9237,8 @@ pub fn compile_trace_into_scratch(
             t0_mem = None;
             prev_store = None;
             aligned16_mask = 0;
-            xmm_hi64_zero = hi64_zero_in[pg.head];
-            xmm_hi96_zero = hi96_zero_in[pg.head];
+            xmm_hi64_zero = hi64_zero_in.get(pg.head).copied().unwrap_or(0);
+            xmm_hi96_zero = hi96_zero_in.get(pg.head).copied().unwrap_or(0);
             xmm_alias = [0xffu8; 16];
             k = pg.head;
             continue;
@@ -8999,8 +9261,8 @@ pub fn compile_trace_into_scratch(
             } else {
                 0
             };
-            xmm_hi64_zero = hi64_zero_in[0];
-            xmm_hi96_zero = hi96_zero_in[0];
+            xmm_hi64_zero = hi64_zero_in.get(0).copied().unwrap_or(0);
+            xmm_hi96_zero = hi96_zero_in.get(0).copied().unwrap_or(0);
             xmm_alias = [0xffu8; 16];
             k = 0;
             continue;
@@ -9046,8 +9308,10 @@ pub fn compile_trace_into_scratch(
             }
             if retry_no_dec_t2 {
                 allow_dec_t2 = false;
-                live = cfg.dead_flags.then(|| {
-                    liveness::analyse_v2(
+                if has_live {
+                    liveness::analyse_v2_into(
+                        live_scratch,
+                        live_buf,
                         t,
                         &unique_pred,
                         &ro_safe,
@@ -9057,20 +9321,18 @@ pub fn compile_trace_into_scratch(
                         !cfg.strict_fp_nan,
                         allow_loop_peel,
                         allow_dec_t2,
-                    )
-                });
-                if let Some(ref l) = live {
+                    );
                     for idx in 0..n_insns {
-                        if !l.clean_entry[idx] {
+                        if !live_buf.clean_entry[idx] {
                             publish_alt[idx] = false;
                         }
                     }
                 }
             }
-            if retry_no_remap || retry_no_dec_t2 {
+            if t.has_xmm && (retry_no_remap || retry_no_dec_t2) {
                 (spec_fp_in_win, spec_fp_start, spec_fp_end) = compute_spec_fp_windows(
                     t,
-                    live.as_ref(),
+                    has_live.then_some(&*live_buf),
                     &joins,
                     &publish_alt,
                     &ro_safe,
@@ -9239,7 +9501,7 @@ pub fn compile_trace_into_scratch(
                 sm,
                 back_at,
                 t,
-                live.as_ref(),
+                live,
                 cfg.loop_align,
                 &mut branches,
                 &mut internal_sinks,

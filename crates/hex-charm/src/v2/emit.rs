@@ -2208,6 +2208,351 @@ fn pred_cc(i: &I, is_cmp: bool) -> Option<u32> {
     crate::alu::native(i, is_cmp, false)
 }
 
+/// ALCHEMY Wave 2 silicon-cleared `carry_pair` fusion (97 real OpenTTD sites, +21..23.8% A78/X1,
+/// 0 losses across A55/A78/X1):
+/// `XOR D, D / CMP A, 1 / SETAE D.lo8 / SBB T, T / ADD T, C` (`2 <= C <= 4095`, `D != A, T`,
+/// dead flags after `ADD`) -> `CMP A, #1 / CSET WD, HS / ADD T, D, #(C - 1)`.
+pub(super) fn try_fuse_carry_pair(
+    a: &mut Asm,
+    i0: &I,
+    i1: &I,
+    i2: &I,
+    i3: &I,
+    i4: &I,
+) -> bool {
+    if i0.mnemonic() != Xor
+        || i1.mnemonic() != Cmp
+        || i2.mnemonic() != Setae
+        || i3.mnemonic() != Sbb
+        || i4.mnemonic() != Add
+        || i0.has_lock_prefix()
+        || i1.has_lock_prefix()
+        || i3.has_lock_prefix()
+        || i4.has_lock_prefix()
+        || i0.op0_kind() != OpKind::Register
+        || i0.op1_kind() != OpKind::Register
+        || i1.op0_kind() != OpKind::Register
+        || i2.op0_kind() != OpKind::Register
+        || i3.op0_kind() != OpKind::Register
+        || i3.op1_kind() != OpKind::Register
+        || i4.op0_kind() != OpKind::Register
+    {
+        return false;
+    }
+    let w0 = width(i0, 0);
+    let w1 = width(i1, 0);
+    let w3 = width(i3, 0);
+    let w4 = width(i4, 0);
+    if !matches!(w0, 32 | 64)
+        || !matches!(w1, 32 | 64)
+        || !matches!(w3, 32 | 64)
+        || w4 != w3
+        || i0.op0_register() != i0.op1_register()
+        || !i2.op0_register().is_gpr8()
+        || is_high_byte(i2.op0_register())
+        || i3.op0_register() != i3.op1_register()
+        || i4.op0_register() != i3.op0_register()
+    {
+        return false;
+    }
+    let d_full = i0.op0_register().full_register();
+    let a_full = i1.op0_register().full_register();
+    let t_full = i3.op0_register().full_register();
+    if i2.op0_register().full_register() != d_full
+        || d_full == a_full
+        || d_full == t_full
+        || d_full == Reg::RSP
+        || a_full == Reg::RSP
+        || t_full == Reg::RSP
+    {
+        return false;
+    }
+    let Ok(cmp_imm) = i1.try_immediate(1) else {
+        return false;
+    };
+    let cmp_val = if w1 == 32 { cmp_imm as u32 as u64 } else { cmp_imm };
+    if cmp_val != 1 {
+        return false;
+    }
+    let Ok(add_imm) = i4.try_immediate(1) else {
+        return false;
+    };
+    let c = if w4 == 32 { add_imm as u32 as u64 } else { add_imm };
+    if !(2..=4095).contains(&c) {
+        return false;
+    }
+    let d_h = gpr(d_full);
+    let a_h = gpr(a_full);
+    let t_h = gpr(t_full);
+    a.sub_imm(ZR, a_h, 1, false, w1, true); // cmp wa/xa, #1
+    a.emit(0x1a9f_37e0 | d_h); // cset wd, hs (zero-extends xd!)
+    a.add_imm(t_h, d_h, (c - 1) as u32, false, w4, false); // add wt/xt, wd/xd, #(C-1)
+    true
+}
+
+/// ALCHEMY Wave 2 silicon-cleared `select_zero` fusion (47 real sites, +8..31.9% bare,
+/// 0 losses across A55/A78/X1):
+/// `XOR D, D / TEST A, A / CMOVcc D, X` (`D != A, X`, no RSP) -> `TST A, A / CSEL D, X, ZR, cc`.
+/// Supports full-width 32/64-bit `TEST` (`EQ/NE/GT/LE/MI/PL/LT/GE`) and low-byte 8-bit `TEST`
+/// (`EQ/NE`, dead flags after `CMOVcc`).
+pub(super) fn try_fuse_select_zero(
+    a: &mut Asm,
+    i0: &I,
+    i1: &I,
+    i2: &I,
+    mask1: u32,
+    nzcv_live_after: bool,
+) -> Option<Outcome> {
+    if i0.mnemonic() != Xor
+        || i1.mnemonic() != Test
+        || i0.has_lock_prefix()
+        || i1.has_lock_prefix()
+        || i2.has_lock_prefix()
+        || i0.op0_kind() != OpKind::Register
+        || i0.op1_kind() != OpKind::Register
+        || i1.op0_kind() != OpKind::Register
+        || i1.op1_kind() != OpKind::Register
+        || i2.op0_kind() != OpKind::Register
+        || i2.op1_kind() != OpKind::Register
+        || !i0.op0_register().is_gpr()
+        || !i1.op0_register().is_gpr()
+        || !i2.op0_register().is_gpr()
+        || !i2.op1_register().is_gpr()
+    {
+        return None;
+    }
+    let w0 = width(i0, 0);
+    let w1 = width(i1, 0);
+    let w2 = width(i2, 0);
+    if !matches!(w0, 32 | 64)
+        || !matches!(w1, 8 | 32 | 64)
+        || !matches!(w2, 32 | 64)
+        || i0.op0_register() != i0.op1_register()
+        || i1.op0_register() != i1.op1_register()
+        || (w1 == 8 && is_high_byte(i1.op0_register()))
+    {
+        return None;
+    }
+    let d_full = i0.op0_register().full_register();
+    let a_full = i1.op0_register().full_register();
+    let x_full = i2.op1_register().full_register();
+    if i2.op0_register().full_register() != d_full
+        || d_full == a_full
+        || d_full == x_full
+        || d_full == Reg::RSP
+        || a_full == Reg::RSP
+        || x_full == Reg::RSP
+    {
+        return None;
+    }
+    let cc = if w1 == 8 {
+        if mask1 != 0 || nzcv_live_after {
+            return None;
+        }
+        match i2.mnemonic() {
+            Cmove => EQ,
+            Cmovne => NE,
+            _ => return None,
+        }
+    } else {
+        match i2.mnemonic() {
+            Cmove => EQ,
+            Cmovne => NE,
+            Cmovs => 4,       // MI
+            Cmovns => 5,      // PL
+            Cmovl => LT,      // LT (V=0 after ANDS -> N==1)
+            Cmovge => LT ^ 1, // GE (V=0 after ANDS -> N==0)
+            Cmovg => 12,      // GT (Z==0 && N==V -> Z==0 && N==0)
+            Cmovle => 13,     // LE (Z==1 || N!=V -> Z==1 || N==1)
+            _ => return None,
+        }
+    };
+    let d_h = gpr(d_full);
+    let a_h = gpr(a_full);
+    let x_h = gpr(x_full);
+    let sf2 = u32::from(w2 == 64) << 31;
+    if w1 == 8 {
+        a.emit(0x7200_1c1f | (a_h << 5)); // tst wa, #0xff
+        a.emit(sf2 | 0x1a80_0000 | (ZR << 16) | (cc << 12) | (x_h << 5) | d_h); // csel d, x, zr, cc
+        Some(Outcome::clobber())
+    } else {
+        let sf1 = u32::from(w1 == 64) << 31;
+        a.op(sf1 | 0x6a00_0000, ZR, a_h, a_h); // tst wa/xa, wa/xa
+        if mask1 != 0 {
+            emit_store_lazy_logic(a, w1, a_h);
+        }
+        a.emit(sf2 | 0x1a80_0000 | (ZR << 16) | (cc << 12) | (x_h << 5) | d_h); // csel d, x, zr, cc
+        Some(Outcome::set(Nzcv::int(false, false, false)))
+    }
+}
+
+/// ALCHEMY Wave 2 silicon-cleared `select_neg` fusion (15 real sites, +33..48.4% across
+/// A55/A78/X1):
+/// `MOV D, S / NEG D / TEST A, A / CMOVcc D, S` (`D != S, A`, dead flags after `CMOVcc`)
+/// -> `TST WA, #255` (or `TST A, A`) `/ CNEG D, S, inv(cc)` (`CSNEG D, S, S, cc`).
+pub(super) fn try_fuse_select_neg(a: &mut Asm, i0: &I, i1: &I, i2: &I, i3: &I) -> bool {
+    if i0.mnemonic() != Mov
+        || i1.mnemonic() != Neg
+        || i2.mnemonic() != Test
+        || i0.has_lock_prefix()
+        || i1.has_lock_prefix()
+        || i2.has_lock_prefix()
+        || i3.has_lock_prefix()
+        || i0.op0_kind() != OpKind::Register
+        || i0.op1_kind() != OpKind::Register
+        || i1.op0_kind() != OpKind::Register
+        || i2.op0_kind() != OpKind::Register
+        || i2.op1_kind() != OpKind::Register
+        || i3.op0_kind() != OpKind::Register
+        || i3.op1_kind() != OpKind::Register
+        || !i0.op0_register().is_gpr()
+        || !i0.op1_register().is_gpr()
+        || !i2.op0_register().is_gpr()
+    {
+        return false;
+    }
+    let w = width(i0, 0);
+    let w2 = width(i2, 0);
+    if !matches!(w, 32 | 64)
+        || width(i1, 0) != w
+        || width(i3, 0) != w
+        || !matches!(w2, 8 | 32 | 64)
+        || i1.op0_register() != i0.op0_register()
+        || i2.op0_register() != i2.op1_register()
+        || (w2 == 8 && is_high_byte(i2.op0_register()))
+        || i3.op0_register() != i0.op0_register()
+        || i3.op1_register() != i0.op1_register()
+    {
+        return false;
+    }
+    let d_full = i0.op0_register().full_register();
+    let s_full = i0.op1_register().full_register();
+    let a_full = i2.op0_register().full_register();
+    if d_full == s_full
+        || d_full == a_full
+        || d_full == Reg::RSP
+        || s_full == Reg::RSP
+        || a_full == Reg::RSP
+    {
+        return false;
+    }
+    let Some(cc) = (if w2 == 8 {
+        match i3.mnemonic() {
+            Cmove => Some(EQ),
+            Cmovne => Some(NE),
+            _ => None,
+        }
+    } else {
+        match i3.mnemonic() {
+            Cmove => Some(EQ),
+            Cmovne => Some(NE),
+            Cmovs => Some(4),
+            Cmovns => Some(5),
+            Cmovl => Some(LT),
+            Cmovge => Some(LT ^ 1),
+            Cmovg => Some(12),
+            Cmovle => Some(13),
+            _ => None,
+        }
+    }) else {
+        return false;
+    };
+    let d_h = gpr(d_full);
+    let s_h = gpr(s_full);
+    let a_h = gpr(a_full);
+    if w2 == 8 {
+        a.emit(0x7200_1c1f | (a_h << 5)); // tst wa, #0xff
+    } else {
+        let sf2 = u32::from(w2 == 64) << 31;
+        a.op(sf2 | 0x6a00_0000, ZR, a_h, a_h); // tst wa/xa, wa/xa
+    }
+    let sf = u32::from(w == 64) << 31;
+    // csneg wd/xd, ws/xs, ws/xs, cc == cneg d, s, inv(cc) (if cc { d = s } else { d = -s })
+    a.emit(sf | 0x5a80_0400 | (s_h << 16) | (cc << 12) | (s_h << 5) | d_h);
+    true
+}
+
+/// ALCHEMY Wave 2 silicon-cleared `extract` fusion (49 real sites, +20..48.2% across
+/// A55/A78/X1):
+/// `MOV D, S / SHR D, #k / AND D, #mask` (`0 < k < w`, positive low mask of `m` ones,
+/// dead flags after `AND`) -> single `UBFX D, S, #k, #m`.
+/// Returns `Some(zext_width)` on success (`8`, `16`, `32`, or `0`).
+pub(super) fn try_fuse_mov_shr_and(a: &mut Asm, i0: &I, i1: &I, i2: &I) -> Option<u8> {
+    if i0.mnemonic() != Mov
+        || i1.mnemonic() != Shr
+        || i2.mnemonic() != And
+        || i0.has_lock_prefix()
+        || i1.has_lock_prefix()
+        || i2.has_lock_prefix()
+        || i0.op0_kind() != OpKind::Register
+        || i0.op1_kind() != OpKind::Register
+        || i1.op0_kind() != OpKind::Register
+        || i2.op0_kind() != OpKind::Register
+        || !i0.op0_register().is_gpr()
+        || !i0.op1_register().is_gpr()
+    {
+        return None;
+    }
+    let w0 = width(i0, 0);
+    let w1 = width(i1, 0);
+    let w2 = width(i2, 0);
+    if !matches!(w0, 32 | 64)
+        || w1 != w0
+        || !matches!(w2, 32 | 64)
+        || (w0 == 32 && w2 == 64)
+        || i1.op0_register() != i0.op0_register()
+    {
+        return None;
+    }
+    let d_full = i0.op0_register().full_register();
+    let s_full = i0.op1_register().full_register();
+    if d_full == s_full
+        || i2.op0_register().full_register() != d_full
+        || d_full == Reg::RSP
+        || s_full == Reg::RSP
+    {
+        return None;
+    }
+    let k = (i1.try_immediate(1).ok()? as u32) & (w0 - 1);
+    if k == 0 {
+        return None;
+    }
+    let raw_mask = i2.try_immediate(1).ok()?;
+    let mask_val = if w2 == 32 {
+        raw_mask as u32 as u64
+    } else {
+        raw_mask
+    };
+    if mask_val == 0 || (mask_val & mask_val.wrapping_add(1)) != 0 {
+        return None;
+    }
+    let m = mask_val.trailing_ones();
+    let eff_m = m.min(w0 - k);
+    if eff_m == 0 || eff_m >= w0 {
+        return None;
+    }
+    let d_h = gpr(d_full);
+    let s_h = gpr(s_full);
+    if w0 == 64 {
+        let immr = k & 63;
+        let imms = (k + eff_m - 1) & 63;
+        a.emit(0xd340_0000 | (immr << 16) | (imms << 10) | (s_h << 5) | d_h); // ubfx xd, xs, #k, #eff_m
+    } else {
+        let immr = k & 31;
+        let imms = (k + eff_m - 1) & 31;
+        a.emit(0x5300_0000 | (immr << 16) | (imms << 10) | (s_h << 5) | d_h); // ubfx wd, ws, #k, #eff_m
+    }
+    Some(if eff_m <= 8 {
+        8
+    } else if eff_m <= 16 {
+        16
+    } else if eff_m <= 32 {
+        32
+    } else {
+        0
+    })
+}
+
 /// ALCHEMY silicon-cleared `zero_set` fusion (24/24 wins, +29.5%..+73.7% across A55/A78/X1):
 /// `XOR D, D / CMP|TEST A, B / SETcc D.lo8` (guard `D != A, B`) -> `CMP|TST A, B / CSET WD, cond`.
 pub(super) fn try_fuse_zero_set(
@@ -2855,8 +3200,28 @@ pub(super) fn try_fuse_simd_pair(
         }
         return true;
     }
-    if i1.op1_kind() == OpKind::Register && i1.op1_register() != i0.op0_register() {
-        let m_reg = i1.op1_register();
+    // 3-address `movdqa/movaps/... d, s; pshufd d, d, imm8` -> optimal distinct-source NEON shuffle!
+    if m1 == Pshufd
+        && i1.op1_kind() == OpKind::Register
+        && i1.op1_register() == i0.op0_register()
+        && s_reg.is_xmm()
+    {
+        let s = if let Some(v) = xmm_host(s_reg, ctx1.xmm_remap) {
+            v
+        } else {
+            a.vldr_uimm(14, 17, off::xmm(s_reg.number()), 128);
+            14
+        };
+        super::pshufd::emit_pshufd(a, d, s, i1.immediate8());
+        return true;
+    }
+    if i1.op1_kind() == OpKind::Register {
+        // Forward `s_reg` for EVERY read of `i0.op0_register()`, including when `i1.op1 == i0.op0`!
+        let m_reg = if i1.op1_register() == i0.op0_register() {
+            s_reg
+        } else {
+            i1.op1_register()
+        };
         // 3-address `movaps/movapd/movdqa d, s; shufps d, s, 0x00/0x55/0xaa/0xff` -> 1-insn `dup vd.4s, vs.s[lane]`!
         if m1 == Shufps
             && s_reg == m_reg
@@ -2874,7 +3239,7 @@ pub(super) fn try_fuse_simd_pair(
             }
             return true;
         }
-        // Fast 3-address reg-reg bitwise, integer, and unpack ops (also supports spilled s == m!).
+        // Fast 3-address reg-reg bitwise, integer, compare, min/max, and unpack ops (also spilled s == m!).
         if let (Some(s), Some(m)) = (
             xmm_host(s_reg, ctx1.xmm_remap),
             xmm_host(m_reg, ctx1.xmm_remap),
@@ -2893,6 +3258,20 @@ pub(super) fn try_fuse_simd_pair(
                 Psubd => Some(0x6ea0_8400 | (m << 16) | (s << 5) | d),
                 Psubq => Some(0x6ee0_8400 | (m << 16) | (s << 5) | d),
                 Pmullw => Some(0x4e60_9c00 | (m << 16) | (s << 5) | d),
+                Pcmpeqb => Some(0x6e20_8c00 | (m << 16) | (s << 5) | d),
+                Pcmpeqw => Some(0x6e60_8c00 | (m << 16) | (s << 5) | d),
+                Pcmpeqd => Some(0x6ea0_8c00 | (m << 16) | (s << 5) | d),
+                Pcmpgtb => Some(0x4e20_3400 | (m << 16) | (s << 5) | d),
+                Pcmpgtw => Some(0x4e60_3400 | (m << 16) | (s << 5) | d),
+                Pcmpgtd => Some(0x4ea0_3400 | (m << 16) | (s << 5) | d),
+                Pmaxsw => Some(0x4e60_6400 | (m << 16) | (s << 5) | d),
+                Pminsw => Some(0x4e60_6c00 | (m << 16) | (s << 5) | d),
+                Pmaxub => Some(0x6e20_6400 | (m << 16) | (s << 5) | d),
+                Pminub => Some(0x6e20_6c00 | (m << 16) | (s << 5) | d),
+                Punpcklbw => Some(0x4e00_3800 | (m << 16) | (s << 5) | d),
+                Punpckhbw => Some(0x4e00_7800 | (m << 16) | (s << 5) | d),
+                Punpcklwd => Some(0x4e40_3800 | (m << 16) | (s << 5) | d),
+                Punpckhwd => Some(0x4e40_7800 | (m << 16) | (s << 5) | d),
                 Unpcklps | Punpckldq => Some(0x4e80_3800 | (m << 16) | (s << 5) | d),
                 Unpckhps | Punpckhdq => Some(0x4e80_7800 | (m << 16) | (s << 5) | d),
                 Unpcklpd | Punpcklqdq => Some(0x4ec0_3800 | (m << 16) | (s << 5) | d),
@@ -2906,6 +3285,10 @@ pub(super) fn try_fuse_simd_pair(
         } else if s_reg == m_reg && s_reg.is_xmm() {
             // Spilled xmm14/15 duplicated into a host register via unpack (`movapd xmm0, xmm15; unpckhpd xmm0, xmm15`)!
             let base = match m1 {
+                Punpcklbw => Some(0x4e00_3800u32),
+                Punpckhbw => Some(0x4e00_7800u32),
+                Punpcklwd => Some(0x4e40_3800u32),
+                Punpckhwd => Some(0x4e40_7800u32),
                 Unpcklps | Punpckldq => Some(0x4e80_3800u32),
                 Unpckhps | Punpckhdq => Some(0x4e80_7800u32),
                 Unpcklpd | Punpcklqdq => Some(0x4ec0_3800u32),
@@ -6936,39 +7319,7 @@ fn emit_simd_fast(
             let Some(s) = load_xmm(a, i, 1, 128, 14, ctx) else {
                 return Outcome::UNHANDLED;
             };
-            let imm = i.immediate8();
-            match imm {
-                0xe4 => {
-                    if d != s {
-                        a.emit(0x4ea01c00 | (s << 16) | (s << 5) | d);
-                    }
-                }
-                0x00 | 0x55 | 0xaa | 0xff => {
-                    let idx = (imm & 3) as u32;
-                    let imm5 = (idx << 3) | 4;
-                    a.emit(0x4e000400 | (imm5 << 16) | (s << 5) | d);
-                }
-                0x44 => a.emit(0x4e080400 | (s << 5) | d),
-                0xee => a.emit(0x4e180400 | (s << 5) | d),
-                0x39 => a.emit(0x6e002000 | (s << 16) | (s << 5) | d),
-                0x4e => a.emit(0x6e004000 | (s << 16) | (s << 5) | d),
-                0x93 => a.emit(0x6e006000 | (s << 16) | (s << 5) | d),
-                0xb1 => a.emit(0x4ea00800 | (s << 5) | d),
-                0x1b => {
-                    a.emit(0x4ea00800 | (s << 5) | d);
-                    a.emit(0x6e004000 | (d << 16) | (d << 5) | d);
-                }
-                _ => {
-                    let tmp = if d == s { 15 } else { d };
-                    for k in 0..4u32 {
-                        let idx = ((imm as u32) >> (2 * k)) & 3;
-                        a.emit(0x6e040400 | (k << 19) | (idx << 13) | (s << 5) | tmp);
-                    }
-                    if tmp != d {
-                        a.emit(0x4ea01c00 | (tmp << 16) | (tmp << 5) | d);
-                    }
-                }
-            }
+            super::pshufd::emit_pshufd(a, d, s, i.immediate8());
             Outcome::keep()
         }
         Psllw | Pslld | Psllq | Psrlw | Psrld | Psrlq | Psraw | Psrad

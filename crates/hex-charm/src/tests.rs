@@ -2884,3 +2884,336 @@ fn v2_wave7_priv_stack_fold_strip_mine_and_loop_align() {
         );
     }
 }
+
+#[test]
+fn v2_wave8_insn_meta_parity_and_peepholes() {
+    use crate::{liveness, trace::Trace};
+    use iced_x86::Mnemonic::*;
+
+    let st_cfg = CharmConfig {
+        single_thread: true,
+        has_lrcpc: true,
+        has_lse: true,
+        ..CharmConfig::default()
+    };
+    let mt_cfg = CharmConfig {
+        single_thread: false,
+        has_lrcpc: true,
+        has_lse: true,
+        escape_tso: true,
+        ..CharmConfig::default()
+    };
+
+    // 1. Precomputed `InsnMeta` parity against legacy `liveness::{clobbers_gpr, writes, kills, may_fault}`
+    // across a broad instruction corpus (ALU, shifts, implicit GPR/flag writers, SIMD, memory, RIP-rel).
+    const META_CORPUS: &[&[u8]] = &[
+        &[0x01, 0xd8, 0xc3],                               // add eax, ebx; ret
+        &[0x48, 0x29, 0xd1, 0xc3],                         // sub rcx, rdx; ret
+        &[0x48, 0x83, 0xc0, 0x05, 0xc3],                   // add rax, 5; ret
+        &[0x48, 0x87, 0xc3, 0xc3],                         // xchg rax, rbx; ret
+        &[0x48, 0x0f, 0xc1, 0xd8, 0xc3],                   // xadd rax, rbx; ret
+        &[0x48, 0x0f, 0xb1, 0xd1, 0xc3],                   // cmpxchg rcx, rdx; ret
+        &[0x48, 0x0f, 0xc7, 0x0f, 0xc3],                   // cmpxchg16b [rdi]; ret
+        &[0x48, 0xf7, 0xe3, 0xc3],                         // mul rbx; ret
+        &[0x48, 0xf7, 0xfb, 0xc3],                         // idiv rbx; ret
+        &[0xc4, 0xe2, 0xe3, 0xf6, 0xc1, 0xc3],             // mulx eax, ebx, ecx; ret
+        &[0x99, 0x48, 0x99, 0x98, 0x48, 0x98, 0xc3],       // cdq; cqo; cwde; cdqe; ret
+        &[0x9f, 0x9e, 0xd7, 0xc3],                         // lahf; sahf; xlatb; ret
+        &[0x0f, 0xa2, 0x0f, 0x31, 0x0f, 0x01, 0xf9, 0xc3], // cpuid; rdtsc; rdtscp; ret
+        &[0x50, 0x5b, 0xc9, 0xc3],                         // push rax; pop rbx; leave; ret
+        &[0xf3, 0xa4, 0xf3, 0x48, 0xab, 0xc3],             // rep movsb; rep stosq; ret
+        &[0x48, 0x8b, 0x05, 0x10, 0x00, 0x00, 0x00, 0xc3], // mov rax, [rip+0x10]; ret
+        &[0x48, 0x8d, 0x05, 0x10, 0x00, 0x00, 0x00, 0xc3], // lea rax, [rip+0x10]; ret
+        &[0x0f, 0x1f, 0x00, 0x48, 0x89, 0x5c, 0x24, 0x08, 0xc3], // nop [rax]; mov [rsp+8], rbx; ret
+        &[0x66, 0x0f, 0x3a, 0x63, 0xc1, 0x08, 0xc3],       // pcmpistri xmm0, xmm1, 8; ret
+        &[0x66, 0x0f, 0x70, 0xd1, 0xd8, 0xc3],             // pshufd xmm2, xmm1, 0xd8; ret
+        &[0x66, 0x0f, 0xf7, 0xc1, 0xc3],                   // maskmovdqu xmm0, xmm1; ret
+        &[0x48, 0x19, 0xdb, 0x48, 0xff, 0xc0, 0xc3],       // sbb rbx, rbx; inc rax; ret
+    ];
+    for bytes in META_CORPUS {
+        let t = Trace::decode(0x4000, st_cfg, |addr, dst| {
+            let off = addr.wrapping_sub(0x4000) as usize;
+            if off >= bytes.len() {
+                return 0;
+            }
+            let n = (bytes.len() - off).min(dst.len());
+            dst[..n].copy_from_slice(&bytes[off..off + n]);
+            n
+        });
+        assert_eq!(t.insns.len(), t.meta.len());
+        for (idx, ins) in t.insns.iter().enumerate() {
+            let m = t.meta[idx];
+            for r in 0..16u8 {
+                assert_eq!(
+                    m.clobbers_gpr(r),
+                    liveness::clobbers_gpr(ins, r),
+                    "clobbers_gpr mismatch for {ins:?} reg={r}"
+                );
+            }
+            assert_eq!(m.flags_write as u32, liveness::writes(ins), "flags_write mismatch for {ins:?}");
+            assert_eq!(m.flags_kill as u32, liveness::kills(ins), "flags_kill mismatch for {ins:?}");
+            assert_eq!(
+                m.flags_read as u32,
+                ins.rflags_read() & liveness::ALL,
+                "flags_read mismatch for {ins:?}"
+            );
+            assert_eq!(m.may_fault(), liveness::may_fault(ins), "may_fault mismatch for {ins:?}");
+            if ins.mnemonic() == Maskmovdqu {
+                assert!(m.writes_mem(), "maskmovdqu must set writes_mem");
+            }
+            if ins.mnemonic() == Lea || ins.mnemonic() == Nop {
+                assert!(
+                    !m.writes_mem() && (m.bits & crate::trace::META_READS_MEM) == 0,
+                    "{ins:?} must not mark mem read/write"
+                );
+            }
+        }
+    }
+
+    // 2. Optimal `PSHUFD` NEON lane lowering (OpenTTD 0x00bda606 mask 0xD8 + copy fusion + all 256 masks).
+    // pshufd xmm2, xmm1, 0xd8; ret -> rev64 v2.4s, v1.4s (0x4ea00822) + uzp2 v2.4s, v2.4s, v1.4s (0x4e815842)
+    let pshufd_d8 = [0x66, 0x0f, 0x70, 0xd1, 0xd8, 0xc3];
+    let b_d8 = v2::compile_block(0x4000, &pshufd_d8, mt_cfg, false);
+    assert!(
+        b_d8.code.contains(&0x4ea0_0822) && b_d8.code.contains(&0x4e81_5842),
+        "expected `rev64 v2.4s, v1.4s; uzp2 v2.4s, v2.4s, v1.4s` for pshufd 0xd8, got {:08x?}",
+        b_d8.code
+    );
+    // Copy + in-place PSHUFD (`movdqa xmm2, xmm1; pshufd xmm2, xmm2, 0xd8; ret`) -> same 2 words, NO copy!
+    let mov_pshufd_d8 = [0x66, 0x0f, 0x6f, 0xd1, 0x66, 0x0f, 0x70, 0xd2, 0xd8, 0xc3];
+    let b_mov_d8 = v2::compile_block(0x4000, &mov_pshufd_d8, mt_cfg, false);
+    assert!(
+        b_mov_d8.code.contains(&0x4ea0_0822)
+            && b_mov_d8.code.contains(&0x4e81_5842)
+            && !b_mov_d8.code.contains(&0x4ea1_1c22),
+        "movdqa+pshufd 0xd8 must fuse directly into rev64+uzp2 without mov v2,v1, got {:08x?}",
+        b_mov_d8.code
+    );
+    // Exhaustive check of all 256 masks (distinct-source <= 3 insns, in-place <= 4 insns).
+    for imm in 0..=255u8 {
+        let dist = [0x66, 0x0f, 0x70, 0xd1, imm, 0xc3];
+        let bd = v2::compile_block(0x4000, &dist, st_cfg, false);
+        assert!(
+            bd.code.len() <= 8,
+            "distinct pshufd imm={imm:#04x} emitted too many words: {}",
+            bd.code.len()
+        );
+        let same = [0x66, 0x0f, 0x70, 0xc9, imm, 0xc3];
+        let bs = v2::compile_block(0x4000, &same, st_cfg, false);
+        assert!(
+            bs.code.len() <= 9,
+            "in-place pshufd imm={imm:#04x} emitted too many words: {}",
+            bs.code.len()
+        );
+    }
+
+    // 3. Legacy SSE copy + PCMPEQ / PCMPGT / PMIN / PMAX / PUNPCK (including R == D self-aliasing!).
+    let simd_cases: &[(&str, &[u8], u32)] = &[
+        ("movdqa+pcmpeqd", &[0x66, 0x0f, 0x6f, 0xc1, 0x66, 0x0f, 0x76, 0xc2, 0xc3], 0x6ea2_8c20),
+        ("movdqa+pcmpgtb", &[0x66, 0x0f, 0x6f, 0xc1, 0x66, 0x0f, 0x64, 0xc2, 0xc3], 0x4e22_3420),
+        ("movdqa+pmaxsw", &[0x66, 0x0f, 0x6f, 0xc1, 0x66, 0x0f, 0xee, 0xc2, 0xc3], 0x4e62_6420),
+        ("movdqa+pminub", &[0x66, 0x0f, 0x6f, 0xc1, 0x66, 0x0f, 0xda, 0xc2, 0xc3], 0x6e22_6c20),
+        ("movdqa+punpcklbw", &[0x66, 0x0f, 0x6f, 0xc1, 0x66, 0x0f, 0x60, 0xc2, 0xc3], 0x4e02_3820),
+        ("movdqa+punpckhwd", &[0x66, 0x0f, 0x6f, 0xc1, 0x66, 0x0f, 0x69, 0xc2, 0xc3], 0x4e42_7820),
+        ("self-alias pcmpeqd", &[0x66, 0x0f, 0x6f, 0xc1, 0x66, 0x0f, 0x76, 0xc0, 0xc3], 0x6ea1_8c20),
+        ("self-alias punpcklbw", &[0x66, 0x0f, 0x6f, 0xc1, 0x66, 0x0f, 0x60, 0xc0, 0xc3], 0x4e01_3820),
+    ];
+    for &(name, bytes, expect) in simd_cases {
+        let b = v2::compile_block(0x4000, bytes, mt_cfg, false);
+        assert!(
+            b.code.contains(&expect) && !b.code.contains(&0x4ea1_1c20),
+            "{name}: expected 3-addr NEON {expect:#010x} without mov v0,v1, got {:08x?}",
+            b.code
+        );
+    }
+
+    // 4. `carry_pair`: XOR D,D / CMP A,1 / SETAE D.lo8 / SBB T,T / ADD T,C -> CMP / CSET HS / ADD T,D,#(C-1).
+    // ECX=x0, EDX=x1, EBX=x27 (V2_GPRS[RBX]=27).
+    // Positive 32-bit (C=10): xor ecx,ecx; cmp edx,1; setae cl; sbb ebx,ebx; add ebx,10; xor eax,eax; ret
+    let cp_pos32 = [
+        0x31, 0xc9, 0x83, 0xfa, 0x01, 0x0f, 0x93, 0xc1, 0x19, 0xdb, 0x83, 0xc3, 0x0a, 0x31, 0xc0,
+        0xc3,
+    ];
+    let b_cp32 = v2::compile_block(0x4000, &cp_pos32, mt_cfg, false);
+    assert!(
+        b_cp32.code.contains(&0x7100_043f)
+            && b_cp32.code.contains(&0x1a9f_37e0)
+            && b_cp32.code.contains(&0x1100_241b),
+        "carry_pair 32-bit expected cmp w1,#1 + cset w0,hs + add w27,w0,#9, got {:08x?}",
+        b_cp32.code
+    );
+    // Positive 64-bit (C=4095): xor ecx,ecx; cmp rdx,1; setae cl; sbb rbx,rbx; add rbx,4095; xor eax,eax; ret
+    let cp_pos64 = [
+        0x31, 0xc9, 0x48, 0x83, 0xfa, 0x01, 0x0f, 0x93, 0xc1, 0x48, 0x19, 0xdb, 0x48, 0x81, 0xc3,
+        0xff, 0x0f, 0x00, 0x00, 0x31, 0xc0, 0xc3,
+    ];
+    let b_cp64 = v2::compile_block(0x4000, &cp_pos64, mt_cfg, false);
+    assert!(
+        b_cp64.code.contains(&0xf100_043f)
+            && b_cp64.code.contains(&0x1a9f_37e0)
+            && b_cp64.code.contains(&0x913f_f81b),
+        "carry_pair 64-bit expected cmp x1,#1 + cset w0,hs + add x27,x0,#4094, got {:08x?}",
+        b_cp64.code
+    );
+    // Negative controls: C=1, C=4096, live flags after ADD (`sete al`), and width mismatch (`sbb ebx,ebx; add rbx,10`).
+    let cp_neg_c1 = [
+        0x31, 0xc9, 0x83, 0xfa, 0x01, 0x0f, 0x93, 0xc1, 0x19, 0xdb, 0x83, 0xc3, 0x01, 0x31, 0xc0,
+        0xc3,
+    ];
+    assert!(
+        !v2::compile_block(0x4000, &cp_neg_c1, mt_cfg, false)
+            .code
+            .contains(&0x1100_001b),
+        "carry_pair must reject C=1"
+    );
+    let cp_neg_live = [
+        0x31, 0xc9, 0x83, 0xfa, 0x01, 0x0f, 0x93, 0xc1, 0x19, 0xdb, 0x83, 0xc3, 0x0a, 0x0f, 0x94,
+        0xc0, 0xc3,
+    ];
+    assert!(
+        !v2::compile_block(0x4000, &cp_neg_live, mt_cfg, false)
+            .code
+            .contains(&0x1100_241b),
+        "carry_pair must reject live flags after ADD"
+    );
+    let cp_neg_wmismatch = [
+        0x31, 0xc9, 0x83, 0xfa, 0x01, 0x0f, 0x93, 0xc1, 0x19, 0xdb, 0x48, 0x83, 0xc3, 0x0a, 0x31,
+        0xc0, 0xc3,
+    ];
+    assert!(
+        !v2::compile_block(0x4000, &cp_neg_wmismatch, mt_cfg, false)
+            .code
+            .contains(&0x9100_241b),
+        "carry_pair must reject 32-bit SBB + 64-bit ADD width mismatch"
+    );
+
+    // 5. `select_neg`: MOV D,S / NEG D / TEST A,A / CMOVcc D,S -> TST / CSNEG D,S,S,cc.
+    // Positive 8-bit TEST + CMOVE (ECX=x0, EDX=x1, SIL=w25):
+    let sn_pos8 = [
+        0x89, 0xd1, 0xf7, 0xd9, 0x40, 0x84, 0xf6, 0x0f, 0x44, 0xca, 0x31, 0xc0, 0xc3,
+    ];
+    let b_sn8 = v2::compile_block(0x4000, &sn_pos8, mt_cfg, false);
+    assert!(
+        b_sn8.code.contains(&0x7200_1f3f) && b_sn8.code.contains(&0x5a81_0420),
+        "select_neg 8-bit expected tst w25,#0xff + csneg w0,w1,w1,eq, got {:08x?}",
+        b_sn8.code
+    );
+    // Positive 64-bit MOV/NEG/CMOVNE + 32-bit TEST:
+    let sn_pos64 = [
+        0x48, 0x89, 0xd1, 0x48, 0xf7, 0xd9, 0x85, 0xf6, 0x48, 0x0f, 0x45, 0xca, 0x31, 0xc0, 0xc3,
+    ];
+    let b_sn64 = v2::compile_block(0x4000, &sn_pos64, mt_cfg, false);
+    assert!(
+        b_sn64.code.contains(&0x6a19_033f) && b_sn64.code.contains(&0xda81_1420),
+        "select_neg 64-bit expected tst w25,w25 + csneg x0,x1,x1,ne, got {:08x?}",
+        b_sn64.code
+    );
+    // Negative controls: live flags after CMOV (`sete al`), 8-bit CMOVG, high-byte `test ah, ah`.
+    let sn_neg_live = [
+        0x89, 0xd1, 0xf7, 0xd9, 0x40, 0x84, 0xf6, 0x0f, 0x44, 0xca, 0x0f, 0x94, 0xc0, 0xc3,
+    ];
+    assert!(
+        !v2::compile_block(0x4000, &sn_neg_live, mt_cfg, false)
+            .code
+            .contains(&0x5a81_0420),
+        "select_neg must reject live flags after CMOV"
+    );
+    let sn_neg_8gt = [
+        0x89, 0xd1, 0xf7, 0xd9, 0x40, 0x84, 0xf6, 0x0f, 0x4f, 0xca, 0x31, 0xc0, 0xc3,
+    ];
+    assert!(
+        !v2::compile_block(0x4000, &sn_neg_8gt, mt_cfg, false)
+            .code
+            .contains(&0x7200_1f3f),
+        "select_neg must reject 8-bit TEST with CMOVG"
+    );
+    let sn_neg_ah = [
+        0x89, 0xd1, 0xf7, 0xd9, 0x84, 0xe4, 0x0f, 0x44, 0xca, 0x31, 0xc0, 0xc3,
+    ];
+    assert!(
+        !v2::compile_block(0x4000, &sn_neg_ah, mt_cfg, false)
+            .code
+            .contains(&0x5a81_0420),
+        "select_neg must reject high-byte AH"
+    );
+
+    // 6. `extract`: MOV D,S / SHR D,#k / AND D,#mask -> UBFX D,S,#k,#m.
+    // 32-bit: mov ecx, edx; shr ecx, 5; and ecx, 0x3f; xor eax, eax; ret -> ubfx w0, w1, #5, #6 (0x53052820)
+    let ext_pos32 = [0x89, 0xd1, 0xc1, 0xe9, 0x05, 0x83, 0xe1, 0x3f, 0x31, 0xc0, 0xc3];
+    let b_ext32 = v2::compile_block(0x4000, &ext_pos32, mt_cfg, false);
+    assert!(
+        b_ext32.code.contains(&0x5305_2820),
+        "extract 32-bit expected ubfx w0,w1,#5,#6 (0x53052820), got {:08x?}",
+        b_ext32.code
+    );
+    // 64-bit: mov rcx, rdx; shr rcx, 12; and rcx, 0xff; xor eax, eax; ret -> ubfx x0, x1, #12, #8 (0xd34c4c20)
+    let ext_pos64 = [
+        0x48, 0x89, 0xd1, 0x48, 0xc1, 0xe9, 0x0c, 0x48, 0x81, 0xe1, 0xff, 0x00, 0x00, 0x00, 0x31,
+        0xc0, 0xc3,
+    ];
+    let b_ext64 = v2::compile_block(0x4000, &ext_pos64, mt_cfg, false);
+    assert!(
+        b_ext64.code.contains(&0xd34c_4c20),
+        "extract 64-bit expected ubfx x0,x1,#12,#8 (0xd34c4c20), got {:08x?}",
+        b_ext64.code
+    );
+    // Negative controls: non-contiguous mask 0x5 (must fall back to lsr + separate and, NOT fused ubfx), live flags (`sete al`).
+    let ext_neg_mask = [0x89, 0xd1, 0xc1, 0xe9, 0x05, 0x83, 0xe1, 0x05, 0x31, 0xc0, 0xc3];
+    let b_ext_neg_mask = v2::compile_block(0x4000, &ext_neg_mask, mt_cfg, false);
+    assert!(
+        b_ext_neg_mask.code.contains(&0x5305_7c20),
+        "extract must reject non-contiguous mask 0x5 and keep lsr w0,w1,#5 (0x53057c20), got {:08x?}",
+        b_ext_neg_mask.code
+    );
+    let ext_neg_live = [
+        0x89, 0xd1, 0xc1, 0xe9, 0x05, 0x83, 0xe1, 0x3f, 0x0f, 0x94, 0xc0, 0xc3,
+    ];
+    assert!(
+        !v2::compile_block(0x4000, &ext_neg_live, mt_cfg, false)
+            .code
+            .contains(&0x5305_2820),
+        "extract must reject live flags after AND"
+    );
+
+    // 7. `select_zero`: XOR D,D / TEST A,A / CMOVcc D,X -> TST A,A / CSEL D,X,ZR,cc.
+    // Positive 8-bit TEST + CMOVNE (dead flags):
+    let sz_pos8 = [0x31, 0xc9, 0x40, 0x84, 0xf6, 0x0f, 0x45, 0xca, 0x31, 0xc0, 0xc3];
+    let b_sz8 = v2::compile_block(0x4000, &sz_pos8, mt_cfg, false);
+    assert!(
+        b_sz8.code.contains(&0x7200_1f3f) && b_sz8.code.contains(&0x1a9f_1020),
+        "select_zero 8-bit expected tst w25,#0xff + csel w0,w1,wzr,ne, got {:08x?}",
+        b_sz8.code
+    );
+    // Positive 32-bit TEST + CMOVG:
+    let sz_pos32_gt = [0x31, 0xc9, 0x85, 0xf6, 0x0f, 0x4f, 0xca, 0x31, 0xc0, 0xc3];
+    let b_sz32 = v2::compile_block(0x4000, &sz_pos32_gt, mt_cfg, false);
+    assert!(
+        b_sz32.code.contains(&0x6a19_033f) && b_sz32.code.contains(&0x1a9f_c020),
+        "select_zero 32-bit CMOVG expected tst w25,w25 + csel w0,w1,wzr,gt, got {:08x?}",
+        b_sz32.code
+    );
+    // Negative controls: 8-bit TEST + CMOVG, 8-bit TEST with live SF (`sets al`), high-byte AH.
+    let sz_neg_8gt = [0x31, 0xc9, 0x40, 0x84, 0xf6, 0x0f, 0x4f, 0xca, 0x31, 0xc0, 0xc3];
+    assert!(
+        !v2::compile_block(0x4000, &sz_neg_8gt, mt_cfg, false)
+            .code
+            .contains(&0x7200_1f3f),
+        "select_zero must reject 8-bit TEST with CMOVG"
+    );
+    let sz_neg_8live = [
+        0x31, 0xc9, 0x40, 0x84, 0xf6, 0x0f, 0x45, 0xca, 0x0f, 0x98, 0xc0, 0xc3,
+    ];
+    assert!(
+        !v2::compile_block(0x4000, &sz_neg_8live, mt_cfg, false)
+            .code
+            .contains(&0x7200_1f3f),
+        "select_zero must reject 8-bit TEST when SF/flags live after CMOV"
+    );
+    let sz_neg_ah = [0x31, 0xc9, 0x84, 0xe4, 0x0f, 0x45, 0xca, 0x31, 0xc0, 0xc3];
+    assert!(
+        !v2::compile_block(0x4000, &sz_neg_ah, mt_cfg, false)
+            .code
+            .contains(&0x1a9f_1020),
+        "select_zero must reject high-byte AH"
+    );
+}
