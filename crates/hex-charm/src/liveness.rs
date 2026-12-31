@@ -980,6 +980,7 @@ pub(crate) fn analyse_v2(
     may_align_fault: bool,
     enable_recipes: bool,
     fast_fp: bool,
+    allow_loop_peel: bool,
     allow_dec_t2: bool,
 ) -> V2Live {
     let n = t.insns.len();
@@ -2296,7 +2297,12 @@ pub(crate) fn analyse_v2(
                     | And
             )
     };
-    if enable_recipes && has_back_edge && n >= 4 && !(0..n).any(|p| t.fall_idx[p] == Some(0)) {
+    if allow_loop_peel
+        && enable_recipes
+        && has_back_edge
+        && n >= 4
+        && !(0..n).any(|p| t.fall_idx[p] == Some(0))
+    {
         // Scan straight-line prefix `0..n.min(4)` to find the first all-flag killer `kill_idx`
         // and the last faulting instruction `last_fault <= kill_idx`.
         let mut peel_cand: Option<(usize, usize)> = None; // (last_fault, kill_idx)

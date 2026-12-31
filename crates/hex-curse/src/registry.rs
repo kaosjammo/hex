@@ -508,27 +508,7 @@ impl Writer {
 
 #[inline]
 fn flag_op_from_u8(v: u8) -> hex_state::FlagOp {
-    use hex_state::FlagOp::*;
-    match v {
-        1 => Add,
-        2 => Sub,
-        3 => Cmp,
-        4 => Logic,
-        5 => Test,
-        6 => Inc,
-        7 => Dec,
-        8 => ZeroConst,
-        9 => IncCf0,
-        10 => IncCf1,
-        11 => DecCf0,
-        12 => DecCf1,
-        13 => IncCpsrC,
-        14 => IncCpsrCInv,
-        15 => DecCpsrC,
-        16 => DecCpsrCInv,
-        17 => Bt,
-        _ => None,
-    }
+    hex_state::FlagOp::from_u8(v).unwrap_or(hex_state::FlagOp::None)
 }
 
 /// Stack-backed growable byte buffer avoiding heap allocations for 99% of traces.

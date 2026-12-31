@@ -188,3 +188,97 @@ fn pinned_discontinuous_fault_and_elided_block() {
     reclaim_before_epoch(epoch + 1);
     assert_eq!(lookup_fault(72), None);
 }
+
+#[test]
+fn flag_op_round_trip_all_variants() {
+    use hex_state::{FlagOp, FlagRecipe};
+    let _serial = SERIAL.lock().unwrap();
+    let epoch = next_floor();
+    let ops = [
+        FlagOp::None,
+        FlagOp::Add,
+        FlagOp::Sub,
+        FlagOp::Cmp,
+        FlagOp::Logic,
+        FlagOp::Test,
+        FlagOp::Inc,
+        FlagOp::Dec,
+        FlagOp::ZeroConst,
+        FlagOp::IncCf0,
+        FlagOp::IncCf1,
+        FlagOp::DecCf0,
+        FlagOp::DecCf1,
+        FlagOp::IncCpsrC,
+        FlagOp::IncCpsrCInv,
+        FlagOp::DecCpsrC,
+        FlagOp::DecCpsrCInv,
+        FlagOp::Bt,
+        FlagOp::Rol,
+        FlagOp::Ror,
+        FlagOp::Imul,
+        FlagOp::Shl,
+        FlagOp::Shr,
+        FlagOp::Sar,
+        FlagOp::FpCmp,
+        FlagOp::CmpImmAdj,
+        FlagOp::DecT2Cf,
+        FlagOp::IncT2Cf,
+    ];
+    assert_eq!(FlagOp::from_u8(ops.len() as u8), None);
+    let mut map = std::vec::Vec::new();
+    let mut recipes = std::vec::Vec::new();
+    for (idx, &op) in ops.iter().enumerate() {
+        assert_eq!(op as u8, idx as u8);
+        assert_eq!(FlagOp::from_u8(idx as u8), Some(op));
+        let off = (idx as u32) * 8;
+        map.push((off, 0x10000 + (idx as u64) * 4, 4u8));
+        if op != FlagOp::None {
+            recipes.push((
+                off,
+                FlagRecipe {
+                    op,
+                    width: 64,
+                    lhs_reg: (idx % 16) as u8,
+                    rhs_reg: if op == FlagOp::CmpImmAdj { 4 } else { 0xff },
+                    imm: if idx % 2 == 0 { 0x1234 } else { -7 },
+                },
+            ));
+        }
+    }
+    let host_base = 0x4000usize;
+    let host_len = ops.len() * 8;
+    assert!(register_trace_tuples_xmm(
+        host_base,
+        host_len,
+        epoch,
+        &map,
+        hex_state::V2_GPRS,
+        &recipes,
+        [0xff, 0xff],
+    ));
+    for (idx, &op) in ops.iter().enumerate() {
+        let pc = host_base + idx * 8;
+        let (rip, len, pins, rec, xmm_remap) =
+            lookup_fault_with_recipe_xmm(pc).expect("lookup registered point");
+        assert_eq!(rip, 0x10000 + (idx as u64) * 4);
+        assert_eq!(len, 4);
+        assert_eq!(pins, hex_state::V2_GPRS);
+        assert_eq!(xmm_remap, [0xff, 0xff]);
+        if op == FlagOp::None {
+            assert_eq!(rec, FlagRecipe::NONE);
+        } else {
+            assert_eq!(
+                rec,
+                FlagRecipe {
+                    op,
+                    width: 64,
+                    lhs_reg: (idx % 16) as u8,
+                    rhs_reg: if op == FlagOp::CmpImmAdj { 4 } else { 0xff },
+                    imm: if idx % 2 == 0 { 0x1234 } else { -7 },
+                },
+                "FlagOp::{op:?} (discriminant {idx}) failed hex-curse SEH round-trip!"
+            );
+        }
+    }
+    reclaim_before_epoch(epoch + 1);
+}

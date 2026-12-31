@@ -186,37 +186,7 @@ fn read_u16(bytes: &[u8], off: usize) -> Option<u16> {
 
 #[inline]
 fn flag_op_from_u8(v: u8) -> Option<FlagOp> {
-    match v {
-        0 => Some(FlagOp::None),
-        1 => Some(FlagOp::Add),
-        2 => Some(FlagOp::Sub),
-        3 => Some(FlagOp::Cmp),
-        4 => Some(FlagOp::Logic),
-        5 => Some(FlagOp::Test),
-        6 => Some(FlagOp::Inc),
-        7 => Some(FlagOp::Dec),
-        8 => Some(FlagOp::ZeroConst),
-        9 => Some(FlagOp::IncCf0),
-        10 => Some(FlagOp::IncCf1),
-        11 => Some(FlagOp::DecCf0),
-        12 => Some(FlagOp::DecCf1),
-        13 => Some(FlagOp::IncCpsrC),
-        14 => Some(FlagOp::IncCpsrCInv),
-        15 => Some(FlagOp::DecCpsrC),
-        16 => Some(FlagOp::DecCpsrCInv),
-        17 => Some(FlagOp::Bt),
-        18 => Some(FlagOp::Rol),
-        19 => Some(FlagOp::Ror),
-        20 => Some(FlagOp::Imul),
-        21 => Some(FlagOp::Shl),
-        22 => Some(FlagOp::Shr),
-        23 => Some(FlagOp::Sar),
-        24 => Some(FlagOp::FpCmp),
-        25 => Some(FlagOp::CmpImmAdj),
-        26 => Some(FlagOp::DecT2Cf),
-        27 => Some(FlagOp::IncT2Cf),
-        _ => None,
-    }
+    FlagOp::from_u8(v)
 }
 
 /// Encode a single pre-IBC trace from `V2Scratch` into `out` and return its byte length.

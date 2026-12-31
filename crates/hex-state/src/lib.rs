@@ -250,6 +250,45 @@ pub enum FlagOp {
     IncT2Cf = 27,
 }
 
+impl FlagOp {
+    /// Canonical single-source-of-truth decoder for serialized `FlagOp` discriminants
+    /// shared by `hex-curse` SEH fault recovery and `hex-rune` Grimoire v2 persistence.
+    #[inline]
+    pub const fn from_u8(v: u8) -> Option<Self> {
+        match v {
+            0 => Some(Self::None),
+            1 => Some(Self::Add),
+            2 => Some(Self::Sub),
+            3 => Some(Self::Cmp),
+            4 => Some(Self::Logic),
+            5 => Some(Self::Test),
+            6 => Some(Self::Inc),
+            7 => Some(Self::Dec),
+            8 => Some(Self::ZeroConst),
+            9 => Some(Self::IncCf0),
+            10 => Some(Self::IncCf1),
+            11 => Some(Self::DecCf0),
+            12 => Some(Self::DecCf1),
+            13 => Some(Self::IncCpsrC),
+            14 => Some(Self::IncCpsrCInv),
+            15 => Some(Self::DecCpsrC),
+            16 => Some(Self::DecCpsrCInv),
+            17 => Some(Self::Bt),
+            18 => Some(Self::Rol),
+            19 => Some(Self::Ror),
+            20 => Some(Self::Imul),
+            21 => Some(Self::Shl),
+            22 => Some(Self::Shr),
+            23 => Some(Self::Sar),
+            24 => Some(Self::FpCmp),
+            25 => Some(Self::CmpImmAdj),
+            26 => Some(Self::DecT2Cf),
+            27 => Some(Self::IncT2Cf),
+            _ => Option::None,
+        }
+    }
+}
+
 /// Sentinel `FlagRecipe::lhs_reg` value indicating host scratch register `T0` (`x6`).
 pub const SCRATCH_T0: u8 = 16;
 /// Sentinel `FlagRecipe::rhs_reg` value indicating host scratch register `T1` (`x7`).

@@ -5886,6 +5886,8 @@ pub fn compile_trace_into_scratch(
         }
     }
     let may_align_fault = !no_tso;
+    let mut allow_loop_peel = true;
+    let mut allow_dec_t2 = true;
     let mut live = cfg.dead_flags.then(|| {
         liveness::analyse_v2(
             t,
@@ -5895,7 +5897,8 @@ pub fn compile_trace_into_scratch(
             may_align_fault,
             true,
             !cfg.strict_fp_nan,
-            true,
+            allow_loop_peel,
+            allow_dec_t2,
         )
     });
     // Multi-entry canonical region publishing: expose safe internal block heads in WARD
@@ -6088,7 +6091,7 @@ pub fn compile_trace_into_scratch(
     if has_xmm_remap {
         publish_alt.fill(false);
     }
-    let (spec_fp_in_win, spec_fp_start, spec_fp_end) = compute_spec_fp_windows(
+    let (mut spec_fp_in_win, mut spec_fp_start, mut spec_fp_end) = compute_spec_fp_windows(
         t,
         live.as_ref(),
         &joins,
@@ -6287,7 +6290,46 @@ pub fn compile_trace_into_scratch(
             0
         };
         let loop_peel = loop_peel_len > 0;
-        let mut retry_no_dec_t2 = live.as_ref().is_some_and(|l| l.dec_t2_idx.is_some()) && !loop_peel;
+        // If liveness assumed `0..loop_peel_len` would be peeled (eliding backedge `mem_out`
+        // flag stores) but a loop pass suppressed peeling, recompute liveness & `spec_fp_*`
+        // with peeling disabled BEFORE emitting code so backedge flags stay 100% SEH-exact!
+        if live.as_ref().is_some_and(|l| l.loop_peel_len > 0) && !loop_peel {
+            allow_loop_peel = false;
+            allow_dec_t2 = false;
+            live = cfg.dead_flags.then(|| {
+                liveness::analyse_v2(
+                    t,
+                    &unique_pred,
+                    &ro_safe,
+                    &rsp_escaped,
+                    may_align_fault,
+                    true,
+                    !cfg.strict_fp_nan,
+                    allow_loop_peel,
+                    allow_dec_t2,
+                )
+            });
+            if let Some(ref l) = live {
+                for idx in 0..n_insns {
+                    if !l.clean_entry[idx] {
+                        publish_alt[idx] = false;
+                    }
+                }
+            }
+            (spec_fp_in_win, spec_fp_start, spec_fp_end) = compute_spec_fp_windows(
+                t,
+                live.as_ref(),
+                &joins,
+                &publish_alt,
+                &ro_safe,
+                &xmm_nan_live,
+                xmm_remap,
+                cfg,
+            );
+            a.code.clear();
+            continue;
+        }
+        let mut retry_no_dec_t2 = false;
         let mut zs_scalar_pos: usize = 0;
         let mut zs_order_mem: bool = false;
         let mut zs_entry_to_reentry: Option<usize> = None;
@@ -9104,6 +9146,7 @@ pub fn compile_trace_into_scratch(
                 allow_pf_gpr = false;
             }
             if retry_no_dec_t2 {
+                allow_dec_t2 = false;
                 live = cfg.dead_flags.then(|| {
                     liveness::analyse_v2(
                         t,
@@ -9113,7 +9156,8 @@ pub fn compile_trace_into_scratch(
                         may_align_fault,
                         true,
                         !cfg.strict_fp_nan,
-                        false,
+                        allow_loop_peel,
+                        allow_dec_t2,
                     )
                 });
                 if let Some(ref l) = live {
@@ -9123,6 +9167,18 @@ pub fn compile_trace_into_scratch(
                         }
                     }
                 }
+            }
+            if retry_no_remap || retry_no_dec_t2 {
+                (spec_fp_in_win, spec_fp_start, spec_fp_end) = compute_spec_fp_windows(
+                    t,
+                    live.as_ref(),
+                    &joins,
+                    &publish_alt,
+                    &ro_safe,
+                    &xmm_nan_live,
+                    xmm_remap,
+                    cfg,
+                );
             }
             a.code.clear();
             guest_ranges.clear();

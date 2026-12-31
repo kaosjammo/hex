@@ -2492,4 +2492,52 @@ fn wave6_optimizations_and_soundness_guards() {
             "Fp64AxpyLoop must NOT fire under {label}"
         );
     }
+
+    // 8. Blocking review regression: outer loop targeting k = 0 (`loop_peel_len = 1`) wrapping
+    // an inner `Fp64AxpyLoop`. Suppressing `loop_peel` MUST re-run liveness with peeling off
+    // so the outer backedge (`sub r9, 1; jne 0`) still materializes lazy flags before `k = 0`!
+    // 0:  mov rax, [r8]               (49 8b 00)         ; faulting k = 0
+    // 3:  xor rdi, rdi                (48 31 ff)         ; non-faulting ALL flag killer
+    // 6:  movsd xmm1, [r10 + rdi*8]   (f2 41 0f 10 0c fa); inner Fp64AxpyLoop (unroll = 1)
+    // c:  mulsd xmm1, xmm0            (f2 0f 59 c8)
+    // 10: addsd xmm1, [rcx + rdi*8]   (f2 0f 58 0c f9)
+    // 15: movsd [rcx + rdi*8], xmm1   (f2 0f 11 0c f9)
+    // 1a: add rdi, 1                  (48 83 c7 01)
+    // 1e: cmp rdi, 0xc0               (48 81 ff c0 00 00 00)
+    // 25: jne -0x21 (6)               (75 df)
+    // 27: sub r9, 1                   (49 83 e9 01)      ; outer backedge flag producer!
+    // 2b: jne -0x2d (0)               (75 d3)
+    // 2d: ret                         (c3)
+    let outer_plus_axpy = [
+        0x49, 0x8b, 0x00,
+        0x48, 0x31, 0xff,
+        0xf2, 0x41, 0x0f, 0x10, 0x0c, 0xfa,
+        0xf2, 0x0f, 0x59, 0xc8,
+        0xf2, 0x0f, 0x58, 0x0c, 0xf9,
+        0xf2, 0x0f, 0x11, 0x0c, 0xf9,
+        0x48, 0x83, 0xc7, 0x01,
+        0x48, 0x81, 0xff, 0xc0, 0x00, 0x00, 0x00,
+        0x75, 0xdf,
+        0x49, 0x83, 0xe9, 0x01,
+        0x75, 0xd3,
+        0xc3,
+    ];
+    let b_nested = v2::compile_block(0x4000, &outer_plus_axpy, st_cfg, false);
+    // Inner Fp64AxpyLoop (unroll=1 -> step_vec=2 -> pairs=1 -> vd=v1) still vectorizes!
+    assert!(
+        b_nested.code.contains(&0x4fc0_9021),
+        "expected inner Fp64AxpyLoop `fmul v1.2d, v1.2d, v0.d[0]` (0x4fc09021), got {:08x?}",
+        b_nested.code
+    );
+    // k = 0 is NOT peeled (`flag_recipes` has no recipe at offset 0), so outer `sub r9, 1`
+    // MUST materialize `KIND_SUB64_IMM(1)` (`stp x9, x3, [x16, #-128]` = 0xa938_0e09)!
+    assert!(
+        !b_nested.flag_recipes.iter().any(|&(off, _)| off == 0),
+        "unpeeled k = 0 must not carry a loop_peel fault recipe"
+    );
+    assert!(
+        b_nested.code.contains(&0xa938_0e09),
+        "outer `sub r9, 1; jne 0` MUST materialize lazy flags (`stp x9, x3, [x16, #-128]` = 0xa9380e09) after loop_peel suppression retry, got {:08x?}",
+        b_nested.code
+    );
 }
