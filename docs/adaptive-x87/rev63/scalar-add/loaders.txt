@@ -1,0 +1,8 @@
+0138:trace:loaddll:build_module Loaded L"C:\\windows\\system32\\h5b58-r.dll" at 00000002D49D0000: native
+00f8:trace:loaddll:build_module Loaded L"C:\\windows\\system32\\h5b58-c.dll" at 000000023BD70000: native
+0100:trace:loaddll:build_module Loaded L"C:\\windows\\system32\\h5b58-c.dll" at 00000012A6B20000: native
+00fc:trace:loaddll:build_module Loaded L"C:\\windows\\system32\\h5b58-r.dll" at 0000001D87830000: native
+0100:trace:loaddll:build_module Loaded L"C:\\windows\\system32\\h5b58-r.dll" at 00000017DC4C0000: native
+00f8:trace:loaddll:build_module Loaded L"C:\\windows\\system32\\h5b58-c.dll" at 0000000A9AB60000: native
+00f8:trace:loaddll:build_module Loaded L"C:\\windows\\system32\\h5b58-c.dll" at 00000011299C0000: native
+00f8:trace:loaddll:build_module Loaded L"C:\\windows\\system32\\h5b58-r.dll" at 000000035F450000: native

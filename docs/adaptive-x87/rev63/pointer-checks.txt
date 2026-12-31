@@ -1,0 +1,25 @@
+old-pointers
+f3ef874d3540cd32856fbec4a1bd7935643355a88049251a5d5e2e2e22e1d8e8 candidate.dll
+9941d5c0c57de0f47144e43158e7899e3e01838a6c8941a5a4062b61fc365209 pointers.exe
+fcc09a627fa39c14c21626db6bbea040124610be68a46b277894164e1aa518b4 pointers-native.txt
+8a8ac3c036e434fd6c551b7d2e36818db2d1ac065c8f5d3e99fc52fbc3bdaa05 pointers-device.txt
+013c:trace:loaddll:build_module Loaded L"C:\\windows\\system32\\he747-c.dll" at 0000001222900000: native
+768 faults
+pointers
+c314945a2f52cc53154f924aff13642f5924f879bbee3ef115987cc6fba8ebd9 candidate.dll
+640fdf9dc9acb0d529235db4925231c37869a11b4d8a5a0f96e21a3bb7bd264d pointers.exe
+fcc09a627fa39c14c21626db6bbea040124610be68a46b277894164e1aa518b4 pointers-native.txt
+fcc09a627fa39c14c21626db6bbea040124610be68a46b277894164e1aa518b4 pointers-device.txt
+0138:trace:loaddll:build_module Loaded L"C:\\windows\\system32\\he871-c.dll" at 0000001609040000: native
+768 faults
+one-pointers
+c314945a2f52cc53154f924aff13642f5924f879bbee3ef115987cc6fba8ebd9 candidate.dll
+c52320f0938f65a91eca22a8752d088919be8ef756cbffc0d6cae7eb481f2733 pointers.exe
+fcc09a627fa39c14c21626db6bbea040124610be68a46b277894164e1aa518b4 pointers-native.txt
+fcc09a627fa39c14c21626db6bbea040124610be68a46b277894164e1aa518b4 pointers-device.txt
+0138:trace:loaddll:build_module Loaded L"C:\\windows\\system32\\hea2c-c.dll" at 00000011281F0000: native
+768 faults
+Wine under QEMU revision 62 8a8ac3c036e434fd6c551b7d2e36818db2d1ac065c8f5d3e99fc52fbc3bdaa05
+0024:trace:loaddll:build_module Loaded L"C:\\windows\\system32\\hex.dll" at 00006FE099E80000: native
+Wine under QEMU revision 63 fcc09a627fa39c14c21626db6bbea040124610be68a46b277894164e1aa518b4
+0024:trace:loaddll:build_module Loaded L"C:\\windows\\system32\\hex.dll" at 00006FC653760000: native

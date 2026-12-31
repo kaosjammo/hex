@@ -1,0 +1,12 @@
+0148:trace:loaddll:build_module Loaded L"C:\\windows\\system32\\h8cdf-r.dll" at 0000000BBCBF0000: native
+0104:trace:loaddll:build_module Loaded L"C:\\windows\\system32\\h8cdf-c.dll" at 0000001323F40000: native
+0104:trace:loaddll:build_module Loaded L"C:\\windows\\system32\\h8cdf-c.dll" at 00000002B36D0000: native
+0104:trace:loaddll:build_module Loaded L"C:\\windows\\system32\\h8cdf-r.dll" at 000000131F240000: native
+0104:trace:loaddll:build_module Loaded L"C:\\windows\\system32\\h8cdf-r.dll" at 00000011323A0000: native
+0104:trace:loaddll:build_module Loaded L"C:\\windows\\system32\\h8cdf-c.dll" at 00000008C5470000: native
+0104:trace:loaddll:build_module Loaded L"C:\\windows\\system32\\h8cdf-c.dll" at 0000001FED310000: native
+0104:trace:loaddll:build_module Loaded L"C:\\windows\\system32\\h8cdf-r.dll" at 00000018615F0000: native
+0104:trace:loaddll:build_module Loaded L"C:\\windows\\system32\\h8cdf-r.dll" at 0000000C90EE0000: native
+0104:trace:loaddll:build_module Loaded L"C:\\windows\\system32\\h8cdf-c.dll" at 0000001DBD320000: native
+0104:trace:loaddll:build_module Loaded L"C:\\windows\\system32\\h8cdf-c.dll" at 000000114B5A0000: native
+0104:trace:loaddll:build_module Loaded L"C:\\windows\\system32\\h8cdf-r.dll" at 0000000D20680000: native

@@ -1,0 +1,3 @@
+kernel,n_per_engine,context_ms,candidate_ms,context_over_candidate,context_matches_native
+handlerReturn,20,33.74405,8.82235,3.825,yes
+restoreContext,20,26.67945,8.61870,3.096,yes

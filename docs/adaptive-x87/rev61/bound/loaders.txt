@@ -1,0 +1,12 @@
+0144:trace:loaddll:build_module Loaded L"C:\\windows\\system32\\hb4a3-r.dll" at 0000000AD9530000: native
+0104:trace:loaddll:build_module Loaded L"C:\\windows\\system32\\hb4a3-c.dll" at 0000001B4EB60000: native
+0104:trace:loaddll:build_module Loaded L"C:\\windows\\system32\\hb4a3-c.dll" at 00000001C93A0000: native
+0104:trace:loaddll:build_module Loaded L"C:\\windows\\system32\\hb4a3-r.dll" at 0000001906090000: native
+0104:trace:loaddll:build_module Loaded L"C:\\windows\\system32\\hb4a3-r.dll" at 0000000BAF5C0000: native
+0104:trace:loaddll:build_module Loaded L"C:\\windows\\system32\\hb4a3-c.dll" at 00000008FCA70000: native
+0104:trace:loaddll:build_module Loaded L"C:\\windows\\system32\\hb4a3-c.dll" at 0000001A45750000: native
+0104:trace:loaddll:build_module Loaded L"C:\\windows\\system32\\hb4a3-r.dll" at 0000000C02BD0000: native
+0104:trace:loaddll:build_module Loaded L"C:\\windows\\system32\\hb4a3-r.dll" at 0000001FFDEB0000: native
+0104:trace:loaddll:build_module Loaded L"C:\\windows\\system32\\hb4a3-c.dll" at 0000001999F40000: native
+0104:trace:loaddll:build_module Loaded L"C:\\windows\\system32\\hb4a3-c.dll" at 0000001146360000: native
+0104:trace:loaddll:build_module Loaded L"C:\\windows\\system32\\hb4a3-r.dll" at 00000018684C0000: native

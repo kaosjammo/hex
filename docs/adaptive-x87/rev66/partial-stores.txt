@@ -1,0 +1,28 @@
+Pixel 65 priority
+801a1fdadbe36c51c28db91f82390a4d9b047beb84c9c77bfde9fd6c9101bbf0 candidate.dll
+f93ab6d790b930e2dd9cf19ebceb76a38cd872f129928b68a65dafd53b77b16a priority.exe
+7961dbc58c44a76a06322f6f3cde34f0a609d21fc4997353d3c08ecd1a838c4d priority-device.txt
+0140:trace:loaddll:build_module Loaded L"C:\\windows\\system32\\h7336-c.dll" at 0000000A82030000: native
+[HEX] hot=0 engine=2 chain=1 ibc=1 regpin=1 deadflags=1 trace=1 cache_mb=64 profile=0 diag_no_barriers=0 host_arm64_features=lse,lrcpc,crc32,dp,crypto mt=0
+Pixel 66 priority
+6863ddf19112ddd51267adab8f45b8fe54aff012de92ccd27a961473b629f69e candidate.dll
+c1427f14cafed6bc39a085c6483fab5ea65ed79ad3359d3c0b8ac4ac728a983b priority.exe
+08a17e290c8ca4a69a99c44cab016714a58f088e1499f0bd46f17c5f33a946f5 priority-device.txt
+013c:trace:loaddll:build_module Loaded L"C:\\windows\\system32\\h8326-c.dll" at 0000000C83A50000: native
+[HEX] hot=0 engine=2 chain=1 ibc=1 regpin=1 deadflags=1 trace=1 cache_mb=64 profile=0 diag_no_barriers=0 host_arm64_features=lse,lrcpc,crc32,dp,crypto mt=0
+Pixel 66 one-priority
+6863ddf19112ddd51267adab8f45b8fe54aff012de92ccd27a961473b629f69e candidate.dll
+3b90a505c10990173eed942cf79825610c5cbf0a1181dca67c2b12f09d4f589e priority.exe
+08a17e290c8ca4a69a99c44cab016714a58f088e1499f0bd46f17c5f33a946f5 priority-device.txt
+0140:trace:loaddll:build_module Loaded L"C:\\windows\\system32\\h84d5-c.dll" at 0000001AB5CD0000: native
+[HEX] hot=0 engine=2 chain=1 ibc=1 regpin=1 deadflags=1 trace=0 cache_mb=64 profile=0 diag_no_barriers=0 host_arm64_features=lse,lrcpc,crc32,dp,crypto mt=0
+All three executable images are identical outside two timestamp fields.
+Record 34926
+native PRIORITY 0 29 5 448 1 00000001 03403f0080 03403f0080 a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5
+rev65  PRIORITY 0 29 5 448 1 00000001 03403f0080 03403f0080 a5a5a5a5a5a5a5a50000000001a5a5a5
+rev66  PRIORITY 0 29 5 448 1 00000001 03403f0080 03403f0080 a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5
+Record 34930
+native PRIORITY 0 29 5 704 1 00000001 03403f0080 03403f0080 a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5
+rev65  PRIORITY 0 29 5 704 1 00000001 03403f0080 03403f0080 a5a5a5a5a5a5a5a50000000000a5a5a5
+rev66  PRIORITY 0 29 5 704 1 00000001 03403f0080 03403f0080 a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5
+Two records differ between revisions 65 and 66 on the Pixel. QEMU matched native on both builds.

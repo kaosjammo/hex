@@ -1,0 +1,130 @@
+diff --git a/crates/hex-charm/src/v2/x87/image.rs b/crates/hex-charm/src/v2/x87/image.rs
+--- a/crates/hex-charm/src/v2/x87/image.rs
++++ b/crates/hex-charm/src/v2/x87/image.rs
+@@ -51,6 +51,31 @@
+         a.ldur(T0, 16, lazy_flags::LR_TMP_OFF, 64);
+     }
+     a.patch(ordinary);
++}
++
++// With an even displacement, only an odd base can produce a split.
++// Keep one STRH per guest instruction and use its addressing mode directly.
++// On the unaligned path EA is scratch for probing, never the original base.
++pub(super) fn direct_word(a: &mut Asm, ctx: EmitCtx, addr: emit::Addr, word: usize) -> bool {
++    let (base, offset) = match addr {
++        emit::Addr::Base(base) => (base, 0),
++        emit::Addr::UImm12 { base, off } if off <= 8190 => (base, off),
++        emit::Addr::SImm9 { base, simm9 } if simm9 >= 0 => (base, simm9 as usize),
++        _ => return false,
++    };
++    if base == EA || offset & 1 != 0 {
++        return false;
++    }
++    a.ldr_uimm(T1, 17, word, 16);
++    let aligned = a.tbz(base, 0);
++    let address = emit::addr_to_reg(a, addr);
++    if address != EA {
++        a.mov(EA, address);
++    }
++    probe_store(a, ctx, 2, 2);
++    a.patch(aligned);
++    a.str_uimm(T1, base, offset, 16);
++    true
+ }
+
+ // A two-byte no-wait store cannot be suppressed by pending status.
+diff --git a/crates/hex-charm/src/v2/x87/mod.rs b/crates/hex-charm/src/v2/x87/mod.rs
+--- a/crates/hex-charm/src/v2/x87/mod.rs
++++ b/crates/hex-charm/src/v2/x87/mod.rs
+@@ -1000,16 +1000,20 @@
+     let w = (i.memory_size().size() * 8) as u32;
+     if memory {
+         let addr = emit::mem_addr(a, i, 64, ctx);
++        let direct = matches!(m, Fnstcw | Fnstsw);
++        let word = if m == Fnstcw {
++            off::FPU_CW
++        } else {
++            off::FPU_SW
++        };
++        if direct && !ordered && image::direct_word(a, ctx, addr, word) {
++            return;
++        }
+         let base = emit::addr_to_reg(a, addr);
+         if base != EA {
+             a.mov(EA, base)
+         }
+-        if matches!(m, Fnstcw | Fnstsw) {
+-            let word = if m == Fnstcw {
+-                off::FPU_CW
+-            } else {
+-                off::FPU_SW
+-            };
++        if direct {
+             if ordered {
+                 a.emit(DMB)
+             }
+diff --git a/crates/hex-charm/src/v2/x87/tests.rs b/crates/hex-charm/src/v2/x87/tests.rs
+--- a/crates/hex-charm/src/v2/x87/tests.rs
++++ b/crates/hex-charm/src/v2/x87/tests.rs
+@@ -2490,3 +2490,49 @@
+         }
+     }
+ }
++
++#[test]
++fn direct_status_addresses() {
++    use crate::{CharmConfig, v2::compile_block};
++    for op in [0xd9, 0xdd] {
++        for has_lse in [false, true] {
++            for (disp, aligned) in [
++                (0i32, true),
++                (2, true),
++                (254, true),
++                (4088, true),
++                (8184, true),
++                (8192, false),
++                (3, false),
++                (-2, false),
++            ] {
++                for single_thread in [true, false] {
++                    let mut bytes = [op, 0xba, 0, 0, 0, 0]; // [rdx+disp32]
++                    bytes[2..].copy_from_slice(&disp.to_le_bytes());
++                    let cfg = CharmConfig {
++                        has_lse,
++                        single_thread,
++                        ..Default::default()
++                    };
++                    let b = compile_block(0x1000, &bytes, cfg, true);
++                    let direct = single_thread && aligned;
++                    let hot = &b.code[..b.cold_offset / 4];
++                    let skip = hot.iter().position(|w| w & 0xfff8001f == 0x36000001);
++                    assert_eq!(skip.is_some(), direct, "base guard at {disp}");
++                    if let Some(at) = skip {
++                        let target = at + ((hot[at] >> 5) & 0x3fff) as usize;
++                        assert_eq!(hot[target], 0x79000027 | (disp as u32 / 2) << 10);
++                        let probes = hot[at + 1..target].iter().filter(|&&w| {
++                            if has_lse {
++                                w & !0x3e0 == 0x383f001f
++                            } else {
++                                crate::v2::x87_store_probe(w)
++                            }
++                        });
++                        assert_eq!(probes.count(), 2);
++                    }
++                }
++            }
++        }
++    }
++}
+diff --git a/crates/hex-rune/src/grimoire_v2.rs b/crates/hex-rune/src/grimoire_v2.rs
+--- a/crates/hex-rune/src/grimoire_v2.rs
++++ b/crates/hex-rune/src/grimoire_v2.rs
+@@ -25,7 +25,7 @@
+ pub const MAGIC: [u8; 8] = *b"HEXGRIM2";
+ pub const FORMAT_VERSION: u32 = 1;
+ /// Bump whenever RUNE v2 codegen, register mapping, or ABI layout changes.
+-pub const CODEGEN_REV: u32 = 84;
++pub const CODEGEN_REV: u32 = 86;
+ pub const HEADER_SIZE: usize = 88;
+ pub const DIR_ENTRY_SIZE: usize = 16;
+ pub const TRACE_HDR_SIZE: usize = 24;

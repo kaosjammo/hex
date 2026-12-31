@@ -1,0 +1,51 @@
+SHA-256
+fbd38c13e44bb603aa74a1ee4db6781cdbbc66d8548824d34d8ecf5da06418dc rev55.dll
+e97487c6d710d9c980d87e31374074042b54f5b7181c3fd9e4aa1d6bd47bb82d candidate.dll
+9bb1fe46cf11d4d8eb542f32abcd4fd68cbcb881154e2d7f520a3bf6c0c6f097 x87-edit.c
+37edb182dfe3ee4663e52b6c0f684ecf39ac4cf37c1eafd285dab889ad87b8fc fixed.exe
+c3d86f98881d86bcaddaf78aef6bab0c23aeb4fb97c8ad1d75659495bbe696dd full.exe
+d2ab396fcafdde7a3e01b9970f3f7efabcb30f011bacaaf8971812d32d7fdc36 fixed-native
+5fb7706c356b5f76e8d2538cd16914032a26ec6aa532b7b608858f528a4a65f4 new-native
+5295852ce94619d9da9ef9611c3df750fa4be648d76141a6d5a4f37b5bd80528 fixed-native.txt
+5295852ce94619d9da9ef9611c3df750fa4be648d76141a6d5a4f37b5bd80528 new-native.txt
+6a62ae327abfd9bca86b644aa4134439afb7f34b01abcdca0918b6b0f2378cf8 one-edit/edit.exe
+5295852ce94619d9da9ef9611c3df750fa4be648d76141a6d5a4f37b5bd80528 one-edit/edit-device.txt
+5a95a10ba6e44d02999123e59c4897ff290cc085cd4d78a2a24b44d1ca554f04 edit/edit.exe
+5295852ce94619d9da9ef9611c3df750fa4be648d76141a6d5a4f37b5bd80528 edit/edit-device.txt
+fixed.exe and fixed-native use -DUNCHANGED_RSP. full.exe and new-native use the default adjustment schedule.
+
+fixed55 fixed.exe rev55.dll
+0024:trace:loaddll:build_module Loaded L"C:\\windows\\system32\\hex.dll" at 00006FD5353B0000: native
+[HEX] hot=0 engine=2 chain=1 ibc=1 regpin=1 deadflags=1 trace=1 cache_mb=64 profile=0 diag_no_barriers=0 host_arm64_features=lse,lrcpc,crc32,dp,crypto,jscvt,sve,sve2,lse2 mt=1
+b6643dd3652086074b3318c3f6bb90e21dfa5877a48c49cfcbde6def5bf822af output
+Faults, header differences, payload differences 19360 4864 192
+
+fixed56 fixed.exe candidate.dll
+0068:trace:loaddll:build_module Loaded L"C:\\windows\\system32\\hex.dll" at 00006FD5353B0000: native
+[HEX] hot=0 engine=2 chain=1 ibc=1 regpin=1 deadflags=1 trace=1 cache_mb=64 profile=0 diag_no_barriers=0 host_arm64_features=lse,lrcpc,crc32,dp,crypto,jscvt,sve,sve2,lse2 mt=1
+5295852ce94619d9da9ef9611c3df750fa4be648d76141a6d5a4f37b5bd80528 output
+Faults, header differences, payload differences 19360 0 0
+
+moving56 full.exe candidate.dll
+0070:trace:loaddll:build_module Loaded L"C:\\windows\\system32\\hex.dll" at 00006FD5353B0000: native
+[HEX] hot=0 engine=2 chain=1 ibc=1 regpin=1 deadflags=1 trace=1 cache_mb=64 profile=0 diag_no_barriers=0 host_arm64_features=lse,lrcpc,crc32,dp,crypto,jscvt,sve,sve2,lse2 mt=1
+5295852ce94619d9da9ef9611c3df750fa4be648d76141a6d5a4f37b5bd80528 output
+Faults, header differences, payload differences 19360 0 0
+
+profile56 full.exe candidate.dll
+0078:trace:loaddll:build_module Loaded L"C:\\windows\\system32\\hex.dll" at 00006FD5353B0000: native
+[HEX] hot=0 engine=2 chain=1 ibc=1 regpin=1 deadflags=1 trace=1 cache_mb=64 profile=1 diag_no_barriers=0 host_arm64_features=lse,lrcpc,crc32,dp,crypto,jscvt,sve,sve2,lse2 mt=1
+5295852ce94619d9da9ef9611c3df750fa4be648d76141a6d5a4f37b5bd80528 output
+Faults, header differences, payload differences 19360 0 0
+
+uncached56 full.exe candidate.dll
+0080:trace:loaddll:build_module Loaded L"C:\\windows\\system32\\hex.dll" at 00006FD5353B0000: native
+[HEX] hot=0 engine=2 chain=1 ibc=0 regpin=1 deadflags=1 trace=1 cache_mb=64 profile=0 diag_no_barriers=0 host_arm64_features=lse,lrcpc,crc32,dp,crypto,jscvt,sve,sve2,lse2 mt=1
+5295852ce94619d9da9ef9611c3df750fa4be648d76141a6d5a4f37b5bd80528 output
+Faults, header differences, payload differences 19360 0 0
+
+Pixel 7 Pro
+one-edit 0140:trace:loaddll:build_module Loaded L"C:\\windows\\system32\\h6e0b-c.dll" at 0000000033990000: native
+[HEX] hot=0 engine=2 chain=1 ibc=1 regpin=1 deadflags=1 trace=0 cache_mb=64 profile=0 diag_no_barriers=0 host_arm64_features=lse,lrcpc,crc32,dp,crypto mt=1
+edit 013c:trace:loaddll:build_module Loaded L"C:\\windows\\system32\\h708b-c.dll" at 00000018700C0000: native
+[HEX] hot=0 engine=2 chain=1 ibc=1 regpin=1 deadflags=1 trace=1 cache_mb=64 profile=0 diag_no_barriers=0 host_arm64_features=lse,lrcpc,crc32,dp,crypto mt=1

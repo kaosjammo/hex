@@ -1,0 +1,54 @@
+SHA-256
+e2b315ce6750053dff420b441ae793456934a060eab89fc37458349bb0394413 reduced.dll
+558bd98399be5cae01bc5628e7af6d46787fb4a8d934f7d3dfe7fe7cb0fa0ebb rev56.dll
+ba0d5c8f76c8956cc7a7ddfb28c41e6747a00574446b93489c6768eba7d84104 rev57.dll
+b8ce62e7b77d5a5537b984c31bf0f4b93d2a8d980e60704a53766ab79d4a7b53 candidate.dll
+27f882a0a599f5d57e9e362dcf9e85b410fbe1ad1f082a4873e84833428bcf8b direct.exe
+bc9d09abec80a1039bfb1330b1c8e5a9ee84eaf7713e4747fa8dc816f4192f57 chain.exe
+a1dca9f90895e4775deb8f3f37d6eb84bdd0013f1ecc77d8534f3cca80ea2416 x87-convert.c
+582b5c647818505b84af6efe734b9f457028e5f299f591d0a84e7c544b5e5b46 convert.exe
+db63ed68d54c818dd5a244ef167636ff5c749a15090fa863d92a2b503a83f9c6 convert-native
+c538c85412283125da1008c731d2ee0fa3642d6cedfd62f4c7e1e8616cb2a885 convert-native.txt
+d770902575546931b5a355e2f27a04b603e58d573c84d487e6db200097a4f970 fixed.exe
+75dd1f72db529cb53f699fad0febb30c2a128f765ccde7dab8b0b8adabe22b11 fixed-native.txt
+
+Standalone direct.exe
+.text
+.globl start
+start:
+  cvtpi2ps %mm5,%xmm2
+  emms
+  xor %eax,%eax
+  ret
+
+reduced
+0024:trace:loaddll:build_module Loaded L"C:\\windows\\system32\\hex.dll" at 00006F6EC3450000: native
+[HEX] unimplemented rip=0x7ff693ab1000 bytes=[0f, 2a, d5]
+exit 29
+revision 56 follow-up
+0060:trace:loaddll:build_module Loaded L"C:\\windows\\system32\\hex.dll" at 00006F6EBE570000: native
+[HEX] unimplemented rip=0x7ff6db2e1000 bytes=[0f, 2a, d5]
+exit 29
+revision 61
+00bc:trace:loaddll:build_module Loaded L"C:\\windows\\system32\\hex.dll" at 00006FE628410000: native
+[HEX] blocks=1 instructions=4 ec_calls=0 compiled=1 code_bytes=244 threads=1 max_live_threads=1
+exit 0
+
+Conversion fixture, same Win64 executable
+revision 57 0094:trace:loaddll:build_module Loaded L"C:\\windows\\system32\\hex.dll" at 00006FE628410000: native
+exit 63 at CVTPI2PD from an MMX register followed by ADDSD
+revision 61 0024:trace:loaddll:build_module Loaded L"C:\\windows\\system32\\hex.dll" at 00006FCF062B0000: native
+exit 0, all 199296 images match
+convert cf4440ae7d90b7a99b2e2bbe82f4d3b90ebd2cc283c0c301db144e72e1202c6a [HEX] hot=0 engine=2 chain=1 ibc=1 regpin=1 deadflags=1 trace=1 cache_mb=64 profile=0 diag_no_barriers=0 host_arm64_features=lse,lrcpc,crc32,dp,crypto mt=0
+one-convert fae66d5b9f56f28b64db69a2d67d6d90330b16a06cdd25fcd9e5e601da526ba1 [HEX] hot=0 engine=2 chain=1 ibc=1 regpin=1 deadflags=1 trace=0 cache_mb=64 profile=0 diag_no_barriers=0 host_arm64_features=lse,lrcpc,crc32,dp,crypto mt=0
+Fixed RSP 00c4:trace:loaddll:build_module Loaded L"C:\\windows\\system32\\hex.dll" at 00006FE628410000: native
+exit 0, all 23936 images match
+Scalar arithmetic after a raw MMX transfer
+e17d70dfc34b5b171d137000337b8d61567856ce3b402c8918fecf694a12ac30 rev58.dll
+02776e399f4acf0b386721e9ba9d581861c861c8f0d318bbf026499d862b4d2d rev59.dll
+419c63e16b5b2fc6d897f86c0971abe1cb13388c4ced1500112eecfb3c72558c denorm.exe
+911529eace2cc22ba4edae6604ddee96f64f6380c59268a89a1aa71b463bcc4b tiny.exe
+d8b4e40d8425449c846d1d122833ff525a58ee2adcc9b66e018c170627ad06c9 tiny-rev59.txt
+5db25f55f33cb5a93a0491288a56f0775513b2c4a68215bc7ceb4e57b9b90bb7 tiny-native.txt
+tiny 9b6dfc0afa54177d531543c463a885ea4d82053c6879cc7bf42a13825662fa10 [HEX] hot=0 engine=2 chain=1 ibc=1 regpin=1 deadflags=1 trace=1 cache_mb=64 profile=0 diag_no_barriers=0 host_arm64_features=lse,lrcpc,crc32,dp,crypto mt=0
+one-tiny 2a87506b7dd9f769e62d4e83d9fc772863eaf5064e94d8dca782073da4faea89 [HEX] hot=0 engine=2 chain=1 ibc=1 regpin=1 deadflags=1 trace=0 cache_mb=64 profile=0 diag_no_barriers=0 host_arm64_features=lse,lrcpc,crc32,dp,crypto mt=0

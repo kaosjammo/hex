@@ -1,0 +1,31 @@
+initial CPU max
+PF34=1 PF45=1 PF62=1
+server=max client=cortex-a53 program=pf exit=0
+[HEX] hot=0 engine=2 chain=1 ibc=1 regpin=1 deadflags=1 trace=0 cache_mb=64 profile=0 diag_no_barriers=0 host_arm64_features=lse,lrcpc,crc32,dp,crypto,jscvt,sve,sve2,lse2 mt=0
+PF34=1 PF45=1 PF62=1
+server=max client=cortex-a53 program=displaced exit=29
+wine: Unhandled illegal instruction
+initial CPU cortex-a53
+PF34=0 PF45=0 PF62=0
+server=cortex-a53 client=cortex-a53 program=pf exit=0
+[HEX] hot=0 engine=2 chain=1 ibc=1 regpin=1 deadflags=1 trace=0 cache_mb=64 profile=0 diag_no_barriers=0 host_arm64_features=crc32,crypto mt=0
+PF34=0 PF45=0 PF62=0
+server=cortex-a53 client=cortex-a53 program=displaced exit=0
+[HEX] hot=0 engine=2 chain=1 ibc=1 regpin=1 deadflags=1 trace=0 cache_mb=64 profile=0 diag_no_barriers=0 host_arm64_features=crc32,crypto mt=0
+PASS 970 records
+initial CPU cortex-a53
+PF34=0 PF45=0 PF62=0
+server=cortex-a53 client=max program=pf exit=0
+[HEX] hot=0 engine=2 chain=1 ibc=1 regpin=1 deadflags=1 trace=0 cache_mb=64 profile=0 diag_no_barriers=0 host_arm64_features=crc32,crypto mt=0
+PF34=0 PF45=0 PF62=0
+server=cortex-a53 client=max program=displaced exit=0
+[HEX] hot=0 engine=2 chain=1 ibc=1 regpin=1 deadflags=1 trace=0 cache_mb=64 profile=0 diag_no_barriers=0 host_arm64_features=crc32,crypto mt=0
+PASS 970 records
+initial CPU max
+PF34=1 PF45=1 PF62=1
+server=max client=max program=pf exit=0
+[HEX] hot=0 engine=2 chain=1 ibc=1 regpin=1 deadflags=1 trace=0 cache_mb=64 profile=0 diag_no_barriers=0 host_arm64_features=lse,lrcpc,crc32,dp,crypto,jscvt,sve,sve2,lse2 mt=0
+PF34=1 PF45=1 PF62=1
+server=max client=max program=displaced exit=0
+[HEX] hot=0 engine=2 chain=1 ibc=1 regpin=1 deadflags=1 trace=0 cache_mb=64 profile=0 diag_no_barriers=0 host_arm64_features=lse,lrcpc,crc32,dp,crypto,jscvt,sve,sve2,lse2 mt=0
+PASS 970 records

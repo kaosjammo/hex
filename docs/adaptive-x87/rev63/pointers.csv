@@ -1,0 +1,10 @@
+restore,records,different_records,wide_fip,wide_fdp,other_fields
+FXRSTOR,256,0,0,0,0
+FXRSTOR64,262400,0,0,0,0
+FLDENV14,256,0,0,0,0
+FLDENV28,256,0,0,0,0
+FRSTOR94,256,0,0,0,0
+FRSTOR108,256,0,0,0,0
+handler_return,256,0,0,0,0
+RtlRestoreContext_copy,256,0,0,0,0
+NtContinue_copy,256,0,0,0,0

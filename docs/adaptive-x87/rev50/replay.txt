@@ -1,0 +1,41 @@
+Release DLL SHA-256 107b5dd84879afb0a584ccf54c8b8370397b54697863747130a43f1bc43cdd9e
+PASS delayed exceptions and state recovery
+PASS new-variants
+PASS new-x87-run
+PASS short fixture and logarithms
+PASS tangent
+PASS exponential
+PASS sincos
+PASS angles
+PASS boundaries
+PASS logarithm boundaries
+PASS masks
+PASS reduce
+PASS stack
+PASS edit
+PASS legacy
+PASS mmx
+PASS pairs
+PASS page boundary faults
+PASS writable page boundaries
+
+angles 0114:trace:loaddll:build_module Loaded L"C:\\windows\\system32\\hex.dll" at 00006F84D3690000: native
+boundaries 0124:trace:loaddll:build_module Loaded L"C:\\windows\\system32\\hex.dll" at 00006F84D3690000: native
+edit 0174:trace:loaddll:build_module Loaded L"C:\\windows\\system32\\hex.dll" at 00006F84D3690000: native
+exponential 00f4:trace:loaddll:build_module Loaded L"C:\\windows\\system32\\hex.dll" at 00006F84D3690000: native
+fault 009c:trace:loaddll:build_module Loaded L"C:\\windows\\system32\\hex.dll" at 00006F84D3690000: native
+legacy 0184:trace:loaddll:build_module Loaded L"C:\\windows\\system32\\hex.dll" at 00006F84D3690000: native
+masks 0144:trace:loaddll:build_module Loaded L"C:\\windows\\system32\\hex.dll" at 00006F84D3690000: native
+mmx 0194:trace:loaddll:build_module Loaded L"C:\\windows\\system32\\hex.dll" at 00006F84D3690000: native
+new-variants 00ac:trace:loaddll:build_module Loaded L"C:\\windows\\system32\\hex.dll" at 00006F84D3690000: native
+new-x87-run 00bc:trace:loaddll:build_module Loaded L"C:\\windows\\system32\\hex.dll" at 00006F84D3690000: native
+pairs 01a4:trace:loaddll:build_module Loaded L"C:\\windows\\system32\\hex.dll" at 00006F84D3690000: native
+pending 006c:trace:loaddll:build_module Loaded L"C:\\windows\\system32\\hex.dll" at 00006F84D35A0000: native
+reduce 0154:trace:loaddll:build_module Loaded L"C:\\windows\\system32\\hex.dll" at 00006F84D3690000: native
+sincos 0104:trace:loaddll:build_module Loaded L"C:\\windows\\system32\\hex.dll" at 00006F84D3690000: native
+split 01b4:trace:loaddll:build_module Loaded L"C:\\windows\\system32\\hex.dll" at 00006F84D3690000: native
+stack 0164:trace:loaddll:build_module Loaded L"C:\\windows\\system32\\hex.dll" at 00006F84D3690000: native
+tangent 00e4:trace:loaddll:build_module Loaded L"C:\\windows\\system32\\hex.dll" at 00006F84D3690000: native
+trans 00d4:trace:loaddll:build_module Loaded L"C:\\windows\\system32\\hex.dll" at 00006F84D3690000: native
+wide 0134:trace:loaddll:build_module Loaded L"C:\\windows\\system32\\hex.dll" at 00006F84D3690000: native
+writable 01c4:trace:loaddll:build_module Loaded L"C:\\windows\\system32\\hex.dll" at 00006F84D3690000: native

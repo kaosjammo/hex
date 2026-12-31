@@ -1,0 +1,1 @@
+0140:trace:loaddll:build_module Loaded L"C:\\windows\\system32\\h6fd6-c.dll" at 0000000B7DEE0000: native

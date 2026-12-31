@@ -1,0 +1,7 @@
+instruction,band,vectors,differing_vectors,value_differences,c1_differences,other_status_differences,max_steps
+Fyl2x,0,32768,1212,934,557,0,1
+Fyl2x,1,32768,944,728,450,0,1
+Fyl2x,2,32768,986,756,479,0,1
+Fyl2xp1,0,32768,1453,1122,644,0,1
+Fyl2xp1,1,32768,875,638,421,0,1
+Fyl2xp1,2,32768,465,332,235,0,1

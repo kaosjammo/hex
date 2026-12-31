@@ -1,0 +1,8 @@
+0138:trace:loaddll:build_module Loaded L"C:\\windows\\system32\\h1fa9-r.dll" at 0000001472870000: native
+00fc:trace:loaddll:build_module Loaded L"C:\\windows\\system32\\h1fa9-c.dll" at 00000007E1610000: native
+00f8:trace:loaddll:build_module Loaded L"C:\\windows\\system32\\h1fa9-c.dll" at 0000001348330000: native
+00f8:trace:loaddll:build_module Loaded L"C:\\windows\\system32\\h1fa9-r.dll" at 0000000B211F0000: native
+00f8:trace:loaddll:build_module Loaded L"C:\\windows\\system32\\h1fa9-r.dll" at 0000000E5AF40000: native
+00f8:trace:loaddll:build_module Loaded L"C:\\windows\\system32\\h1fa9-c.dll" at 00000005750D0000: native
+00f8:trace:loaddll:build_module Loaded L"C:\\windows\\system32\\h1fa9-c.dll" at 00000011DBC90000: native
+00fc:trace:loaddll:build_module Loaded L"C:\\windows\\system32\\h1fa9-r.dll" at 00000009F4BB0000: native

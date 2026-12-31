@@ -1,0 +1,20 @@
+decimal
+c314945a2f52cc53154f924aff13642f5924f879bbee3ef115987cc6fba8ebd9 candidate.dll
+6863517a3dc44431e9a32fd8c895f8fe5e4df2c8fee92e25ec8323760f4d3370 decimal.exe
+341a53a80fb61b3ea0a2c7e6834bedd72d9b44e49421bb5a8f3b13e7c1f80e37 decimal-native
+d2fd6950a4f3227f25ea4efcc1944fbce82f9f9b86b266ade565bef31a9e7fdb decimal-native.txt
+d2fd6950a4f3227f25ea4efcc1944fbce82f9f9b86b266ade565bef31a9e7fdb decimal-device.txt
+Pixel [HEX] hot=0 engine=2 chain=1 ibc=1 regpin=1 deadflags=1 trace=1 cache_mb=64 profile=0 diag_no_barriers=0 host_arm64_features=lse,lrcpc,crc32,dp,crypto mt=0
+QEMU [HEX] hot=0 engine=2 chain=1 ibc=1 regpin=1 deadflags=1 trace=1 cache_mb=64 profile=0 diag_no_barriers=0 host_arm64_features=lse,lrcpc,crc32,dp,crypto,jscvt,sve,sve2,lse2 mt=0
+013c:trace:loaddll:build_module Loaded L"C:\\windows\\system32\\h0d4e-c.dll" at 000000189DE40000: native
+
+one-decimal
+c314945a2f52cc53154f924aff13642f5924f879bbee3ef115987cc6fba8ebd9 candidate.dll
+d119887122cfa43a4b382755e4c4b43fe4325dee70afd2c121d6dee1d02a7a53 decimal.exe
+341a53a80fb61b3ea0a2c7e6834bedd72d9b44e49421bb5a8f3b13e7c1f80e37 decimal-native
+d2fd6950a4f3227f25ea4efcc1944fbce82f9f9b86b266ade565bef31a9e7fdb decimal-native.txt
+d2fd6950a4f3227f25ea4efcc1944fbce82f9f9b86b266ade565bef31a9e7fdb decimal-device.txt
+Pixel [HEX] hot=0 engine=2 chain=1 ibc=1 regpin=1 deadflags=1 trace=0 cache_mb=64 profile=0 diag_no_barriers=0 host_arm64_features=lse,lrcpc,crc32,dp,crypto mt=0
+QEMU [HEX] hot=0 engine=2 chain=1 ibc=1 regpin=1 deadflags=1 trace=0 cache_mb=64 profile=0 diag_no_barriers=0 host_arm64_features=lse,lrcpc,crc32,dp,crypto,jscvt,sve,sve2,lse2 mt=0
+013c:trace:loaddll:build_module Loaded L"C:\\windows\\system32\\h0e93-c.dll" at 0000000CDB280000: native
+

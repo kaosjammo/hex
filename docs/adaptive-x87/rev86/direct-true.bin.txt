@@ -1,0 +1,31 @@
+
+direct-true.bin.o:	file format elf64-littleaarch64
+
+Disassembly of section .text:
+
+0000000000000000
+       0:      	ldrh	w7, [x17, #0xb0]
+       4:      	tbz	w1, #0x0, 0x20
+       8:      	mov	x12, x1
+       c:      	add	x9, x12, #0x1
+      10:      	eor	x10, x12, x9
+      14:      	tbz	w10, #0xc, 0x20
+      18:      	staddb	wzr, [x12]
+      1c:      	staddb	wzr, [x9]
+      20:      	strh	w7, [x1]
+      24:      	ldrh	w7, [x17, #0xb2]
+      28:      	tbz	w1, #0x0, 0x44
+      2c:      	add	x12, x1, #0x2
+      30:      	add	x9, x12, #0x1
+      34:      	eor	x10, x12, x9
+      38:      	tbz	w10, #0xc, 0x44
+      3c:      	staddb	wzr, [x12]
+      40:      	staddb	wzr, [x9]
+      44:      	strh	w7, [x1, #0x2]
+      48:      	ldr	w8, [x1]
+      4c:      	add	x27, x27, x8
+      50:      	mov	x9, #0x6f               // =111
+      54:      	stp	x9, x0, [x16, #-0x80]
+      58:      	subs	x0, x0, #0x1
+      5c:      	b.ne	0x0
+      60:      	b	0x64

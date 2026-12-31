@@ -1,0 +1,5 @@
+0140:trace:loaddll:build_module Loaded L"C:\\windows\\system32\\he231-r.dll" at 0000000D60EE0000: native
+00f8:trace:loaddll:build_module Loaded L"C:\\windows\\system32\\he231-c.dll" at 0000000ABD120000: native
+00fc:trace:loaddll:build_module Loaded L"C:\\windows\\system32\\he231-c.dll" at 0000000D22500000: native
+00f8:trace:loaddll:build_module Loaded L"C:\\windows\\system32\\he231-c.dll" at 0000001B916A0000: native
+00f8:trace:loaddll:build_module Loaded L"C:\\windows\\system32\\he231-c.dll" at 0000000AB4F80000: native

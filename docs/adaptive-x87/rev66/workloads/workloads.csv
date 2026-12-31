@@ -1,0 +1,10 @@
+cpu,kernel,pairs,candidate_wins,reduced_ms,candidate_ms,reduced_over_candidate,median_paired_change_percent
+0,fp32_scalar_nbody,4,0,659.6260,783.0185,0.842,18.74
+0,fp64_scalar_matmul,4,0,69.4110,73.3705,0.946,4.85
+0,x87_legacy_fp,4,4,17.0635,13.7545,1.241,-19.23
+4,fp32_scalar_nbody,4,0,129.5285,165.9990,0.780,27.92
+4,fp64_scalar_matmul,4,0,7.9765,9.0265,0.884,13.29
+4,x87_legacy_fp,4,4,8.4060,4.6855,1.794,-44.33
+6,fp32_scalar_nbody,4,0,95.3610,115.3315,0.827,21.36
+6,fp64_scalar_matmul,4,0,7.1740,8.3550,0.859,15.33
+6,x87_legacy_fp,4,4,8.3220,4.7025,1.770,-44.06

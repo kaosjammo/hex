@@ -1,0 +1,16 @@
+0138:trace:loaddll:build_module Loaded L"C:\\windows\\system32\\hfbbe-r.dll" at 0000001821ED0000: native
+00f8:trace:loaddll:build_module Loaded L"C:\\windows\\system32\\hfbbe-c.dll" at 0000001CDC5B0000: native
+00f0:trace:loaddll:build_module Loaded L"C:\\windows\\system32\\hfbbe-c.dll" at 000000183B110000: native
+00f8:trace:loaddll:build_module Loaded L"C:\\windows\\system32\\hfbbe-r.dll" at 0000000867040000: native
+00fc:trace:loaddll:build_module Loaded L"C:\\windows\\system32\\hfbbe-r.dll" at 0000000F04100000: native
+0100:trace:loaddll:build_module Loaded L"C:\\windows\\system32\\hfbbe-c.dll" at 00000011D3D10000: native
+0100:trace:loaddll:build_module Loaded L"C:\\windows\\system32\\hfbbe-c.dll" at 0000000925F30000: native
+0100:trace:loaddll:build_module Loaded L"C:\\windows\\system32\\hfbbe-r.dll" at 00000019B5EF0000: native
+00fc:trace:loaddll:build_module Loaded L"C:\\windows\\system32\\hfbbe-r.dll" at 0000001A7F010000: native
+00f4:trace:loaddll:build_module Loaded L"C:\\windows\\system32\\hfbbe-c.dll" at 0000001E42020000: native
+00f8:trace:loaddll:build_module Loaded L"C:\\windows\\system32\\hfbbe-c.dll" at 00000000F17E0000: native
+00f4:trace:loaddll:build_module Loaded L"C:\\windows\\system32\\hfbbe-r.dll" at 0000000C2CC20000: native
+00f8:trace:loaddll:build_module Loaded L"C:\\windows\\system32\\hfbbe-r.dll" at 00000000F17D0000: native
+00f8:trace:loaddll:build_module Loaded L"C:\\windows\\system32\\hfbbe-c.dll" at 00000018E4A50000: native
+00fc:trace:loaddll:build_module Loaded L"C:\\windows\\system32\\hfbbe-c.dll" at 00000006D2FB0000: native
+00f4:trace:loaddll:build_module Loaded L"C:\\windows\\system32\\hfbbe-r.dll" at 0000000834610000: native

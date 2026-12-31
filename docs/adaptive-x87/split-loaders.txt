@@ -1,0 +1,3 @@
+v43 006c:trace:loaddll:build_module Loaded L"C:\\windows\\system32\\hex.dll" at 00006F7C29CF0000: native
+exclusive 00a4:trace:loaddll:build_module Loaded L"C:\\windows\\system32\\hex.dll" at 00006F7C29DE0000: native
+Pixel 0140:trace:loaddll:build_module Loaded L"C:\\windows\\system32\\h7cc3-c.dll" at 00000000B4900000: native

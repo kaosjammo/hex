@@ -1,0 +1,12 @@
+0148:trace:loaddll:build_module Loaded L"C:\\windows\\system32\\hd0c3-r.dll" at 00000009CB280000: native
+0104:trace:loaddll:build_module Loaded L"C:\\windows\\system32\\hd0c3-c.dll" at 00000007561A0000: native
+0104:trace:loaddll:build_module Loaded L"C:\\windows\\system32\\hd0c3-c.dll" at 0000001975DB0000: native
+0104:trace:loaddll:build_module Loaded L"C:\\windows\\system32\\hd0c3-r.dll" at 0000001903A80000: native
+0104:trace:loaddll:build_module Loaded L"C:\\windows\\system32\\hd0c3-r.dll" at 0000001596A20000: native
+0104:trace:loaddll:build_module Loaded L"C:\\windows\\system32\\hd0c3-c.dll" at 0000001EB8110000: native
+0104:trace:loaddll:build_module Loaded L"C:\\windows\\system32\\hd0c3-c.dll" at 00000011D8E30000: native
+0104:trace:loaddll:build_module Loaded L"C:\\windows\\system32\\hd0c3-r.dll" at 0000001907EF0000: native
+0104:trace:loaddll:build_module Loaded L"C:\\windows\\system32\\hd0c3-r.dll" at 00000012E79A0000: native
+0104:trace:loaddll:build_module Loaded L"C:\\windows\\system32\\hd0c3-c.dll" at 00000010AC3E0000: native
+0104:trace:loaddll:build_module Loaded L"C:\\windows\\system32\\hd0c3-c.dll" at 0000001DC0490000: native
+0104:trace:loaddll:build_module Loaded L"C:\\windows\\system32\\hd0c3-r.dll" at 0000001D571D0000: native

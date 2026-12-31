@@ -1,0 +1,8 @@
+0144:trace:loaddll:build_module Loaded L"C:\\windows\\system32\\h3f43-r.dll" at 0000001DFC510000: native
+00fc:trace:loaddll:build_module Loaded L"C:\\windows\\system32\\h3f43-c.dll" at 000000081D680000: native
+00f8:trace:loaddll:build_module Loaded L"C:\\windows\\system32\\h3f43-c.dll" at 00000010B8970000: native
+00fc:trace:loaddll:build_module Loaded L"C:\\windows\\system32\\h3f43-r.dll" at 0000000EEEB20000: native
+0100:trace:loaddll:build_module Loaded L"C:\\windows\\system32\\h3f43-r.dll" at 0000001DBB7F0000: native
+00fc:trace:loaddll:build_module Loaded L"C:\\windows\\system32\\h3f43-c.dll" at 0000000996310000: native
+00fc:trace:loaddll:build_module Loaded L"C:\\windows\\system32\\h3f43-c.dll" at 0000001EAE4E0000: native
+00fc:trace:loaddll:build_module Loaded L"C:\\windows\\system32\\h3f43-r.dll" at 0000001C9FC60000: native

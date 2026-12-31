@@ -1,0 +1,6 @@
+kernel,n_per_engine,helper_ms,candidate_ms,helper_over_candidate,helper_matches_native
+roundTrip,20,7.97695,0.69500,11.478,yes
+sumSingle,20,4.66780,0.68080,6.856,yes
+sumDouble,20,4.59225,0.65665,6.993,yes
+truncSingle,20,4.16435,0.64845,6.422,yes
+truncDouble,20,4.10565,0.63680,6.447,yes

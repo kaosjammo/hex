@@ -1,0 +1,5 @@
+kernel,n_per_engine,reduced_ms,candidate_ms,reduced_over_candidate,reduced_matches_native
+addSingle,20,0.37520,0.39365,0.953,yes
+subSingle,20,0.41120,0.39365,1.045,yes
+addDouble,20,0.41120,0.39700,1.036,yes
+subDouble,20,0.42875,0.39360,1.089,yes

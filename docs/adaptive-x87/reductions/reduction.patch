@@ -1,0 +1,417 @@
+diff --git a/crates/hex-charm/src/v2/mod.rs b/crates/hex-charm/src/v2/mod.rs
+--- a/crates/hex-charm/src/v2/mod.rs
++++ b/crates/hex-charm/src/v2/mod.rs
+@@ -3836,6 +3836,7 @@
+     let cold_divs = &mut scratch.cold_divs;
+     let cold_fp_nans = &mut scratch.cold_fp_nans;
+     let scalar_misses = &mut scratch.scalar_misses;
++    let mut reductions = Vec::<x87::Reduction>::new();
+     let cold_fp_cmps = &mut scratch.cold_fp_cmps;
+     let cold_fp_cvts = &mut scratch.cold_fp_cvts;
+     let cold_fp_daz = &mut scratch.cold_fp_daz;
+@@ -5390,20 +5391,35 @@
+             cur_nzcv = None;
+             ea_cache = emit::EaCache::None;
+             mem_cache.clear();
+-        } else if matches!(i.mnemonic(), Addss | Subss | Addsd | Subsd | Mulss | Mulsd)
++        } else if matches!(i.mnemonic(), Movaps | Addss | Subss | Addsd | Subsd | Mulss | Mulsd)
+             && !emit_ctx.save_t0
+-            && let Some(extra) = x87::scalar_pair(&mut a, scalar_misses, &t.insns[k..], emit_ctx, |step| {
+-                let j = k + step;
+-                t.fall_idx[j - 1] == Some(j)
+-                    && (linear || !joins[j])
+-                    && !publish_alt[j]
+-                    && spec_fp_end[j - 1].is_none()
+-                    && spec_fp_start[j].is_none()
+-                    && t.leaf_entry_push[j].is_none()
+-                    && t.inlined_ret[j].is_none()
+-                    && t.unsupported != Some(t.insns[j].ip())
+-                    && !live.as_ref().is_some_and(|l| l.save_t0[j])
+-            })
++            && let Some(extra) = {
++                let private = |step: usize| {
++                    let j = k + step;
++                    t.fall_idx[j - 1] == Some(j)
++                        && (linear || !joins[j])
++                        && !publish_alt[j]
++                        && spec_fp_end[j - 1].is_none()
++                        && spec_fp_start[j].is_none()
++                        && t.leaf_entry_push[j].is_none()
++                        && t.inlined_ret[j].is_none()
++                        && t.unsupported != Some(t.insns[j].ip())
++                        && !live.as_ref().is_some_and(|l| l.save_t0[j])
++                };
++                let (mut hi64, mut hi96) = (xmm_hi64_zero, xmm_hi96_zero);
++                x87::reduction(&mut a, &mut reductions, &t.insns[k..], emit_ctx, private, |step| {
++                    let allow = hi96 | !xmm_hi96_live[k + step];
++                    update_xmm_hi_zero(&t.insns[k + step], &mut hi64, &mut hi96);
++                    allow
++                })
++                .or_else(|| {
++                    if i.mnemonic() == Movaps {
++                        None
++                    } else {
++                        x87::scalar_pair(&mut a, scalar_misses, &t.insns[k..], emit_ctx, private)
++                    }
++                })
++            }
+         {
+             // Register-only steps. Neither guard nor fallback reads guest
+             // memory or changes integer flags, RSP or the cached address.
+@@ -5922,6 +5938,7 @@
+             cold_divs.clear();
+             cold_fp_nans.clear();
+             scalar_misses.clear();
++            reductions.clear();
+             cold_fp_cmps.clear();
+             cold_fp_cvts.clear();
+             cold_fp_daz.clear();
+@@ -6085,6 +6102,9 @@
+     for &d in cold_divs.iter() {
+         emit::emit_cold_div(&mut a, d);
+     }
++    for reduction in &reductions {
++        reduction.emit(&mut a);
++    }
+     for miss in scalar_misses.iter() {
+         miss.emit(&mut a, |a, k| {
+             emit_fp_nan_checks(a, spec_fp_end[k].unwrap(), xmm_remap, &mut cold_fp_deopts);
+diff --git a/crates/hex-charm/src/v2/x87/mod.rs b/crates/hex-charm/src/v2/x87/mod.rs
+--- a/crates/hex-charm/src/v2/x87/mod.rs
++++ b/crates/hex-charm/src/v2/x87/mod.rs
+@@ -1,8 +1,10 @@
+ mod image;
+ mod mmx;
++mod reduction;
+ mod scalar;
+ pub use image::x87_store_probe;
+ pub(crate) use mmx::handles_mmx;
++pub(super) use reduction::{Reduction, reduction};
+ pub(super) use scalar::{ScalarMiss, ScalarSource, scalar_binary, scalar_pair};
+ mod window;
+ pub(super) use window::{grid_loop, indexed, window};
+diff --git a/crates/hex-charm/src/v2/x87/reduction.rs b/crates/hex-charm/src/v2/x87/reduction.rs
+new file mode 100644
+--- /dev/null
++++ b/crates/hex-charm/src/v2/x87/reduction.rs
+@@ -0,0 +1,255 @@
++//! Register-only single-precision sums of products. Prove the input
++//! bounds once before the first write. On a miss, replay each operation
++//! from the still-intact vector registers, including intermediate results.
++use super::*;
++
++// Original inputs lie in [2^-31, 2^33) in magnitude, or are signed
++// zero. Products only consume original inputs. Every rounded product is
++// a multiple of 2^-85 and bounded by 2^66. Rounding addition or subtraction
++// preserves that grid. Even MAX doublings cannot overflow.
++const MAX: usize = 12;
++const RESULT: u8 = u8::MAX;
++#[derive(Clone, Copy)]
++enum Step {
++    Copy(u32, u32),
++    Dup(u32, u32, u32),
++    Binary(Mnemonic, u32, u32, bool),
++}
++pub(in crate::v2) struct Reduction {
++    steps: [Step; MAX],
++    len: usize,
++    inputs: u32,
++    start: usize,
++    hot: usize,
++    resume: usize,
++}
++
++pub(in crate::v2) fn reduction(
++    a: &mut Asm,
++    misses: &mut alloc::vec::Vec<Reduction>,
++    seq: &[I],
++    ctx: EmitCtx,
++    fuse: impl Fn(usize) -> bool,
++    mut clobber: impl FnMut(usize) -> u16,
++) -> Option<usize> {
++    if seq.len() < 4
++        || !matches!(seq[0].mnemonic(), Movaps | Mulss)
++        || !matches!(seq[1].mnemonic(), Movaps | Mulss | Addss | Subss | Shufps)
++    {
++        return None;
++    }
++    // Each lane is either an original input or an arithmetic result.
++    let mut lanes: [[u8; 4]; 14] =
++        core::array::from_fn(|i| core::array::from_fn(|j| (4 * i + j) as u8));
++    let mut r = Reduction {
++        steps: [Step::Copy(0, 0); MAX],
++        len: 0,
++        inputs: 0,
++        start: 0,
++        hot: 0,
++        resume: 0,
++    };
++    let mut sums = 0;
++    let mut muls = 0;
++    let mut inputs = 0u32;
++    'scan: for (j, i) in seq.iter().enumerate().take(MAX) {
++        if !matches!(i.mnemonic(), Movaps | Shufps | Addss | Subss | Mulss)
++            || i.op1_kind() != OpKind::Register
++            || (j != 0 && !fuse(j))
++        {
++            break;
++        }
++        let Some(d) = emit::xmm_host(i.op0_register(), ctx.xmm_remap) else {
++            break;
++        };
++        let Some(s) = emit::xmm_host(i.op1_register(), ctx.xmm_remap) else {
++            break;
++        };
++        let (x, y) = (d as usize, s as usize);
++        let allowed = clobber(j);
++        r.steps[j] = match i.mnemonic() {
++            Movaps => {
++                lanes[x] = lanes[y];
++                Step::Copy(d, s)
++            }
++            Shufps => {
++                let k = (i.immediate8() & 3) as usize;
++                if i.immediate8() != k as u8 * 0x55
++                    || lanes[x][k] != lanes[y][k]
++                    || lanes[y][k] == RESULT
++                {
++                    break;
++                }
++                lanes[x] = [lanes[y][k]; 4];
++                Step::Dup(d, s, k as u32)
++            }
++            m => {
++                let mut mask = inputs;
++                for id in [lanes[x][0], lanes[y][0]] {
++                    if id == RESULT {
++                        if m == Mulss {
++                            break 'scan;
++                        }
++                    } else if id % 4 > 1 {
++                        break 'scan;
++                    } else {
++                        mask |= 1 << (id / 4 * 2 + id % 4);
++                    }
++                }
++                // Both low lanes arrive in a single FMOV. Budget the
++                // integer temporaries by register, not by lane.
++                if ((mask | (mask >> 1)) & 0x5555_5555).count_ones() > 4 {
++                    break;
++                }
++                inputs = mask;
++                lanes[x][0] = RESULT;
++                if m == Mulss {
++                    muls += 1
++                } else {
++                    sums += 1
++                }
++                if sums >= 2 && muls >= 2 {
++                    r.len = j + 1;
++                    r.inputs = inputs;
++                }
++                Step::Binary(m, d, s, allowed & (1 << i.op0_register().number()) != 0)
++            }
++        };
++    }
++    if r.len == 0 {
++        return None;
++    }
++    let mut guards = [(0, 0); 4];
++    let mut n = 0;
++    for i in 0..14 {
++        let mask = (r.inputs >> (i * 2)) & 3;
++        if mask != 0 {
++            let t = [T0, T1, T2, T3][n];
++            guards[n] = (mask, t);
++            n += 1;
++            a.emit(0x9e660000 | i << 5 | t);
++        }
++    }
++    for &(_, t) in &guards[..n] {
++        a.op(0xca000400, t, t, t);
++    }
++    // Bit 30 in each lane must be set in the shifted XOR, bit 29 clear.
++    // BIC folds both conditions into bit 30 without touching NZCV.
++    for &(_, t) in &guards[..n] {
++        a.op(0x8a200400, t, t, t);
++    }
++    r.start = a.pos();
++    for &(mask, t) in &guards[..n] {
++        if mask & 1 != 0 {
++            a.tbz(t, 30);
++        }
++        if mask & 2 != 0 {
++            a.tbz(t, 62);
++        }
++    }
++    r.hot = a.pos();
++    let mut j = 0;
++    while j < r.len {
++        let step = r.steps[j];
++        // Avoid exposing temporary scalar writes to the upper lanes.
++        match step {
++            Step::Copy(d, _)
++                if j + 1 < r.len && matches!(r.steps[j+1],Step::Dup(x,y,_) if x==d && y!=d) => {}
++            Step::Copy(d, s)
++                if j + 1 < r.len && matches!(r.steps[j+1],Step::Binary(_,x,_,true) if x==d) =>
++            {
++                j += 1;
++                if let Step::Binary(m, _, b, _) = r.steps[j] {
++                    binary(a, m, d, s, if b == d { s } else { b });
++                }
++            }
++            Step::Binary(m, d, s, true) => binary(a, m, d, d, s),
++            Step::Binary(m, d, s, false) => {
++                binary(a, m, 14, d, s);
++                while j + 1 < r.len
++                    && let Step::Binary(m2, d2, s2, _) = r.steps[j + 1]
++                    && d2 == d
++                {
++                    j += 1;
++                    binary(a, m2, 14, 14, if s2 == d { 14 } else { s2 });
++                }
++                a.emit(0x6e040400 | 14 << 5 | d);
++            }
++            _ => step.transfer(a),
++        }
++        j += 1;
++    }
++    r.resume = a.pos();
++    let extra = r.len - 1;
++    misses.push(r);
++    Some(extra)
++}
++fn binary(a: &mut Asm, m: Mnemonic, d: u32, x: u32, y: u32) {
++    let opcode = match m {
++        Mulss => 0x1e200800,
++        Subss => 0x1e203800,
++        _ => 0x1e202800,
++    };
++    a.emit(opcode | y << 16 | x << 5 | d);
++}
++impl Step {
++    fn transfer(self, a: &mut Asm) {
++        match self {
++            Step::Copy(d, s) => a.emit(0x4ea01c00 | s << 16 | s << 5 | d),
++            Step::Dup(d, s, k) => a.emit(0x4e040400 | k << 19 | s << 5 | d),
++            _ => unreachable!(),
++        }
++    }
++}
++impl Reduction {
++    pub(in crate::v2) fn emit(&self, a: &mut Asm) {
++        // If a TBZ is too distant, the full out-of-line check can accept
++        // all fast values as well as zero.
++        for at in self.start..self.hot {
++            if a.pos() - at >= 8192 {
++                a.code[at] = 0x14000000;
++            }
++            a.patch(at);
++        }
++        let mut slow = [0; 16];
++        let mut sites = slow.chunks_exact_mut(2);
++        for i in 0..28 {
++            if (self.inputs >> i) & 1 == 0 {
++                continue;
++            }
++            a.emit(0x9e660000 | (i / 2) << 5 | T1);
++            if i % 2 == 1 {
++                a.lsr_imm(T1, T1, 32, 64);
++            }
++            a.shl(T0, T1, 1);
++            let z = a.cbz(T0, 32);
++            a.op(0xca000400, T0, T1, T1);
++            sites
++                .next()
++                .unwrap()
++                .copy_from_slice(&[a.tbz(T0, 30), a.tbnz(T0, 29)]);
++            a.patch(z);
++        }
++        let retry = a.b_uncond();
++        a.target(retry, self.hot);
++        for br in slow.into_iter().take(2 * self.inputs.count_ones() as usize) {
++            a.patch(br);
++        }
++        a.emit(0xd53b4206); // mrs x6,nzcv
++        a.str_pre(T0, 31, -16, 64);
++        for &step in &self.steps[..self.len] {
++            if let Step::Binary(m, d, s, _) = step {
++                a.emit(0x1e260000 | d << 5 | T1);
++                a.emit(0x1e260000 | s << 5 | T2);
++                call(a, m as u64);
++                a.emit(0x4e041c00 | T0 << 5 | d);
++            } else {
++                step.transfer(a);
++            }
++        }
++        a.ldr_post(T0, 31, 16, 64);
++        a.emit(0xd51b4206); // msr nzcv,x6
++        let done = a.b_uncond();
++        a.target(done, self.resume);
++    }
++}
+diff --git a/crates/hex-charm/src/v2/x87/tests.rs b/crates/hex-charm/src/v2/x87/tests.rs
+--- a/crates/hex-charm/src/v2/x87/tests.rs
++++ b/crates/hex-charm/src/v2/x87/tests.rs
+@@ -2490,3 +2490,49 @@
+         }
+     }
+ }
++
++#[test]
++fn register_reduction_inputs() {
++    let compile = |bytes: &[u8]| {
++        let b = crate::v2::compile_block(0x1000, bytes, Default::default(), true);
++        let hot = &b.code[..b.cold_offset / 4];
++        let folded = hot
++            .iter()
++            .filter(|&&i| i & 0xffe0_fc00 == 0x8a20_0400)
++            .count();
++        let high = hot
++            .iter()
++            .filter(|&&i| i & 0xfff8_0000 == 0xb6f0_0000)
++            .count();
++        (folded, high)
++    };
++    let mut seq = [
++        0x0f, 0x28, 0xe3, // xmm4 <- xmm3
++        0xf3, 0x0f, 0x59, 0xe1, // xmm4 *= xmm1
++        0x0f, 0x28, 0xe8, // xmm5 <- xmm0
++        0xf3, 0x0f, 0x59, 0xea, // xmm5 *= xmm2
++        0x0f, 0x28, 0xf2, // xmm6 <- xmm2
++        0x0f, 0xc6, 0xf2, 0x55, // broadcast lane one
++        0xf3, 0x0f, 0x59, 0xf6, // square it
++        0xf3, 0x0f, 0x58, 0xe3, 0xf3, 0x0f, 0x58, 0xe6,
++    ];
++    assert_eq!(compile(&seq), (4, 1));
++    let mut joined = std::vec![0x74, 14];
++    joined.extend(seq);
++    assert_eq!(compile(&joined).0, 0);
++    seq[20] = 0x00;
++    assert_eq!(compile(&seq), (4, 0));
++    seq[20] = 0x55;
++    // Leave exactly two products so a later start cannot form a
++    // different reduction. A fifth original register exceeds the budget.
++    seq[23] = 0x58;
++    seq[24] = 0xf7;
++
++    assert_eq!(compile(&seq).0, 0);
++    seq[24] = 0xf6;
++    assert_eq!(compile(&seq), (4, 1));
++    seq[13] = 0x2a; // faulting memory source
++    assert_eq!(compile(&seq).0, 0);
++    seq[13] = 0xec; // a product feeding another product
++    assert_eq!(compile(&seq).0, 0);
++}
+diff --git a/crates/hex-rune/src/grimoire_v2.rs b/crates/hex-rune/src/grimoire_v2.rs
+--- a/crates/hex-rune/src/grimoire_v2.rs
++++ b/crates/hex-rune/src/grimoire_v2.rs
+@@ -25,7 +25,7 @@
+ pub const MAGIC: [u8; 8] = *b"HEXGRIM2";
+ pub const FORMAT_VERSION: u32 = 1;
+ /// Bump whenever RUNE v2 codegen, register mapping, or ABI layout changes.
+-pub const CODEGEN_REV: u32 = 84;
++pub const CODEGEN_REV: u32 = 85;
+ pub const HEADER_SIZE: usize = 88;
+ pub const DIR_ENTRY_SIZE: usize = 16;
+ pub const TRACE_HDR_SIZE: usize = 24;

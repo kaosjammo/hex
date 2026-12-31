@@ -1,0 +1,11 @@
+claim,checks,result
+binary32 dispatch,3,proved
+binary64 dispatch,3,proved
+positive pair,2,proved
+sum fits binary64,32,proved
+product fits binary64,1,proved
+square fits binary64,1,proved
+binary80 payload pair,3,proved
+binary32 chain bounds,5,proved
+binary64 chain bounds,5,proved
+normal grid closed under one rounded sum,2,proved

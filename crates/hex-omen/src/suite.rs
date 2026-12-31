@@ -104,7 +104,12 @@ impl Oracle {
         if env::var_os("OMEN_TRACE").is_some() {
             eprintln!("#{} {bytes:02x?}", self.total)
         }
-        let (mut want, mem) = native::run(bytes, c.state.clone(), c.mem);
+        let (mut want, mem) = if self.tier >= 2 && bytes == [0xd9, 0xd0] {
+            // FNOP updates the saved x87 instruction pointer and opcode.
+            native::capture(bytes, c.state.clone(), c.mem, true)
+        } else {
+            native::run(bytes, c.state.clone(), c.mem)
+        };
         want.exit_kind = c.exit as u32;
         let (mut got, actual) = self.request(c, bytes);
         got.rflags &= !c.undefined;
@@ -238,6 +243,10 @@ pub fn verify() -> io::Result<()> {
             );
             let (n2, f2) = (oracle.total, oracle.failed);
             v2_isa_extensions(&mut oracle);
+            fx_images(&mut oracle);
+            adaptive_x87(&mut oracle);
+            wide_division(&mut oracle);
+            fploop_reductions(&mut oracle);
             println!(
                 "RUNE v2 ISA extensions (BMI1/2, SSSE3, SSE4.1/4.2, AVX/AVX2/FMA3): {} cases, {} mismatches (total mnemonics: {})",
                 oracle.total - n2,
@@ -257,6 +266,8 @@ pub fn verify() -> io::Result<()> {
                 deterministic(&mut oracle);
                 fuzz(&mut oracle);
                 contracts(&mut oracle);
+                fx_images(&mut oracle);
+                adaptive_x87(&mut oracle);
                 println!(
                     "v2 TRACE off, DEADFLAGS and IBC {}: {} cases, {} mismatches, {} contracts",
                     mode == 10,
@@ -835,6 +846,10 @@ fn contracts(o: &mut Oracle) {
     let mut s = mm.state.clone();
     s.rip += 4;
     s.xmm[0] = [mm.state.x87_st[1], 0];
+    if o.tier >= 2 {
+        // Seven zero slots and one special (zero exponent, non-zero fraction).
+        s.fpu_tw = 0x5559;
+    }
     o.contract(&mm, &[0xf3, 0x0f, 0xd6, 0xc1], s);
     for (code, kind, aux) in [
         (&[0x0f, 0xa2][..], ExitKind::Cpuid, 0),
@@ -1013,6 +1028,30 @@ fn edges(o: &mut Oracle, c: &Case) {
 
 fn traces(o: &mut Oracle) {
     let c = Case::new();
+    // Consecutive unary descriptors preserve carry. BT and ROL can
+    // override it between them, even when the old descriptor was DEC.
+    for carry in [0u64, 1] {
+        for first in [
+            &[0xfe, 0xc0][..],
+            &[0x66, 0xff, 0xc9],
+            &[0xff, 0xc0],
+            &[0x48, 0xff, 0xc9],
+        ] {
+            for mid in [&[][..], &[0x0f, 0xba, 0xe2, 0], &[0xd1, 0xc2]] {
+                let mut t = Case::new();
+                t.state.gpr[RBX] = carry.wrapping_neg();
+                t.state.gpr[RDX] = if carry == 0 { 0x80000001 } else { 0 };
+                let code = [
+                    &[0x83, 0xc3, 1][..],
+                    first,
+                    mid,
+                    &[0xff, 0xc9, 0x83, 0xd0, 0],
+                ]
+                .concat();
+                o.check(&t, &code);
+            }
+        }
+    }
     // Seven iterations. DEC preserves the carry from ADD.
     o.check(&c, &[0x48, 0x01, 0xd8, 0x48, 0xff, 0xc9, 0x75, 0xf8]);
     // Skip the padding byte, increment EAX until CMP sees seven.
@@ -1529,7 +1568,7 @@ fn v2_isa_extensions(o: &mut Oracle) {
         ],
     );
     // x87: fld m64fp, fadd m64fp, fmul, fsub, fdiv, fsqrt, fchs, fabs, fcomip, fstp m64fp, fnstenv/fldenv
-    // native::run does not snapshot x87_st/fpu_sw/fpu_tw, so compare memory + architectural GPR/RFLAGS/CW.
+
     let mut x87_case = base.clone();
     x87_case.mem[512..520].copy_from_slice(&4.0f64.to_le_bytes());
     x87_case.mem[520..528].copy_from_slice(&5.0f64.to_le_bytes());
@@ -1566,21 +1605,1609 @@ fn v2_isa_extensions(o: &mut Oracle) {
         ][..],
     ] {
         o.total += 1;
-        let (mut want, mem) = native::run(seq, x87_case.state.clone(), x87_case.mem);
+        let (mut want, mem) = native::capture(seq, x87_case.state.clone(), x87_case.mem, true);
         want.exit_kind = x87_case.exit as u32;
         let (mut got, actual) = o.request(&x87_case, seq);
-        got.x87_st = want.x87_st;
-        got.fpu_sw = want.fpu_sw;
-        got.fpu_tw = want.fpu_tw;
-        // FNSTENV writes host FPU IP/DP/opcode bytes at +12..+28 on native x86; compare CW/SW/TW/memory for non-fnstenv.
-        let mem_match = if seq[0] == 0xd9 && seq[1] == 0x37 {
-            got.fpu_cw == want.fpu_cw && actual[1536..1538] == mem[1536..1538]
-        } else {
-            mem == actual
-        };
-        if got != want || !mem_match {
+        ignore_empty(&mut got, &want);
+        if got != want || mem != actual {
             o.failed += 1;
             eprintln!("x87 mismatch for {seq:02x?}: cw {:x}->{:x}", want.fpu_cw, got.fpu_cw);
+        }
+    }
+}
+
+// FNINIT leaves the physical contents of empty registers unspecified.
+fn ignore_empty(got: &mut GuestState, want: &GuestState) {
+    for j in 0..8 {
+        if (want.fpu_tw >> (2 * j)) & 3 == 3 {
+            got.x87_st[j] = want.x87_st[j];
+            got.x87_se[j] = want.x87_se[j];
+        }
+    }
+}
+
+fn adaptive_x87(o: &mut Oracle) {
+    // Materialising the old OF at SAHF can clobber the scratch address
+    // of the first load. The second load needs the same base and index.
+    for value in [0x7fff_ffff, 42, 0xffff_ffff] {
+        let mut t = Case::new();
+        t.state.gpr[RDX] = value;
+        t.state.gpr[RCX] = 8; // naturally aligned for ordered worker loads
+        o.check(&t, &[
+            0x83, 0xc2, 1, // add edx,1
+            0x4c, 0x8b, 0x44, 0x4e, 8, // mov r8,[rsi+rcx*2+8]
+            0x9e, // sahf
+            0x4c, 0x8b, 0x4c, 0x4e, 16, // mov r9,[rsi+rcx*2+16]
+            0x0f, 0x90, 0xc2, // seto dl
+        ]);
+    }
+    // A speculative multiply followed by a guarded sum can defer its
+    // only NaN check to the helper return. Replaying must preserve input
+    // NaN priority, the sign of an invalid product, flags and the store.
+    for prefix in [0xf3, 0xf2] {
+        let wide = prefix == 0xf2;
+        let one = if wide { 1f64.to_bits() } else { 1f32.to_bits() as u64 };
+        let inf = if wide { f64::INFINITY.to_bits() } else { f32::INFINITY.to_bits() as u64 };
+        let sign = 1u64 << if wide { 63 } else { 31 };
+        let quiet = 1u64 << if wide { 51 } else { 22 };
+        let qnan = sign | inf | quiet | 17;
+        let snan = inf | 7;
+        let tiny = 1u64 << if wide { 52 } else { 23 };
+        if wide {
+            // Binary64 products can have two independent subnormal
+            // operands. Check both payload orders and all MXCSR modes.
+            for (a, b) in [
+                (1, one + 1), (one | sign, 1), (tiny, one - 1), (tiny - 1, tiny),
+                (0, inf), (inf - 1, inf - 1), (snan, qnan), (qnan, snan),
+                (1, qnan), (sign, sign), (one + 1, one - 1), (tiny, sign | 1),
+            ] {
+                for mode in 0..16 {
+                    let mut t = Case::new();
+                    t.state.mxcsr = 0x1f84 | ((mode & 3) << 13)
+                        | ((mode & 4) << 4) | ((mode & 8) << 12);
+                    t.state.xmm[1][0] = a;
+                    t.state.xmm[2][0] = b;
+                    t.state.xmm[15][0] = a;
+                    t.mem[1536..1544].copy_from_slice(&b.to_le_bytes());
+                    o.check(&t, &[0xf2, 0x0f, 0x59, 0xca]); // xmm1,xmm2
+                    o.check(&t, &[0xf2, 0x0f, 0x59, 0x0f]); // xmm1,[rdi]
+                    o.check(&t, &[0xf2, 0x44, 0x0f, 0x59, 0xfa]); // xmm15,xmm2
+                    o.check(&t, &[
+                        0x0f, 0x28, 0xd9, // movaps xmm3,xmm1
+                        0xf2, 0x0f, 0x59, 0xda, // mulsd xmm3,xmm2
+                        0xf2, 0x0f, 0x11, 0x1f, // movsd [rdi],xmm3
+                        0x0f, 0x28, 0xd8, // movaps xmm3,xmm0
+                    ]);
+                }
+            }
+        }
+        // The final store makes the result observable before the full
+        // register overwrite. Include collisions with both intermediates
+        // and a source that is shared between the two additions.
+        for a in [one, 0, 1, (sign >> 2) - 1, qnan, snan] {
+            for mode in 0..16 {
+                let mut case = Case::new();
+                case.state.mxcsr = 0x1f84 | ((mode & 3) << 13)
+                    | ((mode & 4) << 4) | ((mode & 8) << 12);
+                case.state.xmm[1][0] = a;
+                case.state.xmm[2][0] = one;
+                case.state.xmm[3][0] = if a == qnan { snan } else { one | sign };
+                // A block can also end at the self-product. Exercise
+                // both resident and spilled destinations in isolation.
+                case.state.xmm[15] = case.state.xmm[1];
+                o.check(&case, &[prefix, 0x0f, 0x59, 0xc9]);
+                o.check(&case, &[prefix, 0x45, 0x0f, 0x59, 0xff]);
+                for (b, c) in [(2, 3), (1, 3), (2, 1), (1, 1), (2, 2)] {
+                    let mut bytes = vec![0x48, 0x39, 0xc8]; // cmp rax,rcx
+                    for square in [false, true] {
+                        bytes.truncate(3);
+                        if square {
+                            bytes.extend([prefix, 0x0f, 0x59, 0xc9]);
+                        }
+                        bytes.extend([
+                            prefix, 0x0f, 0x58, 0xc8 | b,
+                            prefix, 0x0f, 0x5c, 0xc8 | c,
+                            0x0f, 0x92, 0xc1, // setc cl
+                            0xf3, 0x0f, 0x7f, 0x0f, // movdqu [rdi],xmm1
+                            0x0f, 0x28, 0xcb,
+                        ]);
+                        o.check(&case, &bytes);
+                    }
+                }
+            }
+        }
+        for (a, b, c) in [
+            (one, one, one), (0, one, sign), (one, one, 1),
+            (one, one, tiny), (one, one, inf), (inf, one, inf),
+            (inf, 0, one), (one, one, snan), (one, one, qnan),
+            (qnan, one, snan), (snan, qnan, one), (qnan, snan, qnan),
+        ] {
+            for op in [0x58, 0x5c] {
+                for rc in 0..4 {
+                    let mut t = Case::new();
+                    t.state.mxcsr = 0x1f84 | rc << 13;
+                    t.state.gpr[RAX] = a;
+                    t.state.xmm[0][0] = b;
+                    t.state.xmm[2][0] = c;
+                    o.check(&t, &[
+                        0x66, if wide { 0x48 } else { 0x40 }, 0x0f, 0x6e, 0xc8, // movq/movd
+                        prefix, 0x0f, 0x59, 0xc8, // mulsd/mulss xmm1,xmm0
+                        prefix, 0x0f, op, 0xca, // add/sub xmm1,xmm2
+                        prefix, 0x0f, 0x11, 0x0f, // store to [rdi]
+                        0x0f, 0x28, 0xcb, // overwrite xmm1
+                    ]);
+                }
+            }
+        }
+    }
+    // The copy remains usable across an independent operation. Writes
+    // to either operand must force a two-source shuffle instead.
+    for imm in [0, 0x55, 0xaa, 0xff, 0x39] {
+        for dst in [1, 2, 3] {
+            let mut case = Case::new();
+            case.state.xmm[2] = [0x400000003f800000, 0x4080000040400000];
+            case.state.xmm[3][0] = 0x3f800000;
+            case.state.xmm[4][0] = 0x40000000;
+            o.check(&case, &[
+                0x0f, 0x28, 0xca, 0xf3, 0x0f, 0x58, 0xc4 | dst << 3,
+                0x0f, 0xc6, 0xca, imm,
+            ]);
+        }
+    }
+    let mut t = Case::new();
+    // Compare the full legacy save image including last-instruction fields.
+    for short in [false, true] {
+        let mut code = vec![
+            0xd9, 0xe8, 0xd9, 0xee, 0xd9, 0xeb, 0xd9, 0xed, 0xd9, 0xe9, 0xd9, 0xea, 0xd9, 0xec,
+            0xd9, 0xe8, 0xd9, 0xf7,
+        ];
+        if short {
+            code.push(0x66)
+        }
+        code.extend([0xdd, 0x37]);
+        if short {
+            code.push(0x66)
+        }
+        code.extend([0xdd, 0x27]);
+        let expected = native::capture(&code, t.state.clone(), t.mem, true);
+        let got = o.request(&t, &code);
+        o.total += 1;
+        if got != expected {
+            o.failed += 1;
+            eprintln!(
+                "x87 image mismatch short={short}: SW {:x} -> {:x}, TW {:x} -> {:x}, memory {:?}",
+                expected.0.fpu_sw,
+                got.0.fpu_sw,
+                expected.0.fpu_tw,
+                got.0.fpu_tw,
+                (0..PAGE).find(|&i| expected.1[i] != got.1[i])
+            );
+        }
+    }
+    // FXSAVE exposes the pending instruction and data address in both
+    // layouts. FNSTENV masks the exception before the native return.
+    // Vary bit 47 independently of the high word. Both FX layouts
+    // accept the same bytes but interpret address fields differently.
+    for (rex, ip, dp) in [
+        (false, 0x111122223333u64, 0x444455556666u64),
+        (true, 0x111122223333, 0x444455556666),
+        (false, 0x1234_8000_0000_0000, 0x5678_7fff_ffff_ffff),
+        (true, 0x1234_8000_0000_0000, 0x5678_7fff_ffff_ffff),
+        (false, 0xffff_7fff_ffff_ffff, 0x0000_8000_0000_0000),
+        (true, 0xffff_7fff_ffff_ffff, 0x0000_8000_0000_0000),
+    ] {
+        for pending in [false, true] {
+            let src = &mut t.mem[512..1024];
+            src.fill(0);
+            src[..2].copy_from_slice(&(if pending { 0x35fu16 } else { 0x37f }).to_le_bytes());
+            src[2..4].copy_from_slice(&(if pending { 0x80a0u16 } else { 0x20 }).to_le_bytes());
+            src[6..8].copy_from_slice(&0x629u16.to_le_bytes());
+            src[8..16].copy_from_slice(&ip.to_le_bytes());
+            src[16..24].copy_from_slice(&dp.to_le_bytes());
+            src[24..28].copy_from_slice(&0x1f80u32.to_le_bytes());
+            let mut seq = vec![];
+            for op in [0x0e, 0x07] {
+                if rex {
+                    seq.push(0x48);
+                }
+                seq.extend([0x0f, 0xae, op]);
+            }
+            seq.extend([0xd9, 0xb7, 0x00, 0x02, 0x00, 0x00, 0xdb, 0xe3]);
+            // No guest computation follows FXRSTOR. The local MXCSR
+            // capability mask may include AMD-specific extension bits.
+            let (want, mut mem) = native::capture(&seq, t.state.clone(), t.mem, true);
+            let (got, actual) = o.request(&t, &seq);
+            mem[1566..1568].fill(0);
+            o.total += 1;
+            if got != want || mem != actual {
+                o.failed += 1;
+                eprintln!(
+                    "FX metadata rex={rex} pending={pending} ip={ip:x} dp={dp:x}, byte {:?}",
+                    (0..PAGE).find(|&i| mem[i] != actual[i])
+                );
+            }
+        }
+    }
+    t = Case::new();
+    let mut check = |t: &Case, seq: &[u8]| {
+        let (want, mem) = native::capture(seq, t.state.clone(), t.mem, true);
+        let (mut got, actual) = o.request(t, seq);
+        ignore_empty(&mut got, &want);
+        o.total += 1;
+        if want != got || mem != actual {
+            o.failed += 1;
+            if o.failed < 12 {
+                eprintln!(
+                    "ip/dp/op {:x?} -> {:x?}",
+                    [want.x87_ip, want.x87_dp, want.x87_info],
+                    [got.x87_ip, got.x87_dp, got.x87_info]
+                );
+                eprintln!(
+                    "x87 {seq:02x?} at cw={:x}, sw/tw {:x}/{:x} -> {:x}/{:x}, stack {:x?} {:x?} -> {:x?} {:x?}, flags {:x}->{:x}, mem {:?}",
+                    t.state.fpu_cw,
+                    want.fpu_sw,
+                    want.fpu_tw,
+                    got.fpu_sw,
+                    got.fpu_tw,
+                    want.x87_st,
+                    want.x87_se,
+                    got.x87_st,
+                    got.x87_se,
+                    want.rflags,
+                    got.rflags,
+                    (0..PAGE).find(|&i| mem[i] != actual[i])
+                );
+            }
+        }
+    };
+    // Load a pending exception under every combination of C0..C3 and
+    // TOP. No-wait stores must neither raise it nor touch RFLAGS. SAHF
+    // must preserve OF, including when it is still deferred by ADD.
+    for high in 0..128u8 {
+        let mut case = Case::new();
+        case.mem[512..540].fill(0);
+        case.mem[512..514].copy_from_slice(&0x037eu16.to_le_bytes());
+        case.mem[516..518].copy_from_slice(&[1, high]);
+        case.mem[520..522].fill(0xff);
+        case.state.gpr[RAX] = 0xfedc_ba98_7654_3210;
+        case.state.gpr[RCX] = if high & 1 == 0 { 127 } else { 255 };
+        let mut code = vec![
+            0xd9, 0x26, // fldenv [rsi]
+            0x80, 0xc1, 1, // add cl,1
+            0xd9, 0x7f, 1, // fnstcw [rdi+1]
+            0xdd, 0x7f, 3, // fnstsw [rdi+3]
+            0xdf, 0xe0, // fnstsw ax
+        ];
+        check(&case, &code);
+        code.extend([0x9e, 0xdb, 0xe2]); // sahf, fnclex
+        check(&case, &code);
+        code.extend([0x0f, 0x90, 0xc2, 0x0f, 0x92, 0xc6]); // seto dl, setb dh
+        check(&case, &code);
+        // With OF dead, dropping the old flag descriptor must still
+        // leave the transferred carry available to the next ADC.
+        check(&case, &[0x80, 0xc1, 1, 0x9e, 0x11, 0xca]);
+    }
+    // All eight logical operands, including TOP wraparound. Use pairs
+    // that collapse to one binary64 value and both orders of signed zero.
+    let j = 1u64 << 63;
+    let numbers = [
+        (0, 0u16), (0, 0x8000), (j, 1), (j, 0x3fff), (j + 1, 0x3fff),
+        (j, 0xbfff), (j + 1, 0xbfff), (u64::MAX, 0xfffe), (1, 0), (j + 1, 0x7fff),
+    ];
+    for top in 0..8usize {
+        for rhs in 0..8usize {
+            for (n, &left) in numbers.iter().enumerate() {
+                let mut case = Case::new();
+                let env = &mut case.mem[512..620];
+                env.fill(0);
+                env[..2].copy_from_slice(&0x037fu16.to_le_bytes());
+                env[4..6].copy_from_slice(&(0x4704 | (top as u16) << 11).to_le_bytes());
+                let right = numbers[(n + [1, 9, 5, 2, 3, 6, 0, 4][top]) % numbers.len()];
+                for (slot, (sig, se)) in [(rhs, right), (0, left)] {
+                    let start = 28 + 10 * slot;
+                    env[start..start+8].copy_from_slice(&sig.to_le_bytes());
+                    env[start+8..start+10].copy_from_slice(&se.to_le_bytes());
+                }
+                for (op, base) in [(0xd8, 0xd0), (0xdd, 0xe0)] {
+                    check(&case, &[
+                        0xdd, 0x26, // frstor [rsi]
+                        0x48, 0x39, 0xc8, // cmp rax,rcx
+                        op, base + rhs as u8, // fcom or fucom st(i)
+                        0xdf, 0xe0, 0x9e, // fnstsw ax, sahf
+                    ]);
+                }
+            }
+        }
+    }
+    // Obsolete controls retain the preceding FIP/FOP. The alternate
+    // register-store encoding instead records its own opcode.
+    for prefix in [&[][..], &[0x66], &[0x2e], &[0xf2], &[0xf3]] {
+        for tail in [0xe0, 0xe1, 0xe4] {
+            let mut code = vec![0xd9, 0xe8, 0xd9, 0xeb];
+            code.extend(prefix);
+            code.extend([0xdb, tail, 0xdd, 0x37]);
+            check(&t, &code);
+        }
+        for slot in 0..8 {
+            for freed in [0, slot] {
+                let mut code = [0xd9, 0xe8, 0xd9, 0xeb].repeat(4);
+                code.extend([0xd9, 0xe0, 0xd9, 0xe5, 0xdd, 0xc0 + freed]);
+                code.extend(prefix);
+                code.extend([0xd9, 0xd8 + slot, 0xdd, 0x37]);
+                check(&t, &code);
+            }
+        }
+        for depth in 0..=8 {
+            for slot in 0..8 {
+                let mut code = [0xd9, 0xe8, 0xd9, 0xeb].repeat(4);
+                code.extend([0xdd, 0xd8].repeat(8-depth));
+                code.extend(prefix);
+                code.extend([0xd9, 0xd8 + slot, 0xdd, 0x37]);
+                check(&t, &code);
+            }
+        }
+    }
+    for prefix in [0x64, 0x65, 0x2e, 0x67, 0xf2, 0xf3] {
+        for op in [0xfa, 0xfe, 0xff, 0xf0, 0xf2] {
+            check(&t, &[0xd9, 0xe8, prefix, 0xd9, op]);
+        }
+    }
+
+    // Restore both legacy layouts with deliberately inconsistent full
+    // tags. Check the immediate state and the entire saved register file.
+    for stride in [2, 4] {
+        for top in 0u16..8 {
+            for tags in [0u16, 0x5555, 0xaaaa, 0xffff, 0x8c39, 0x3cc3, 0xe4e4, 0x1b1b] {
+                let mut case = Case::new();
+                let image = &mut case.mem[512..620];
+                image.fill(0);
+                for (k, value) in [0x37f, 0x4700 | top << 11, tags].iter().enumerate() {
+                    image[k * stride..k * stride + 2].copy_from_slice(&value.to_le_bytes());
+                }
+                for j in 0..8 {
+                    let start = 7 * stride + 10 * j;
+                    let sig = [0, 1 << 63, 1, 1 << 63, u64::MAX, 77, 0, 1 << 63][j];
+                    let se = [0u16, 0x3fff, 0x8000, 0, 0xffff, 0x4000, 0x8000, 0x8002][j];
+                    image[start..start + 8].copy_from_slice(&sig.to_le_bytes());
+                    image[start + 8..start + 10].copy_from_slice(&se.to_le_bytes());
+                }
+                for full in [false, true] {
+                    let mut code = if full { vec![] } else { [0xd9, 0xe8, 0xd9, 0xee].repeat(4) };
+                    if stride == 2 {
+                        code.push(0x66);
+                    }
+                    code.extend([if full { 0xdd } else { 0xd9 }, 0x26]);
+                    check(&case, &code);
+                    code.extend([0xdd, 0x37]);
+                    check(&case, &code);
+                }
+            }
+        }
+    }
+
+    // Both the first operation and a subsequent one on occupied aliases
+    // must produce the full native register image. Include mixed x87 tags,
+    // odd source addresses, oversized shifts and the PMADDWD overflow case.
+    let mut random = Random(0x84ea_5791_d217_c1a9);
+    for trial in 0..24 {
+        let mut case = Case::new();
+        let count = [0, 1, 15, 16, 17, 31, 32, 33, 63, 64, 65, 255, 256, 1 << 40, u64::MAX]
+            .get(trial).copied().unwrap_or_else(|| random.next());
+        let a = if trial == 16 { 0x8000800080008000 } else { random.next() };
+        let b = if trial == 16 { a } else { count };
+        let top = trial & 7;
+        let image = &mut case.mem[512..640];
+        image[..108].fill(0);
+        image[..2].copy_from_slice(&0x37fu16.to_le_bytes());
+        image[4..6].copy_from_slice(&(0x4700 | (top as u16) << 11).to_le_bytes());
+        image[8..10].copy_from_slice(&[0xff, 0x33, 0, 0x30].map(|v| [v, v])[trial % 4]);
+        for j in 0..8 {
+            let pos = 28 + 10 * ((8 + j - top) & 7);
+            let m = match j { 6 => a, 7 => b, _ => random.next() };
+            image[pos..pos + 8].copy_from_slice(&m.to_le_bytes());
+            image[pos + 8..pos + 10].copy_from_slice(&0x3fffu16.to_le_bytes());
+        }
+        image[113..121].copy_from_slice(&b.to_le_bytes());
+        let mut run = |op: &[u8]| {
+            let mut code = vec![0xdd, 0x26, 0x48, 0x39, 0xc8]; // FRSTOR, CMP RAX,RCX
+            if trial >= 12 {
+                code.extend([0x0f, 0x6f, 0xd3]); // MOVQ MM2,MM3
+            }
+            code.extend(op);
+            code.extend([0x0f, 0x92, 0xc1, 0xdd, 0x37]); // SETC CL, FNSAVE
+            check(&case, &code);
+        };
+        for op in [
+            0x60, 0x61, 0x62, 0x63, 0x64, 0x65, 0x66, 0x67, 0x68, 0x69, 0x6a, 0x6b,
+            0x74, 0x75, 0x76, 0xd1, 0xd2, 0xd3, 0xd4, 0xd5, 0xd8, 0xd9, 0xda, 0xdb,
+            0xdc, 0xdd, 0xde, 0xdf, 0xe0, 0xe1, 0xe2, 0xe3, 0xe4, 0xe5, 0xe8, 0xe9,
+            0xea, 0xeb, 0xec, 0xed, 0xee, 0xef, 0xf1, 0xf2, 0xf3, 0xf4, 0xf5, 0xf6,
+            0xf8, 0xf9, 0xfa, 0xfb, 0xfc, 0xfd, 0xfe,
+        ] {
+            run(&[0x0f, op, 0xf7]); // MM6, MM7
+            run(&[0x0f, op, 0x76, 113]); // MM6, [RSI+113]
+            run(&[0x0f, op, 0xf6]); // MM6, MM6
+        }
+        for op in 0x71..=0x73 {
+            for ext in [2, 4, 6] {
+                if op != 0x73 || ext != 4 {
+                    run(&[0x0f, op, 0xc6 | ext << 3, count as u8]);
+                }
+            }
+        }
+        let imm = (trial * 37) as u8;
+        run(&[0x0f, 0x70, 0xf7, imm]); // PSHUFW
+        run(&[0x0f, 0x70, 0x76, 113, imm]);
+        run(&[0x0f, 0xc4, 0xf0, imm]); // PINSRW
+        run(&[0x0f, 0xc4, 0x76, 113, imm]);
+        run(&[0x0f, 0xc5, 0xc6, imm]); // PEXTRW
+        run(&[0x0f, 0xd7, 0xc6]); // PMOVMSKB
+        run(&[0x4c, 0x0f, 0xc5, 0xfe, imm]);
+        run(&[0x4c, 0x0f, 0xd7, 0xfe]);
+
+        // Legacy conversions can use high XMM registers but only eight
+        // physical MMX aliases. Compare live XMM, MXCSR, CF and all slots.
+        case.state.mxcsr |= ((trial as u32 & 3) << 13) | ((trial as u32 & 4) << 4)
+            | ((trial as u32 & 8) << 12);
+        for xmm in [1, 14, 15] {
+            case.state.xmm[xmm] = [a, b];
+            for op in [0x2a, 0x2c, 0x2d] {
+                for wide in [false, true] {
+                    for memory in [false, true] {
+                        let mut code = vec![0xdd, 0x26, 0x48, 0x39, 0xc8];
+                        if wide {
+                            code.push(0x66);
+                        }
+                        let out = op == 0x2a;
+                        if xmm >= 8 && (out || !memory) {
+                            code.push(if out { 0x44 } else { 0x41 });
+                        }
+                        let x = (xmm & 7) as u8;
+                        let reg = if out { x } else { 6 };
+                        let rm = if out { 6 } else { x };
+                        code.extend([0x0f, op]);
+                        if memory {
+                            code.extend([0x46 | reg << 3, 112]);
+                        } else {
+                            code.push(0xc0 | reg << 3 | rm);
+                        }
+                        code.extend([0x0f, 0x92, 0xc1, 0xdd, 0x37]);
+                        check(&case, &code);
+                    }
+                }
+            }
+        }
+    }
+
+    // PXOR establishes zero upper lanes. A later scalar add must preserve
+    // the second value supplied in the meantime by the MMX instruction.
+    for (op, prefix) in [
+        (&[0x0f, 0x2a, 0xd5][..], 0xf3),
+        (&[0x0f, 0x2a, 0x16], 0xf3),
+        (&[0x66, 0x0f, 0x2a, 0xd5], 0xf2),
+        (&[0x66, 0x0f, 0x2a, 0x16], 0xf2),
+        (&[0xf3, 0x0f, 0xd6, 0xd5], 0xf3),
+    ] {
+        let mut case = Case::new();
+        case.mem[512..520].copy_from_slice(&0x0000000700000003u64.to_le_bytes());
+        let mut code = vec![0x0f, 0x6f, 0x2e, 0x66, 0x0f, 0xef, 0xc0, 0x66, 0x0f, 0xef, 0xd2];
+        code.extend(op);
+        code.extend([prefix, 0x0f, 0x58, 0xd0, 0x0f, 0x77]);
+        check(&case, &code);
+    }
+
+    // The implicit MASKMOVQ address uses EDI with 67h. Give RDI a
+    // nonzero high half in that case. The source and mask are physical
+    // slots even when TOP changes. Compare every byte after SFENCE.
+    for mask in 0..256u16 {
+        let mut case = Case::new();
+        let top = (mask & 7) as usize;
+        let src = &mut case.mem[512..620];
+        src.fill(0);
+        src[..2].copy_from_slice(&0x37fu16.to_le_bytes());
+        src[4..6].copy_from_slice(&((top as u16) << 11).to_le_bytes());
+        src[8..10].copy_from_slice(&0xff3fu16.to_le_bytes());
+        for j in 0..8 {
+            let slot = (top + j) & 7;
+            for k in 0..8 {
+                src[28 + 10 * j + k] = if slot == 5 {
+                    0x39 | (((mask >> k) & 1) as u8) << 7
+                } else {
+                    (slot * 16 + k) as u8
+                };
+            }
+            src[37 + 10 * j] = 0x40;
+        }
+        case.state.gpr[RDI] += top as u64;
+        for op in [
+            &[0x0f, 0xf7, 0xd5][..],      // MASKMOVQ MM2,MM5
+            &[0x0f, 0xf7, 0xed],          // MASKMOVQ MM5,MM5
+            &[0x0f, 0xe7, 0x57, 8],       // MOVNTQ [RDI+8],MM2
+            &[0x0f, 0xe7, 0x14, 0x4f],    // MOVNTQ [RDI+RCX*2],MM2
+            &[0x67, 0x0f, 0xf7, 0xd5],    // MASKMOVQ via EDI
+        ] {
+            if op[0] == 0x67 {
+                case.state.gpr[RDI] |= 1 << 32;
+            }
+            let mut code = vec![0xdd, 0x26, 0x80, 0xc1, 1]; // FRSTOR [RSI], ADD CL,1
+            code.extend(op);
+            code.extend([0x0f, 0xae, 0xf8, 0x0f, 0x92, 0xc2]); // SFENCE, SETC DL
+            check(&case, &code);
+        }
+    }
+
+    // MMX addresses physical registers. Initialise even the stale payloads
+    // and vary TOP before reading, writing or emptying the register file.
+    for depth in 0..8 {
+        for op in [
+            &[0x0f, 0x77][..],               // EMMS
+            &[0xf3, 0x0f, 0xd6, 0xcf],       // MOVQ2DQ XMM1,MM7
+            &[0xf3, 0x44, 0x0f, 0xd6, 0xfe], // MOVQ2DQ XMM15,MM6
+            &[0xf2, 0x0f, 0xd6, 0xf1],       // MOVDQ2Q MM6,XMM1
+            &[0xf2, 0x41, 0x0f, 0xd6, 0xff], // MOVDQ2Q MM7,XMM15
+            &[0x0f, 0x6f, 0x0e],             // MOVQ MM1,[RSI]
+            &[0x0f, 0x7f, 0x76, 16],         // MOVQ [RSI+16],MM6
+            &[0x0f, 0x6f, 0xfe],             // MOVQ MM7,MM6
+            &[0x0f, 0x6e, 0xd8],             // MOVD MM3,EAX
+            &[0x0f, 0x7e, 0xf0],             // MOVD EAX,MM6
+            &[0x48, 0x0f, 0x6e, 0xd8],       // MOVQ MM3,RAX
+            &[0x48, 0x0f, 0x7e, 0xf0],       // MOVQ RAX,MM6
+            &[0x0f, 0x6e, 0x16],             // MOVD MM2,[RSI]
+            &[0x0f, 0x7e, 0x76, 16],         // MOVD [RSI+16],MM6
+        ] {
+            for emms in [false, true] {
+                let mut code = [0xd9, 0xe8, 0xd9, 0xee].repeat(4);
+                code.extend([0xdd, 0xd8].repeat(8 - depth));
+                code.extend([0xd9, 0xe5]); // FXAM
+                code.extend(op);
+                if emms {
+                    code.extend([0x0f, 0x77]);
+                }
+                code.extend([0xdd, 0x37]);
+                check(&Case::new(), &code);
+            }
+        }
+    }
+
+    // Check physical stack shape, C2, exception priority and result bits.
+    // Larger numerical sweeps report low-bit and C1 differences separately.
+    let integer = 1u64 << 63;
+    for op in [0xfe, 0xff, 0xfb, 0xf2, 0xf0] {
+        check(&t, &[0xd9, op]);
+        for (mant, exp) in [
+            (0, 0u16),
+            (0, 0x8000),
+            (1, 0),
+            (integer - 1, 0),
+            (integer, 0),
+            (integer, 1),
+            (integer, 0x3fdf),
+            (integer, 0x3fff),
+            (integer, 0xbfff),
+            (0xc90f_daa2_2168_c234, 0x3fff),
+            (0xc90f_daa2_2168_c235, 0x3fff),
+            (0xc90f_daa2_2168_c235, 0x4000),
+            (integer, 0x403e),
+            (u64::MAX, 0xfffe),
+            (integer, 0x7fff),
+            (integer + 1, 0x7fff),
+            (u64::MAX, 0xffff),
+            (17, 0x4000),
+        ] {
+            t.mem[512..520].copy_from_slice(&mant.to_le_bytes());
+            t.mem[520..522].copy_from_slice(&exp.to_le_bytes());
+            for pc in [0x7f, 0x27f, 0x37f] {
+                for rc in [0, 0x400, 0x800, 0xc00] {
+                    t.state.fpu_cw = pc | rc;
+                    check(&t, &[0xdb, 0x2e, 0xd9, op]);
+                }
+            }
+            for mask in [1, 2, 16, 32] {
+                t.state.fpu_cw = 0x37f ^ mask;
+                check(&t, &[0xdb, 0x2e, 0xd9, op]);
+            }
+            t.state.fpu_cw = 0x37f;
+            if matches!(op, 0xfb | 0xf2) {
+                let mut full = [0xdb, 0x2e].repeat(8);
+                full.extend([0xd9, op]);
+                check(&t, &full);
+            }
+            if exp == 0x403e {
+                check(&t, &[0xdb, 0x2e, 0xd9, op, 0xd9, 0xee, 0xd9, op]);
+            }
+        }
+    }
+    let operands = [
+        (0u64, 0u16),
+        (0, 0x8000),
+        (1, 0),
+        (integer, 1),
+        (integer, 0x3ffe),
+        (integer, 0xbffe),
+        (integer, 0x3fff),
+        (integer, 0xbfff),
+        (integer, 0x4000),
+        (integer, 0xc000),
+        (integer, 0x7fff),
+        (integer, 0xffff),
+        (integer | (integer >> 1) | 11, 0x7fff),
+        (integer + 1, 0xffff),
+        (integer, 0x7ffe),
+        (17, 0x4000),
+    ];
+    for op in [0xf3, 0xf1, 0xf9] {
+        t = Case::new();
+        check(&t, &[0xd9, op]);
+        check(&t, &[0xd9, 0xe8, 0xd9, op]);
+        for (x, xe) in operands {
+            t.mem[512..520].copy_from_slice(&x.to_le_bytes());
+            t.mem[520..522].copy_from_slice(&xe.to_le_bytes());
+            for (y, ye) in operands {
+                t.mem[528..536].copy_from_slice(&y.to_le_bytes());
+                t.mem[536..538].copy_from_slice(&ye.to_le_bytes());
+                for cw in [
+                    0x37f, 0x77f, 0xb7f, 0xf7f, 0x7f, 0x27f, 0x37e, 0x37d, 0x37b, 0x377, 0x36f,
+                    0x35f,
+                ] {
+                    t.state.fpu_cw = cw;
+                    check(&t, &[0xdb, 0x6e, 16, 0xdb, 0x2e, 0xd9, op]);
+                }
+            }
+        }
+    }
+    // Combined masks can expose a wrapped result before FWAIT. Check
+    // the physical stack, metadata and priority on a tiny angle, a
+    // logarithm that overflows and the observed Ryzen reduction of
+    // log2(1 + 0.5) times the largest subnormal.
+    for (op, x, xe, y, ye) in [
+        (0xf3, u64::MAX, 0x7ffeu16, integer, 1u16),
+        (0xf1, u64::MAX, 0x7ffe, u64::MAX, 0x7ffe),
+        (0xf9, integer, 0x3ffe, integer - 1, 0),
+    ] {
+        t = Case::new();
+        t.mem[512..520].copy_from_slice(&x.to_le_bytes());
+        t.mem[520..522].copy_from_slice(&xe.to_le_bytes());
+        t.mem[528..536].copy_from_slice(&y.to_le_bytes());
+        t.mem[536..538].copy_from_slice(&ye.to_le_bytes());
+        for rc in 0..4 {
+            for masks in 0..64 {
+                t.state.fpu_cw = 0x340 | (rc << 10) | masks;
+                check(&t, &[0xdb, 0x6e, 16, 0xdb, 0x2e, 0xd9, op]);
+            }
+        }
+    }
+    // Logarithm paths with a widely separated exponent or a tiny
+    // argument. Vary both signs of ST(1) and all rounding modes.
+    t = Case::new();
+    let mut r = Random(0x1942_27bd);
+    for i in 0..1536 {
+        let plus = i % 2 != 0;
+        let xe: u16 = if plus {
+            (0x3fb0 - (r.next() % 0x3faf) as u16) | ((r.next() >> 48) as u16 & 0x8000)
+        } else {
+            1 + (r.next() % 0x2000) as u16
+        };
+        let ye: u16 = (0x3fe0 + (r.next() % 63) as u16) | ((r.next() >> 48) as u16 & 0x8000);
+        t.mem[512..520].copy_from_slice(&(integer | r.next()).to_le_bytes());
+        t.mem[520..522].copy_from_slice(&xe.to_le_bytes());
+        t.mem[528..536].copy_from_slice(&(integer | r.next()).to_le_bytes());
+        t.mem[536..538].copy_from_slice(&ye.to_le_bytes());
+        t.state.fpu_cw = [0x7f, 0x27f, 0x37f][i % 3] | (((i as u16 >> 1) & 3) << 10);
+        let op = if plus { 0xf9 } else { 0xf1 };
+        check(&t, &[0xdb, 0x6e, 16, 0xdb, 0x2e, 0xd9, op]);
+    }
+    t = Case::new();
+    for seq in [
+        &[0xdd, 0x06, 0xd9, 0xe8, 0xd9, 0xd0, 0xd9, 0x37][..],
+        &[0xdd, 0x06, 0xdb, 0xe3, 0xd9, 0x37],
+        &[0xdd, 0x06, 0xd9, 0x37, 0xd9, 0xe8, 0xd9, 0x27],
+        &[0xdd, 0x06, 0x66, 0xd9, 0x37, 0xd9, 0xe8, 0x66, 0xd9, 0x27],
+        &[
+            0xdd, 0x44, 0x24, 32, 0xd9, 0xe8, 0xdb, 0xe2, 0x9b, 0xd9, 0x37,
+        ],
+        &[0x48, 0xdd, 0x46, 8, 0xd9, 0x37],
+        &[0x67, 0xd9, 0x46, 12, 0xd9, 0x37],
+    ] {
+        check(&t, seq);
+    }
+    // Establish sticky DE and PE before the second expression, then
+    // test both sides of the absorption threshold and guard rejections.
+    t.mem[528..536].copy_from_slice(&1u64.to_le_bytes());
+    for pc in [0x27f, 0x37f] {
+        for rc in [0, 0x400, 0x800, 0xc00] {
+            t.state.fpu_cw = pc | rc;
+            for x in [
+                65u64 << 52,
+                66 << 52,
+                (1 << 63) | (66 << 52),
+                1.25f64.to_bits(),
+                f64::MAX.to_bits(),
+            ] {
+                t.mem[3616..3624].copy_from_slice(&x.to_le_bytes());
+                for y in [
+                    0u64,
+                    1,
+                    3,
+                    1 << 31,
+                    (1 << 52) - 1,
+                    1 << 52,
+                    1 << 63,
+                    (1 << 63) + 1,
+                    (1 << 63) + (1 << 52) - 1,
+                ] {
+                    t.mem[3632..3640].copy_from_slice(&y.to_le_bytes());
+                    let seq = [
+                        0xd9, 0xe8, 0xdc, 0x46, 16, 0xdd, 0x1f, 0xdd, 0x44, 0x24, 32, 0xdd, 0x44,
+                        0x24, 48, 0xde, 0xc1, 0xdd, 0x5c, 0x24, 40,
+                    ];
+                    check(&t, &seq);
+                    if x == 1.25f64.to_bits() || x == (1 << 63) | (66 << 52) {
+                        // Initialise all slots, then inspect even the popped
+                        // registers via FNSAVE. MMX aliases their low 64 bits.
+                        let mut image = [0xd9, 0xe8].repeat(8);
+                        image.extend([0xdd, 0xd8].repeat(8));
+                        image.extend(seq);
+                        image.extend([0xdd, 0x37]);
+                        check(&t, &image);
+                    }
+                }
+            }
+        }
+    }
+    // A directed store may saturate at DBL_MAX even though ST(0) has
+    // crossed into the next binade. Change the first addend on the back
+    // edge so translating the saturated value would give a wrong sum.
+    for pc in [0x27f, 0x37f] {
+        for (sign, rc) in [
+            (0, 0x400),
+            (0, 0xc00),
+            (1u64 << 63, 0x800),
+            (1 << 63, 0xc00),
+        ] {
+            let mut t = Case::new();
+            t.state.fpu_cw = pc | rc;
+            t.state.gpr[RAX] = 2;
+            for (offset, raw) in [
+                (32, 0x7fef_cc83_ffe4_8348u64),
+                (48, 0x7fc3_43b5_d5de_d6fe),
+                (56, 0x7fe5_89d4_5667_323a),
+            ] {
+                t.mem[3584 + offset..3592 + offset].copy_from_slice(&(raw | sign).to_le_bytes());
+            }
+            let code = [
+                0xdd, 0x44, 0x24, 32, 0xdd, 0x44, 0x24, 48, 0xde, 0xc1, 0xdd, 0x5c, 0x24, 40, 0xf2,
+                0x0f, 0x10, 0x44, 0x24, 56, 0xf2, 0x0f, 0x11, 0x44, 0x24, 32, 0xff, 0xc8, 0x75,
+                0xe2,
+            ];
+            check(&t, &code);
+        }
+    }
+    // FLD / arithmetic / FSTP with one live stack payload. FNSAVE
+    // checks every alias, including the untouched second slot. Repeat
+    // each expression to cover entry with PE already sticky.
+    for modrm in [0x44, 0x64, 0x4c, 0x74, 0] {
+        for cw in [0x7fu16, 0x27f, 0x37f, 0x67f, 0xa7f, 0xe7f] {
+            for (x, y) in [
+                (1.25f64.to_bits(), 0.0625f64.to_bits()),
+                (1.25f64.to_bits(), 0.1f64.to_bits()),
+                (1.25f64.to_bits(), 1.25f64.to_bits()),
+                (1.25f64.to_bits(), (-1.25f64).to_bits()),
+                ((-1.25f64).to_bits(), 0.0625f64.to_bits()),
+                (1.25f64.to_bits(), 0),
+                (0, 1),
+                (1, 1.25f64.to_bits()),
+                (0x7ff0_0000_0000_0001, 0x7ff8_0000_0000_0002),
+                (f64::MAX.to_bits(), f64::MIN_POSITIVE.to_bits()),
+                ((768u64 << 52) | 1, 1279u64 << 52),
+                (1279u64 << 52, 768u64 << 52),
+                (0x3ff0_0000_0000_0001, 0xbff0_0000_0000_0000),
+            ] {
+                for depth in [0, 1] {
+                    let mut t = Case::new();
+                    t.mem[3616..3624].copy_from_slice(&x.to_le_bytes());
+                    t.mem[3632..3640].copy_from_slice(&y.to_le_bytes());
+                    t.mem[3648..3650].copy_from_slice(&cw.to_le_bytes());
+                    let mut code = [0xd9, 0xe8].repeat(8);
+                    code.extend([0xdd, 0xd8].repeat(8 - depth));
+                    code.extend([0x83, 0xc3, 1, 0xd9, 0x6c, 0x24, 64]);
+                    for _ in 0..2 {
+                        code.extend([0xdd, 0x44, 0x24, 32]);
+                        if modrm == 0 {
+                            code.extend([0xd9, 0xfa]);
+                        } else {
+                            code.extend([0xdc, modrm, 0x24, 48]);
+                        }
+                        code.extend([0xdd, 0x5c, 0x24, 40]);
+                    }
+                    code.extend([0xdd, 0x37, 0x83, 0xd3, 0]);
+                    check(&t, &code);
+                }
+            }
+        }
+    }
+    // Unmask a previously sticky precision exception without waiting.
+    for mask in 0..64u16 {
+        let mut t = Case::new();
+        t.mem[512..514].copy_from_slice(&(0x87c0 | mask).to_le_bytes());
+        t.mem[520..528].copy_from_slice(&3f64.to_le_bytes());
+        check(&t, &[0xd9, 0xe8, 0xdc, 0x76, 8, 0xd9, 0x2e, 0xdf, 0xe0]);
+    }
+    // A denormal memory operand does not raise DE when ST(0) is a
+    // quiet NaN. Infinity and finite operands distinguish this from
+    // suppressing DE on every operation. Clear any earlier exception.
+    for x in [
+        0x7ff8_0000_0000_0001,
+        f64::INFINITY.to_bits(),
+        1f64.to_bits(),
+        0,
+    ] {
+        for op in [0x46, 0x4e, 0x56, 0x5e, 0x66, 0x6e, 0x76, 0x7e] {
+            let mut t = Case::new();
+            t.mem[512..520].copy_from_slice(&x.to_le_bytes());
+            t.mem[520..528].copy_from_slice(&1u64.to_le_bytes());
+            check(&t, &[0xdd, 0x06, 0xdb, 0xe2, 0xdc, op, 8, 0xdf, 0xe0]);
+        }
+    }
+
+    // Indexed reductions. Inspect the live accumulator and popped MM6
+    // payload with FNSAVE, and check that DEC preserves incoming carry.
+    let mut terms = Random(0x63c4_fdb1_7315_423a);
+    for form in 0..3 {
+        for j in 0..512 {
+            let mut t = Case::new();
+            t.state.gpr[RAX] = 9;
+            t.state.gpr[RBX] = if j & 1 != 0 { u32::MAX as u64 } else { 0 };
+            t.state.fpu_cw = [0x27f, 0x37f, 0x77f, 0xb7f, 0xf7f, 0x07f, 0x37b, 0x67f][j / 64];
+            for i in 0..9 {
+                for (side, base) in [512, 1536].into_iter().enumerate() {
+                    let offset = base + i * 8;
+                    let mut bits = ((1 + terms.next() % 1024) as f64 / 1024.0).to_bits();
+                    if i == (j / 16) % 4 + 1 && side == if form == 1 { (j / 16) % 2 } else { 0 } {
+                        bits = match j % 16 {
+                            0 => 0,
+                            1 => 1,
+                            2 => 1011 << 52,
+                            3 => (1011 << 52) - 1,
+                            4 => (1011 << 52) + 1,
+                            5 => 1037 << 52,
+                            6 => (1037 << 52) - (1 << 27),
+                            7 => (1037 << 52) - 1,
+                            8 => (-1.5f64).to_bits(),
+                            9 => 0x7ff0_0000_0000_0012,
+                            10 => f64::INFINITY.to_bits(),
+                            11 => 0.1f64.to_bits(),
+                            12 => 0x8000_0000_0000_0000,
+                            13 => 0x7ff8_0000_0000_0055,
+                            _ => terms.next(),
+                        };
+                    }
+                    // Several near-maximal products must exhaust the proof.
+                    if j % 16 == 15 && i > 4 {
+                        bits = (16383.0f64).to_bits();
+                    }
+                    t.mem[offset..offset + 8].copy_from_slice(&bits.to_le_bytes());
+                }
+            }
+            let mut code = [0xd9, 0xe8].repeat(8);
+            code.extend([0xdd, 0xd8].repeat(8));
+            code.extend([0x83, 0xc3, 1, 0xd9, 0xee]); // add ebx,1; fldz
+            let start = code.len();
+            code.extend([if form == 0 { 0xdc } else { 0xdd }, 0x44, 0xc6, 0xf8]);
+            if form == 1 {
+                code.extend([0xdc, 0x4c, 0xc7, 0xf8, 0xde, 0xc1]); // fmul [rdi+rax*8-8]; faddp
+            } else if form == 2 {
+                code.extend([0xd8, 0xc8, 0xde, 0xc1]); // fmul st,st; faddp
+            }
+            code.extend([0x48, 0xff, 0xc8, 0x75]);
+            code.push((start as isize - code.len() as isize - 1) as u8);
+            code.extend([0xdd, 0x37, 0x83, 0xd3, 0]); // fnsave [rdi]; adc ebx,0
+            check(&t, &code);
+        }
+    }
+
+    // Compare a live accumulator, a popped product and a changing
+    // control word. Include midpoint ties and a carry across 2.0.
+    for cw in [0x7f, 0x27f, 0x37f, 0x77f, 0xb7f, 0xf7f, 0x37b] {
+        for (x, y) in [
+            (1.25f64.to_bits(), 959u64 << 52),
+            (1.25f64.to_bits(), 960u64 << 52 | 1 << 51),
+            (1.25f64.to_bits(), 998u64 << 52),
+            (1.25f64.to_bits(), 0.1f64.to_bits()),
+            (1.25f64.to_bits(), 1f64.to_bits() | 1 << 32),
+            (1.25f64.to_bits() + 1, 1f64.to_bits() + 1),
+            (1.875f64.to_bits(), 0.03125f64.to_bits()),
+            ((-1.25f64).to_bits(), (-0.1f64).to_bits()),
+            ((-1.25f64).to_bits(), 0.1f64.to_bits()),
+            (0, 0),
+            (1, 3),
+            (1.25f64.to_bits(), 1),
+            (f64::MAX.to_bits(), f64::MAX.to_bits()),
+            (0x7ff0_0000_0000_0001, 1),
+            (f64::INFINITY.to_bits(), f64::NEG_INFINITY.to_bits()),
+        ] {
+            for mode in 0..3 {
+                if mode == 2 && cw != 0x37f {
+                    continue;
+                }
+                let mut t = Case::new();
+                t.state.fpu_cw = cw;
+                t.state.gpr[RAX] = if mode == 2 { 0 } else { 11 };
+                t.state.gpr[RBX] = if y & 1 == 0 { u32::MAX as u64 } else { 0 };
+                t.mem[3616..3624].copy_from_slice(&x.to_le_bytes());
+                t.mem[3632..3640].copy_from_slice(&y.to_le_bytes());
+                let mut code = [0xd9, 0xe8].repeat(8);
+                code.extend([0xdd, 0xd8].repeat(8));
+                code.extend([0x83, 0xc3, 1]);
+                if mode == 0 {
+                    code.extend([0xdd, 0x44, 0x24, 32, 0xdc, 0x44, 0x24, 48]);
+                    code.extend([0xff, 0xc8, 0x75, 0xf8, 0xdd, 0x5c, 0x24, 40]);
+                } else {
+                    let start = code.len();
+                    if mode == 2 {
+                        // Select PC=24 or PC=53 from the iteration parity.
+                        code.extend([0x89, 0xc1, 0x83, 0xe1, 1, 0xc1, 0xe1, 9, 0x83, 0xc9, 0x7f]);
+                        code.extend([0x66, 0x89, 0x4c, 0x24, 6, 0xd9, 0x6c, 0x24, 6]);
+                    }
+                    code.extend([0xdd, 0x44, 0x24, 32, 0xdd, 0x44, 0x24, 48, 0xde]);
+                    code.push(if mode == 2 { 0xc1 } else { 0xc9 });
+                    code.extend([0xdd, 0x5c, 0x24, 40]);
+                    code.extend([
+                        0xf2, 0x0f, 0x10, 0x44, 0x24, 40, 0xf2, 0x0f, 0x11, 0x44, 0x24, 32,
+                    ]);
+                    if mode == 2 {
+                        code.extend([0xff, 0xc0, 0x83, 0xf8, 11]);
+                    } else {
+                        code.extend([0xff, 0xc8]);
+                    }
+                    code.push(0x75);
+                    code.push((start as isize - code.len() as isize - 1) as u8);
+                }
+                code.extend([0xdd, 0x37, 0x83, 0xd3, 0]);
+                check(&t, &code);
+            }
+        }
+    }
+
+    // Seed sticky PE with 1/3 before a product loop or a sequence of
+    // alternating-precision sums. Exercise both sides of the exponent
+    // and significand guards and the midpoint fallback in UMULH.
+    let mut inputs = Random(0xf67a_8bb6_c323_ad89);
+    for j in 0..2048 {
+        let mut t = Case::new();
+        let product = j & 1 == 0;
+        t.state.gpr[RAX] = 5;
+        t.state.fpu_cw = 0x27f;
+        let fraction = (1u64 << 52) - 1;
+        let (x, y) = if product {
+            let a = (1023 << 52) | (inputs.next() & fraction);
+            let b = match j % 16 {
+                0 => 1.5f64.to_bits(),
+                2 => (1023 << 52) | (1 << 32),
+                4 => 1f64.to_bits() + 1,
+                6 => (1023 << 52) | (inputs.next() & fraction) >> 6,
+                _ => (1022 << 52) | (inputs.next() & fraction),
+            };
+            (a, b)
+        } else if j >= 1024 {
+            // Either edge of the 26-bit sum proof, and the first
+            // discarded fraction bit. Reverse the exponent gap too.
+            let exp = [997, 998, 999, 1023, 1024, 1025][j / 2 % 6];
+            let mask = fraction & (u64::MAX << 27);
+            let a = (exp << 52) | (inputs.next() & mask);
+            let b = (1024 << 52) | (inputs.next() & mask) | (((j as u64 >> 2) & 1) << 26);
+            if j & 8 == 0 { (a, b) } else { (b, a) }
+        } else {
+            let exp = 960 + inputs.next() % 128;
+            let gap = inputs.next() % 29;
+            let mask = fraction & (u64::MAX << 27);
+            let a = (exp << 52) | (inputs.next() & mask);
+            let b = ((exp - gap) << 52) | (inputs.next() & mask);
+            (a, b)
+        };
+        t.mem[512..520].copy_from_slice(&3f64.to_le_bytes());
+        t.mem[3616..3624].copy_from_slice(&x.to_le_bytes());
+        t.mem[3632..3640].copy_from_slice(&y.to_le_bytes());
+        t.mem[3648..3650].copy_from_slice(&0x007fu16.to_le_bytes());
+        t.mem[3650..3652].copy_from_slice(&0x027fu16.to_le_bytes());
+        let mut code = [0xd9, 0xe8].repeat(8);
+        code.extend([0xdd, 0xd8].repeat(7));
+        code.extend([0xdc, 0x36, 0xdd, 0xd8]);
+        let start = code.len();
+        for slot in [64, 66] {
+            if !product {
+                code.extend([0xd9, 0x6c, 0x24, slot]);
+            }
+            code.extend([0xdd, 0x44, 0x24, 32, 0xdd, 0x44, 0x24, 48, 0xde]);
+            code.push(if product { 0xc9 } else { 0xc1 });
+            // A disjoint destination defeats the predicted product.
+            // The first operand must come from the guest load.
+            let dest = if product && j >= 1024 { 40 } else { 32 };
+            code.extend([0xdd, 0x5c, 0x24, dest]);
+            if product {
+                break;
+            }
+        }
+        code.extend([0xff, 0xc8, 0x75]);
+        code.push((start as isize - code.len() as isize - 1) as u8);
+        code.extend([0xdd, 0x37]);
+        check(&t, &code);
+    }
+
+    // A single FLDCW inside a loop, or a conditional selection of a new
+    // addend. Observe the popped aliases as well as the value in memory.
+    // Exercise carry into the next binade, ties, a changed RC, an addend
+    // replaced by the last sum, and invalidation on a non-grid operand.
+    for j in 0..2048 {
+        let mut t = Case::new();
+        let control = j & 1 == 0;
+        t.state.gpr[RAX] = 6;
+        t.state.fpu_cw = if j & 8 == 0 { 0x27f } else { 0x37f };
+        let exp = 1020 + inputs.next() % 5;
+        let low = if control { 27 } else { 32 };
+        let mask = ((1u64 << 52) - 1) & (u64::MAX << low);
+        let x = exp << 52
+            | if j & 16 == 0 {
+                inputs.next() & mask
+            } else {
+                mask
+            };
+        let y = match (j >> 5) & 7 {
+            0 => (exp - 24) << 52,
+            1 => (exp - 25) << 52,
+            2 => (exp - 18) << 52,
+            3 => (exp - 19) << 52 | (inputs.next() & mask),
+            4 => (exp - 4) << 52,
+            5 => (exp - 5) << 52 | 1 << (low - 1),
+            6 => 998 << 52 | (inputs.next() & mask),
+            _ => (exp - 7) << 52 | (inputs.next() & mask),
+        };
+        t.mem[512..520].copy_from_slice(&3f64.to_le_bytes());
+        t.mem[3616..3624].copy_from_slice(&x.to_le_bytes());
+        t.mem[3632..3640].copy_from_slice(&y.to_le_bytes());
+        let mut code = [0xd9, 0xe8].repeat(8);
+        if control {
+            code.extend([0xdd, 0xd8].repeat(7));
+            code.extend([0xdc, 0x36, 0xdd, 0xd8]); // seed PE
+        } else {
+            code.extend([0xdd, 0xd8].repeat(8));
+            t.state.xmm[0][0] = y;
+            t.state.xmm[1][0] = [y + (1 << 52), 1, 0x7ff8_1111_2222_3333, y | 1 << 63][j / 256 % 4];
+        }
+        let start = code.len();
+        if control {
+            let shift = [9, 9, 10, 8][j / 256 % 4];
+            code.extend([
+                0x89, 0xc1, 0x83, 0xe1, 1, 0xc1, 0xe1, shift, 0x83, 0xc9, 0x7f,
+            ]);
+            code.extend([0x66, 0x89, 0x4c, 0x24, 64, 0xd9, 0x6c, 0x24, 64]);
+        } else {
+            code.extend([
+                0x66, 0x0f, 0x28, 0xd0, 0xa8, 1, 0x74, 4, 0x66, 0x0f, 0x28, 0xd1,
+            ]);
+            code.extend([0xf2, 0x0f, 0x11, 0x54, 0x24, 48]);
+        }
+        code.extend([0xdd, 0x44, 0x24, 32, 0xdd, 0x44, 0x24, 48, 0xde, 0xc1]);
+        let dest = [32, 32, 40, 48][j / 2 % 4];
+        code.extend([0xdd, 0x5c, 0x24, dest, 0xff, 0xc8, 0x75]);
+        code.push((start as isize - code.len() as isize - 1) as u8);
+        code.extend([0xdd, 0x37]);
+        check(&t, &code);
+    }
+
+    // A standalone pair can take the compact exact route. Cross the
+    // exponent and low-bit boundaries in both operands. FNSAVE exposes
+    // the physical payloads left by the pop, including the second FLD.
+    for j in 0..256 {
+        let mut t = Case::new();
+        t.state.fpu_cw = [0x27f, 0x37f][j % 2] | ((j as u16 >> 1 & 3) << 10);
+        let exp = [999, 1000, 1031, 1032];
+        let mask = ((1u64 << 52) - 1) & (u64::MAX << 32);
+        let x = (exp[j / 8 % 4] << 52) | (inputs.next() & mask);
+        let y = (exp[j / 32 % 4] << 52) | (inputs.next() & mask);
+        let (x, y) = if j < 128 {
+            (x, y)
+        } else if j & 1 == 0 {
+            (x | (1 << 31), y)
+        } else {
+            (x, y | (1 << 31))
+        };
+        t.mem[3616..3624].copy_from_slice(&x.to_le_bytes());
+        t.mem[3632..3640].copy_from_slice(&y.to_le_bytes());
+        let mut code = [0xd9, 0xe8].repeat(8);
+        code.extend([0xdd, 0xd8].repeat(8));
+        code.extend([0xdd, 0x44, 0x24, 32, 0xdd, 0x44, 0x24, 48, 0xde, 0xc1]);
+        code.extend([0xdd, 0x5c, 0x24, 40, 0xdd, 0x37]);
+        check(&t, &code);
+    }
+
+    // Check loop-carried x87 reuse including both miss points. Initialise
+    // every physical slot so FNSAVE can check even the stale MMX aliases.
+    let mut loop_add = |cw: u16, x: u64, y: u64, dest: u8, depth: usize, square: bool| {
+        let mut t = Case::new();
+        t.state.fpu_cw = cw;
+        t.state.gpr[RAX] = if dest == 64 { 0xffff_fffb } else { 5 };
+        t.mem[3616..3624].copy_from_slice(&x.to_le_bytes());
+        t.mem[3632..3640].copy_from_slice(&y.to_le_bytes());
+        let mut code = [0xd9, 0xe8].repeat(8);
+        code.extend([0xdd, 0xd8].repeat(8 - depth));
+        t.state.gpr[RBX] = if y & 1 == 0 { u32::MAX as u64 } else { 0 };
+        code.extend([0x83, 0xc3, 1]); // ADD EBX,1 before the sole loop entry
+        let start = code.len();
+        code.extend([0xdd, 0x44, 0x24, 32, 0xdd, 0x44, 0x24, 48, 0xde, 0xc1]);
+        if square {
+            code.extend([0xd9, 0xc0, 0xde, 0xc9, 0xd9, 0xfa]);
+        }
+        code.extend([0xdd, 0x5c, 0x24, 40]);
+        code.extend([
+            0xf2, 0x0f, 0x10, 0x44, 0x24, 40, 0xf2, 0x0f, 0x11, 0x44, 0x24, dest,
+        ]);
+        code.extend([0xff, if dest == 64 { 0xc0 } else { 0xc8 }, 0x75]);
+        code.push((start as isize - code.len() as isize - 1) as u8);
+        code.extend([0xdd, 0x37, 0x83, 0xd3, 0]); // FNSAVE and ADC EBX,0
+        check(&t, &code);
+    };
+    for cw in [0x7f, 0x27f, 0x37f, 0x77f, 0xb7f, 0xf7f, 0x37b] {
+        for (x, y) in [
+            (1.25f64.to_bits(), 963u64 << 52),
+            (1.25f64.to_bits(), 0.0625f64.to_bits()),
+            (1.25f64.to_bits(), 0.0625f64.to_bits() + 1),
+            (1.875f64.to_bits(), 0.03125f64.to_bits()),
+            (1.25f64.to_bits(), 998u64 << 52),
+            (1.25f64.to_bits(), 1),
+            (1.25f64.to_bits(), 1 | 1 << 63),
+            (1.25f64.to_bits(), 723u64 << 52),
+            (1.25f64.to_bits(), 0.1f64.to_bits()),
+            ((-1.25f64).to_bits(), 0.1f64.to_bits()),
+            (1, 3),
+            (0, 1),
+            (1, 0),
+            (1 << 63, 1 << 63),
+            (f64::MAX.to_bits(), f64::MAX.to_bits()),
+            (0x7ff0000000000001, 1),
+            (f64::INFINITY.to_bits(), f64::NEG_INFINITY.to_bits()),
+        ] {
+            for (dest, depth) in [(32, 0), (48, 0), (64, 0), (32, 1), (48, 7)] {
+                loop_add(cw, x, y, dest, depth, false);
+                loop_add(cw, x, y, dest, depth, true);
+            }
+        }
+    }
+
+    // Vary signs, gap, parity and destination exponent. Odd multiples
+    // of half a binary64 ulp exercise ties in both FADDP and FSTP.
+    let mut random = Random(0x61ee8203e86dc57);
+    for pc in [0x27f, 0x37f] {
+        for mode in [0, 0x400, 0x800, 0xc00] {
+            for j in 0u64..192 {
+                let exp = match j % 8 {
+                    0 => 1,
+                    1 => 54,
+                    2 => 2046,
+                    _ => 100 + random.next() % 1900,
+                };
+                let fraction = match (j / 8) % 4 {
+                    0 => j & 1,
+                    1 => (1 << 52) - 1 - (j & 1),
+                    _ => random.next() & ((1 << 52) - 1),
+                };
+                let x = exp << 52 | fraction | (random.next() & (1 << 63));
+                let gap = match j % 6 {
+                    0 | 1 => 52,
+                    2 => 53,
+                    3 => 54,
+                    _ => random.next() % 67,
+                };
+                let mant = if j % 6 <= 1 {
+                    1 << 51
+                } else {
+                    random.next() & ((1 << 52) - 1)
+                };
+                let y = exp.saturating_sub(gap) << 52 | mant | (random.next() & (1 << 63));
+                loop_add(pc | mode, x, y, 32, 0, false);
+                loop_add(
+                    pc | mode,
+                    x & i64::MAX as u64,
+                    y & i64::MAX as u64,
+                    32,
+                    0,
+                    true,
+                );
+            }
+        }
+    }
+    t = Case::new();
+    let mut random = Random(0x57289bc77);
+    t.state.fpu_cw = 0x37f;
+    t.mem[528..536].copy_from_slice(&3.0f64.to_le_bytes());
+    for j in 0..512 {
+        let exponent = 600 + random.next() % 900;
+        let mut raw = || random.next() & ((1 << 52) - 1);
+        let x = exponent << 52 | raw();
+        let y = (exponent - (j % 66)) << 52 | raw();
+        t.mem[3616..3624].copy_from_slice(&x.to_le_bytes());
+        t.mem[3632..3640].copy_from_slice(&y.to_le_bytes());
+        for square in [false, true] {
+            let mut code = vec![
+                0xd9, 0xe8, 0xdc, 0x76, 16, 0xdd, 0x1f, 0xdd, 0x44, 0x24, 32, 0xdd, 0x44, 0x24, 48,
+                0xde, 0xc1,
+            ];
+            if square {
+                code.extend([0xd9, 0xc0, 0xde, 0xc9, 0xd9, 0xfa]);
+            }
+            code.extend([0xdd, 0x5c, 0x24, 40]);
+            check(&t, &code);
+            if !square {
+                for cw in [0x37f, 0x77f, 0xb7f, 0xf7f] {
+                    t.state.fpu_cw = cw;
+                    if cw != 0x37f {
+                        check(&t, &code);
+                    }
+                    // PC=53 rounds directly at the destination precision.
+                    t.state.fpu_cw = cw & !0x100;
+                    check(&t, &code);
+                    t.state.fpu_cw = cw;
+                    // Exercise all four sign pairs and both rounding steps.
+                    t.mem[3623] ^= 0x80;
+                    check(&t, &code);
+                    t.mem[3639] ^= 0x80;
+                    check(&t, &code);
+                    t.mem[3623] ^= 0x80;
+                    check(&t, &code);
+                    t.mem[3639] ^= 0x80;
+                }
+                t.state.fpu_cw = 0x37f;
+            }
+        }
+    }
+    for (cw, p) in [(0x7f, 24), (0x27f, 53)] {
+        t.state.fpu_cw = cw;
+        for x in [
+            1.25f64,
+            1.0 + 2.0f64.powi(1 - p),
+            2.0f64.powi(900),
+            2.0f64.powi(-900),
+        ] {
+            t.mem[3616..3624].copy_from_slice(&x.to_le_bytes());
+            for exp in [-1022, -300, -p - 1, -p, 1 - p, 900, 1022, 1023] {
+                for extra in [0, 1, (1u64 << 52) - 1] {
+                    let y = 2.0f64.powi(exp).to_bits() + extra;
+                    t.mem[3632..3640].copy_from_slice(&y.to_le_bytes());
+                    check(
+                        &t,
+                        &[
+                            0xd9, 0xe8, 0xdc, 0x76, 16, 0xdd, 0x1f, 0xdd, 0x44, 0x24, 32, 0xdd,
+                            0x44, 0x24, 48, 0xde, 0xc1, 0xdd, 0x5c, 0x24, 40,
+                        ],
+                    );
+                }
+            }
+        }
+    }
+    for pc in [0, 2, 3] {
+        for rc in 0..4 {
+            t.state.fpu_cw = 0x7f | pc << 8 | rc << 10;
+            t.mem[512..520].copy_from_slice(&0x8000_0000_0000_0001u64.to_le_bytes());
+            t.mem[520..522].copy_from_slice(&0x3fffu16.to_le_bytes());
+            t.mem[528..536].copy_from_slice(&3.0f64.to_le_bytes());
+            t.mem[536..538].copy_from_slice(&0x37fu16.to_le_bytes());
+            t.mem[552..562]
+                .copy_from_slice(&[0x12, 0x34, 0x56, 0x78, 0x90, 0x12, 0x34, 0x56, 0x78, 0x80]);
+            for seq in [
+                &[0xdb, 0x2e][..],
+                &[0xdf, 0x66, 40, 0xdf, 0x37], // fbld; fbstp
+                &[0xd9, 0xeb, 0xdf, 0x37],
+                &[0xdf, 0x2e, 0xdf, 0x37],
+                &[0xdb, 0x2e, 0xdb, 0x3f],
+                &[0xdf, 0x2e, 0xdf, 0x3f],
+                &[0xdf, 0x2e, 0xd9, 0xe0, 0xdb, 0x3f],
+                &[0xd9, 0xeb, 0xd9, 0xec, 0xd9, 0xed, 0xd9, 0xe9, 0xd9, 0xea],
+                &[0xd9, 0xee, 0xd9, 0xe8, 0xd9, 0xc9],
+                &[0xd9, 0xe8, 0xd9, 0xee, 0xde, 0xf9],
+                &[0xd9, 0xe8, 0xd9, 0xe8, 0xde, 0xd9],
+                &[0xd9, 0xe8, 0xd9, 0xee, 0xdf, 0xf1],
+                &[0xdb, 0x2e, 0xdc, 0x76, 16, 0xd9, 0xfa, 0xd9, 0x17],
+                &[0xdb, 0x2e, 0xdc, 0x76, 16, 0xd9, 0x6e, 24, 0xdc, 0x4e, 16],
+                &[0xdb, 0x2e, 0xdc, 0x76, 16, 0xdf, 0x1f],
+                &[0xdb, 0x2e, 0xdc, 0x76, 16, 0xdd, 0x1f],
+                &[
+                    0xd9, 0xe8, 0xd9, 0xe8, 0xd9, 0xe8, 0xd9, 0xe8, 0xd9, 0xe8, 0xd9, 0xe8, 0xd9,
+                    0xe8, 0xd9, 0xe8, 0xd9, 0xe8,
+                ],
+                &[0xd9, 0xfa],
+                &[0xd9, 0xee, 0xd9, 0xe8, 0xda, 0xc1],
+                &[0xdb, 0x2e, 0xd9, 0xf4],
+                &[0xd9, 0xee, 0xd9, 0xf4],
+                &[0xd9, 0xee, 0xd9, 0xe5],
+                &[0xd9, 0xe8, 0xd9, 0xe0, 0xd9, 0xe5],
+                &[0xd9, 0xeb, 0xd9, 0xe8, 0xd9, 0xfd],
+                &[0xd9, 0xe8, 0xde, 0x56, 16],
+                &[0xd9, 0xe8, 0xdf, 0xc0],
+            ] {
+                check(&t, seq)
+            }
+            for x in [0.6f64, 1.5, 2.5, 7.0, -7.0, 21.5, 1e19, 1e20, 1e64, 1e300] {
+                t.mem[544..552].copy_from_slice(&x.to_le_bytes());
+                for op in [0xf5, 0xf8, 0xfd] {
+                    check(&t, &[0xdd, 0x46, 16, 0xdd, 0x46, 32, 0xd9, op]);
+                }
+            }
+            for v in [
+                1.25f64,
+                0.0,
+                -0.0,
+                -1.25,
+                1.1,
+                1e300,
+                1e-310,
+                f64::INFINITY,
+                f64::NAN,
+                f64::from_bits(0x7ff0000000000001),
+            ] {
+                t.mem[3616..3624].copy_from_slice(&v.to_le_bytes());
+                t.mem[3632..3640].copy_from_slice(&(1.0f64 / 8192.0).to_le_bytes());
+                check(
+                    &t,
+                    &[
+                        0xdd, 0x44, 0x24, 32, 0xdd, 0x44, 0x24, 48, 0xde, 0xc1, 0xd9, 0xc0, 0xde,
+                        0xc9, 0xd9, 0xfa, 0xdd, 0x5c, 0x24, 40,
+                    ],
+                );
+                for op in [0xc1, 0xc9] {
+                    for step in [-1.25f64, 1.25, 0.1, 2.0f64.powi(-60), 2.0f64.powi(-25)] {
+                        t.mem[3632..3640].copy_from_slice(&step.to_le_bytes());
+                        let code = [
+                            0xd9, 0xe8, 0xdc, 0x76, 16, 0xdd, 0x1f, // 1/3 makes PE sticky
+                            0xdd, 0x44, 0x24, 32, 0xdd, 0x44, 0x24, 48, 0xde, op, 0xdd, 0x5c, 0x24,
+                            40,
+                        ];
+                        check(&t, &code);
+                        check(&t, &code[7..]);
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn wide_division(o: &mut Oracle) {
+    let mut t = Case::new().flags(ARITH_MASK);
+    let mut random = Random(0xe9d1051a);
+    for divisor in [
+        3,
+        7,
+        0x10001,
+        0x7fffffff,
+        0x80000000,
+        0xffffffff,
+        0x100000000,
+        0x100000001,
+        (1 << 48) - 1,
+        1 << 48,
+        (1 << 48) + 1,
+        (1 << 63) - 1,
+    ] {
+        for _ in 0..16 {
+            t.state.gpr[RCX] = divisor;
+            t.state.gpr[RDX] = 1 + random.next() % (divisor - 1);
+            t.state.gpr[RAX] = random.next();
+            o.check(&t, &[0x48, 0xf7, 0xf1]);
+            let n = ((t.state.gpr[RDX] as i128) << 64) | t.state.gpr[RAX] as i128;
+            for v in [n / 2, -(n / 2)] {
+                t.state.gpr[RAX] = v as u64;
+                t.state.gpr[RDX] = (v >> 64) as u64;
+                for d in [divisor, divisor.wrapping_neg()] {
+                    t.state.gpr[RCX] = d;
+                    o.check(&t, &[0x48, 0xf7, 0xf9]);
+                }
+            }
+        }
+    }
+    // Exercise the 65th remainder bit and the maximum unsigned quotient.
+    for divisor in [1u64 << 63, 0xe4a8_3f55_ad12_7b17, u64::MAX] {
+        t.state.gpr[RCX] = divisor;
+        for high in [1, divisor / 2, divisor - 1] {
+            t.state.gpr[RDX] = high;
+            for low in [0, 1, random.next(), u64::MAX] {
+                t.state.gpr[RAX] = low;
+                o.check(&t, &[0x48, 0xf7, 0xf1]);
+            }
+        }
+    }
+}
+
+fn fploop_reductions(o: &mut Oracle) {
+    // Hardware-guarded speculative FP loops: exercise f64 dot product and
+    // f32 scalar+packed N-body-shaped loops across normal runs, subnormal
+    // inputs (IDC), subnormal outputs (UFC), quiet/signaling NaNs, overflow,
+    // pre-existing MXCSR flags, and MXCSR modes.
+    let mut dot_code = vec![
+        0xf2, 0x0f, 0x10, 0x0c, 0xc3, // movsd xmm1, [rbx+rax*8]
+        0xf2, 0x0f, 0x59, 0x0c, 0xc2, // mulsd xmm1, [rdx+rax*8]
+        0xf2, 0x0f, 0x58, 0xc1, // addsd xmm0, xmm1
+        0x48, 0x83, 0xc0, 0x01, // add rax, 1
+        0x48, 0x39, 0xc8, // cmp rax, rcx
+        0x0f, 0x85,
+    ];
+    let dot_rel = -(dot_code.len() as i32) - 4;
+    dot_code.extend(dot_rel.to_le_bytes());
+
+    let mut nbody_code = vec![
+        0xf3, 0x41, 0x0f, 0x10, 0x3c, 0x03, // movss xmm7, [r11+rax]
+        0xf3, 0x45, 0x0f, 0x10, 0x0c, 0x13, // movss xmm9, [r11+rdx]
+        0xf3, 0x45, 0x0f, 0x10, 0x04, 0x0b, // movss xmm8, [r11+rcx]
+        0xf3, 0x0f, 0x5c, 0xfc, // subss xmm7, xmm4
+        0x45, 0x0f, 0x14, 0xc1, // unpcklps xmm8, xmm9
+        0x44, 0x0f, 0x5c, 0xc5, // subps xmm8, xmm5
+        0x45, 0x0f, 0x28, 0xc8, // movaps xmm9, xmm8
+        0xf3, 0x45, 0x0f, 0x59, 0xc8, // mulss xmm9, xmm8
+        0x44, 0x0f, 0x28, 0xd7, // movaps xmm10, xmm7
+        0xf3, 0x44, 0x0f, 0x59, 0xd7, // mulss xmm10, xmm7
+        0x45, 0x0f, 0x28, 0xd8, // movaps xmm11, xmm8
+        0xf3, 0x45, 0x0f, 0x58, 0xd1, // addss xmm10, xmm9
+        0x45, 0x0f, 0xc6, 0xd8, 0x55, // shufps xmm11, xmm8, 0x55
+        0xf3, 0x45, 0x0f, 0x59, 0xdb, // mulss xmm11, xmm11
+        0xf3, 0x45, 0x0f, 0x58, 0xda, // addss xmm11, xmm10
+        0xf3, 0x44, 0x0f, 0x58, 0xd8, // addss xmm11, xmm0
+        0x45, 0x0f, 0x57, 0xc9, // xorps xmm9, xmm9
+        0xf3, 0x45, 0x0f, 0x51, 0xcb, // sqrtss xmm9, xmm11
+        0xf3, 0x47, 0x0f, 0x10, 0x14, 0x03, // movss xmm10, [r11+r8]
+        0xf3, 0x44, 0x0f, 0x59, 0xd1, // mulss xmm10, xmm1
+        0xf3, 0x45, 0x0f, 0x59, 0xcb, // mulss xmm9, xmm11
+        0xf3, 0x45, 0x0f, 0x5e, 0xd1, // divss xmm10, xmm9
+        0xf3, 0x41, 0x0f, 0x59, 0xfa, // mulss xmm7, xmm10
+        0x45, 0x0f, 0xc6, 0xd2, 0x00, // shufps xmm10, xmm10, 0x00
+        0xf3, 0x0f, 0x58, 0xf7, // addss xmm6, xmm7
+        0x45, 0x0f, 0x59, 0xd0, // mulps xmm10, xmm8
+        0x41, 0x0f, 0x58, 0xda, // addps xmm3, xmm10
+        0x49, 0x83, 0xc3, 0x04, // add r11, 4
+        0x49, 0x83, 0xfb, 0x40, // cmp r11, 64
+        0x0f, 0x85,
+    ];
+    let nbody_rel = -(nbody_code.len() as i32) - 4;
+    nbody_code.extend(nbody_rel.to_le_bytes());
+
+    let special64 = [
+        1.0f64.to_bits(),
+        1u64, // subnormal (IDC)
+        0x0010_0000_0000_0000u64, // min normal * 0.5 -> subnormal (UFC)
+        0x7ff8_1234_5678_9abcu64, // qNaN
+        0x7ff0_0000_0000_0001u64, // sNaN (IOC)
+        0x7fefffffffffffffu64, // overflow
+    ];
+    for mode in 0..16u32 {
+        let mx = 0x1f80 | ((mode & 3) << 13) | (((mode >> 2) & 1) << 15) | (((mode >> 3) & 1) << 6);
+        for (idx_s, &val) in special64.iter().enumerate() {
+            let mut t = Case::new();
+            t.state.mxcsr = mx | if idx_s == 0 { 4 } else { 0 };
+            t.state.gpr[RAX] = 0;
+            t.state.gpr[RCX] = 16;
+            t.state.gpr[RBX] = DATA + 256;
+            t.state.gpr[RDX] = DATA + 512;
+            t.state.xmm[0] = [0.25f64.to_bits(), 0x0123_4567_89ab_cdefu64];
+            for k in 0..16usize {
+                let a = (1.25 + k as f64 * 0.125).to_bits();
+                let b = (0.5 + (k & 3) as f64 * 0.25).to_bits();
+                t.mem[256 + k * 8..264 + k * 8].copy_from_slice(&a.to_le_bytes());
+                t.mem[512 + k * 8..520 + k * 8].copy_from_slice(&b.to_le_bytes());
+            }
+            t.mem[256 + 9 * 8..264 + 9 * 8].copy_from_slice(&val.to_le_bytes());
+            if idx_s == 2 {
+                t.mem[512 + 9 * 8..520 + 9 * 8].copy_from_slice(&0.5f64.to_bits().to_le_bytes());
+            }
+            o.check(&t, &dot_code);
+        }
+    }
+    // Exercise N-body scalar+packed loop across all 4 rounding modes (DAZ=0, FTZ=0/1),
+    // injecting special values into px (consumed by scalar subss) to test fast-path
+    // commit as well as IDC, UFC, qNaN, sNaN and overflow rollback paths.
+    let special32 = [
+        1.0f32.to_bits(),
+        1u32, // subnormal in px -> IDC rollback
+        0x0080_0000u32, // min normal in mass -> UFC rollback
+        0x7fc0_1234u32, // qNaN in px -> exit NaN check rollback
+        0x7f80_0001u32, // sNaN in px -> IOC rollback
+        0x7f7f_ffffu32, // max normal -> overflow
+    ];
+    for mode in 0..8u32 {
+        let mx = 0x1f80 | ((mode & 3) << 13) | (((mode >> 2) & 1) << 15);
+        for (idx_s, &val) in special32.iter().enumerate() {
+            let mut t = Case::new();
+            t.state.mxcsr = mx;
+            t.state.gpr[R11] = 0;
+            t.state.gpr[RAX] = DATA + 256;
+            t.state.gpr[RCX] = DATA + 384;
+            t.state.gpr[RDX] = DATA + 512;
+            t.state.gpr[R8] = DATA + 640;
+            t.state.xmm[0] = [u64::from(0.01f32.to_bits()), 0];
+            t.state.xmm[1] = [u64::from(0.25f32.to_bits()), 0];
+            t.state.xmm[3] = [0, 0];
+            t.state.xmm[4] = [u64::from(0.75f32.to_bits()), 0];
+            t.state.xmm[5] = [
+                u64::from(0.25f32.to_bits()) | (u64::from(0.5f32.to_bits()) << 32),
+                0,
+            ];
+            t.state.xmm[6] = [0, 0xdead_beef_1234_5678u64];
+            for k in 0..16usize {
+                let px = (1.5 + k as f32 * 0.125).to_bits();
+                let py = (-1.25 + k as f32 * 0.25).to_bits();
+                let pz = (0.5 + k as f32 * 0.0625).to_bits();
+                let m = (0.75 + (k & 3) as f32 * 0.125).to_bits();
+                t.mem[256 + k * 4..260 + k * 4].copy_from_slice(&px.to_le_bytes());
+                t.mem[384 + k * 4..388 + k * 4].copy_from_slice(&py.to_le_bytes());
+                t.mem[512 + k * 4..516 + k * 4].copy_from_slice(&pz.to_le_bytes());
+                t.mem[640 + k * 4..644 + k * 4].copy_from_slice(&m.to_le_bytes());
+            }
+            let base = if idx_s == 2 { 640 } else { 256 };
+            t.mem[base + 11 * 4..base + 12 * 4].copy_from_slice(&val.to_le_bytes());
+            o.check(&t, &nbody_code);
+        }
+    }
+}
+
+fn fx_images(o: &mut Oracle) {
+    // Restore a deliberately different x87/MXCSR/XMM image and save it
+    // elsewhere. Check both encodings, every TOP and sparse physical tags.
+    for rex in [false, true] {
+        for top in 0..8u16 {
+            for tags in [0, 1, 0x55, 0x81, 0xff] {
+                let mut t = Case::new();
+                let src = &mut t.mem[512..1024];
+                src[..32].fill(0);
+                src[0..2].copy_from_slice(&0x077fu16.to_le_bytes());
+                src[2..4].copy_from_slice(&((top << 11) | 0x20).to_le_bytes());
+                src[4] = tags;
+                src[24..28].copy_from_slice(&0x3f81u32.to_le_bytes());
+                for (i, (sig, se)) in [
+                    (0u64, 0u16),
+                    (1 << 63, 0x3fff),
+                    (1, 0),
+                    (0, 0x8000),
+                    (0x8000000000000001, 0xbfff),
+                    (1 << 63, 0x7fff),
+                    (0xc000000000000001, 0x7fff),
+                    (0xf123456789abcdef, 0x3400),
+                ]
+                .into_iter()
+                .enumerate()
+                {
+                    let base = 32 + i * 16;
+                    src[base..base + 8].copy_from_slice(&sig.to_le_bytes());
+                    src[base + 8..base + 10].copy_from_slice(&se.to_le_bytes());
+                }
+                let mut code = Vec::new();
+                for op in [0x0e, 0x07] {
+                    if rex {
+                        code.push(0x48)
+                    }
+                    code.extend([0x0f, 0xae, op]);
+                }
+                // A subsequent add must honour the restored MXCSR rounding.
+                code.extend([0xf2, 0x0f, 0x58, 0xc1]);
+                let (want, mut mem) = native::capture(&code, t.state.clone(), t.mem, true);
+                let (mut got, actual) = o.request(&t, &code);
+                ignore_empty(&mut got, &want);
+                // Host-specific MXCSR_MASK extension bits are not exposed by HEX.
+                mem[1536 + 30..1536 + 32].fill(0);
+                o.total += 1;
+                if got != want || mem != actual {
+                    o.failed += 1;
+                    if o.failed <= 5 {
+                        eprintln!(
+                            "FX image rex={rex} TOP={top} tags={tags:#x} SW/TW {:x}/{:x} -> {:x}/{:x} MXCSR {:x}->{:x}, xmm {:?}, byte {:?}",
+                            want.fpu_sw,
+                            want.fpu_tw,
+                            got.fpu_sw,
+                            got.fpu_tw,
+                            want.mxcsr,
+                            got.mxcsr,
+                            (0..16).find(|&i| want.xmm[i] != got.xmm[i]),
+                            (0..PAGE)
+                                .find(|&i| mem[i] != actual[i])
+                                .map(|j| (j, mem[j], actual[j]))
+                        );
+                    }
+                }
+            }
         }
     }
 }

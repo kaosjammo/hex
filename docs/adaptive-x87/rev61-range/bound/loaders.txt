@@ -1,0 +1,12 @@
+0144:trace:loaddll:build_module Loaded L"C:\\windows\\system32\\h565e-r.dll" at 000000149DD20000: native
+0104:trace:loaddll:build_module Loaded L"C:\\windows\\system32\\h565e-c.dll" at 000000173F080000: native
+0104:trace:loaddll:build_module Loaded L"C:\\windows\\system32\\h565e-c.dll" at 00000007CDD20000: native
+0104:trace:loaddll:build_module Loaded L"C:\\windows\\system32\\h565e-r.dll" at 0000000494150000: native
+0104:trace:loaddll:build_module Loaded L"C:\\windows\\system32\\h565e-r.dll" at 0000001283370000: native
+0104:trace:loaddll:build_module Loaded L"C:\\windows\\system32\\h565e-c.dll" at 0000001EC8D60000: native
+0104:trace:loaddll:build_module Loaded L"C:\\windows\\system32\\h565e-c.dll" at 0000001585480000: native
+0104:trace:loaddll:build_module Loaded L"C:\\windows\\system32\\h565e-r.dll" at 000000040D710000: native
+0104:trace:loaddll:build_module Loaded L"C:\\windows\\system32\\h565e-r.dll" at 0000000013970000: native
+0104:trace:loaddll:build_module Loaded L"C:\\windows\\system32\\h565e-c.dll" at 0000001CB4DE0000: native
+0104:trace:loaddll:build_module Loaded L"C:\\windows\\system32\\h565e-c.dll" at 00000013EF000000: native
+0104:trace:loaddll:build_module Loaded L"C:\\windows\\system32\\h565e-r.dll" at 0000000A2ADA0000: native

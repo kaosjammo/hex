@@ -1,0 +1,5 @@
+instruction,band,index,native,native_sw,device,device_sw
+fyl2x,0,5807,4033dd2d4a698f9070a9,3820,4033dd2d4a698f9070aa,3820
+fyl2x,0,8813,4042bf0d044ad208ae5a,3820,4042bf0d044ad208ae5b,3820
+fyl2x,0,30620,bfc3ea740db33f27e59e,3820,bfc3ea740db33f27e59e,3a20
+fyl2xp1,0,6963,bfbac74f234d60c3ae3c,3820,bfbac74f234d60c3ae3d,3820

@@ -1,0 +1,4 @@
+kernel,n_per_engine,rev52_ms,candidate_ms,rev52_over_candidate,rev52_matches_native
+mmxStream,20,6.04225,1.15365,5.238,yes
+mmxRead,20,5.87360,1.07930,5.442,yes
+mmxReset,20,5.34795,4.28205,1.249,yes

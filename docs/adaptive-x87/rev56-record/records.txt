@@ -1,0 +1,71 @@
+SHA-256
+e97487c6d710d9c980d87e31374074042b54f5b7181c3fd9e4aa1d6bd47bb82d rev56.dll
+558bd98399be5cae01bc5628e7af6d46787fb4a8d934f7d3dfe7fe7cb0fa0ebb candidate.dll
+29dfcf0b68b1e243a7f0cb9e9d8513a8bd2e06c3809a9ffc2e54518553664a07 x87-edit.c
+f93f486dd164df68be73d394f9c2743d25856e8474f1b04c6dd252e2ba487ae9 full.exe
+ad083d967ac38561fad676c63b00197516d56a05b737d4a9a56767c8797b8c02 fixed.exe
+707df65afb874ba024a2b8e51819af572bbc89f7429e039c77fde6e3ced84090 full-native
+75dd1f72db529cb53f699fad0febb30c2a128f765ccde7dab8b0b8adabe22b11 full-native.txt
+9e19957819dfada00dcab3a4c9fa2b72741ef57871ca3cdbba8c79e374b8b54d null-short.c
+f55ed9fa1b5645f37f47f7ff05fd0b74e94fd1888c2a69c65281ec4c6ee4cc34 null-short.exe
+63d6f520dbd0e58bdbd8062238f96bea4a4d6debd7e50c1c8a168922609cb46c null-short-native
+edb4686ba8fce01957dcc32ecff5958ea96545007b776f322b0ca67931dae11c null-short-native.txt
+7a8c48288b6f1641877fbbcc33f70260cf183d77a1d348dde4b592047e8e5ef2 record-short.c
+d21d6e84e38ee39ad8d029c12c2a26981cf6368b299af8b7f14ce26ecfc79e96 record-short.exe
+484562f502571e55c8ef474c961f8354dff1e369235a0face6b47cab391eb840 record-short-native
+edb4686ba8fce01957dcc32ecff5958ea96545007b776f322b0ca67931dae11c record-short-native.txt
+08efa2ee2f7a3dfed234271a991df11f5f91354429bf2fbd8a47d98605df9187 null.c
+24ccd9a1bbc4d2da85bc381a3ec60674356175b9b7c0e068cbd7f248e0db45cb null.exe
+9a368abf23cbfbca57c1cb22605ef837e3fd3b4513ca775dd521006c954a81c2 null-native
+edefe8598282dba78ad32f1190688a47a96eb1b778e1938db811616a9cf5b100 null-native.txt
+54ca69c391eb7ef1daf39fe29bb4c61b1b8d73a447b5225109c07e39173b6a60 record.c
+44e4b771bcd4bd1edd89febaaacbc773c4a1f42169a8728ada60728c86202629 record.exe
+2a75b9fb856973fef4f2016f11d15ab228dc706389688e9f46ce22ac37407e39 record-native
+edefe8598282dba78ad32f1190688a47a96eb1b778e1938db811616a9cf5b100 record-native.txt
+
+short-null-short edb4686ba8fce01957dcc32ecff5958ea96545007b776f322b0ca67931dae11c
+0094:trace:loaddll:build_module Loaded L"C:\\windows\\system32\\hex.dll" at 00006FDD3DD20000: native
+
+short-record-short 74708a3882f795f7fc3426e7d0075785e7ea927fc5596d62764fe9a582057540
+009c:trace:loaddll:build_module Loaded L"C:\\windows\\system32\\hex.dll" at 00006FDD3DD20000: native
+
+base-null edefe8598282dba78ad32f1190688a47a96eb1b778e1938db811616a9cf5b100
+0094:trace:loaddll:build_module Loaded L"C:\\windows\\system32\\hex.dll" at 00006FFB4B440000: native
+
+base-record c7cfb9918c292eb802d362e7fce6e28395a9c0ba81f46698416bdca51e90d723
+009c:trace:loaddll:build_module Loaded L"C:\\windows\\system32\\hex.dll" at 00006FFB4B440000: native
+009c:err:virtual:virtual_setup_exception nested exception on signal stack addr 0x7f86a0da3508 stack 0x7f8693aee8f0
+
+check-null-short edb4686ba8fce01957dcc32ecff5958ea96545007b776f322b0ca67931dae11c
+0094:trace:loaddll:build_module Loaded L"C:\\windows\\system32\\hex.dll" at 00006F7D73EC0000: native
+
+check-record-short edb4686ba8fce01957dcc32ecff5958ea96545007b776f322b0ca67931dae11c
+009c:trace:loaddll:build_module Loaded L"C:\\windows\\system32\\hex.dll" at 00006F7D73EC0000: native
+
+check-null edefe8598282dba78ad32f1190688a47a96eb1b778e1938db811616a9cf5b100
+00a4:trace:loaddll:build_module Loaded L"C:\\windows\\system32\\hex.dll" at 00006F7D73EC0000: native
+
+check-record edefe8598282dba78ad32f1190688a47a96eb1b778e1938db811616a9cf5b100
+00b4:trace:loaddll:build_module Loaded L"C:\\windows\\system32\\hex.dll" at 00006F7D73EC0000: native
+
+check-full 75dd1f72db529cb53f699fad0febb30c2a128f765ccde7dab8b0b8adabe22b11
+00bc:trace:loaddll:build_module Loaded L"C:\\windows\\system32\\hex.dll" at 00006F7D73EC0000: native
+[HEX] hot=0 engine=2 chain=1 ibc=1 regpin=1 deadflags=1 trace=1 cache_mb=64 profile=0 diag_no_barriers=0 host_arm64_features=lse,lrcpc,crc32,dp,crypto,jscvt,sve,sve2,lse2 mt=1
+23936 faults, complete match
+
+profile-full 75dd1f72db529cb53f699fad0febb30c2a128f765ccde7dab8b0b8adabe22b11
+0094:trace:loaddll:build_module Loaded L"C:\\windows\\system32\\hex.dll" at 00006FD164010000: native
+[HEX] hot=0 engine=2 chain=1 ibc=1 regpin=1 deadflags=1 trace=1 cache_mb=64 profile=1 diag_no_barriers=0 host_arm64_features=lse,lrcpc,crc32,dp,crypto,jscvt,sve,sve2,lse2 mt=1
+23936 faults, complete match
+
+nocache-full 75dd1f72db529cb53f699fad0febb30c2a128f765ccde7dab8b0b8adabe22b11
+0094:trace:loaddll:build_module Loaded L"C:\\windows\\system32\\hex.dll" at 00006F0D05100000: native
+[HEX] hot=0 engine=2 chain=1 ibc=0 regpin=1 deadflags=1 trace=1 cache_mb=64 profile=0 diag_no_barriers=0 host_arm64_features=lse,lrcpc,crc32,dp,crypto,jscvt,sve,sve2,lse2 mt=1
+23936 faults, complete match
+
+fixed-fixed 75dd1f72db529cb53f699fad0febb30c2a128f765ccde7dab8b0b8adabe22b11
+0094:trace:loaddll:build_module Loaded L"C:\\windows\\system32\\hex.dll" at 00006FD9AF480000: native
+[HEX] hot=0 engine=2 chain=1 ibc=1 regpin=1 deadflags=1 trace=1 cache_mb=64 profile=0 diag_no_barriers=0 host_arm64_features=lse,lrcpc,crc32,dp,crypto,jscvt,sve,sve2,lse2 mt=1
+23936 faults, complete match
+one-edit 9ff2c4a73082f1b87c56cd6aa514f9338dd35d5df83b51890748f58de5e7f3fb 75dd1f72db529cb53f699fad0febb30c2a128f765ccde7dab8b0b8adabe22b11
+edit 981b962c457cce7b1329f7885b4e945c01c306ffd7b89729e7d02b344ec2e873 75dd1f72db529cb53f699fad0febb30c2a128f765ccde7dab8b0b8adabe22b11

@@ -1,0 +1,8 @@
+0140:trace:loaddll:build_module Loaded L"C:\\windows\\system32\\hdd41-r.dll" at 00000005AA450000: native
+00f8:trace:loaddll:build_module Loaded L"C:\\windows\\system32\\hdd41-c.dll" at 00000017A2840000: native
+00f4:trace:loaddll:build_module Loaded L"C:\\windows\\system32\\hdd41-c.dll" at 0000001E2C200000: native
+00fc:trace:loaddll:build_module Loaded L"C:\\windows\\system32\\hdd41-r.dll" at 0000001E0D6F0000: native
+0100:trace:loaddll:build_module Loaded L"C:\\windows\\system32\\hdd41-r.dll" at 0000000D4BBB0000: native
+00fc:trace:loaddll:build_module Loaded L"C:\\windows\\system32\\hdd41-c.dll" at 00000015E3D10000: native
+00f4:trace:loaddll:build_module Loaded L"C:\\windows\\system32\\hdd41-c.dll" at 0000000759AD0000: native
+00f8:trace:loaddll:build_module Loaded L"C:\\windows\\system32\\hdd41-r.dll" at 00000003645C0000: native

@@ -1,0 +1,394 @@
+[
+  {
+    "engine": "native",
+    "dll_sha256": null,
+    "checked_saves": 11,
+    "short": {
+      "cpu-cycles:u": 1046849115,
+      "instructions:u": 1773105693,
+      "stalled-cycles-backend:u": 315845872
+    },
+    "long": {
+      "cpu-cycles:u": 8339752473,
+      "instructions:u": 16848450077,
+      "stalled-cycles-backend:u": 1893970090
+    },
+    "delta": {
+      "cpu-cycles:u": 7292903358,
+      "instructions:u": 15075344384,
+      "stalled-cycles-backend:u": 1578124218
+    },
+    "raw": [
+      "Performance counter statistics:\n\n#         count  event_name                 # count / runtime\n  1,046,849,115  cpu-cycles:u               # 0.576954 GHz \n  1,773,105,693  instructions:u             # 977.218 M/sec\n    315,845,872  stalled-cycles-backend:u   # 174.073 M/sec\n\nTotal test time: 5.992575 seconds.\n",
+      "Performance counter statistics:\n\n#          count  event_name                 # count / runtime\n   8,339,752,473  cpu-cycles:u               # 1.785900 GHz \n  16,848,450,077  instructions:u             # 3.608 G/sec  \n   1,893,970,090  stalled-cycles-backend:u   # 405.581 M/sec\n\nTotal test time: 8.536848 seconds.\n"
+    ],
+    "memory": [
+      {
+        "ticks": 20,
+        "trigger": "exit-save",
+        "total": {
+          "pss": 156895,
+          "rss": 209312
+        },
+        "buckets": {
+          "anon_rw_private": {
+            "pss": 18384,
+            "rss": 18384
+          },
+          "other": {
+            "pss": 21798,
+            "rss": 28624
+          },
+          "pe_images": {
+            "pss": 103010,
+            "rss": 130828
+          },
+          "rwx_jit_slabs": {
+            "pss": 4,
+            "rss": 4
+          },
+          "thread_stacks": {
+            "pss": 220,
+            "rss": 220
+          },
+          "wine_unix_libs": {
+            "pss": 5252,
+            "rss": 21768
+          },
+          "wineserver": {
+            "pss": 8227,
+            "rss": 9484
+          }
+        }
+      },
+      {
+        "ticks": 100000,
+        "trigger": "exit-save",
+        "total": {
+          "pss": 163051,
+          "rss": 215468
+        },
+        "buckets": {
+          "anon_rw_private": {
+            "pss": 24532,
+            "rss": 24532
+          },
+          "other": {
+            "pss": 21798,
+            "rss": 28624
+          },
+          "pe_images": {
+            "pss": 103010,
+            "rss": 130828
+          },
+          "rwx_jit_slabs": {
+            "pss": 4,
+            "rss": 4
+          },
+          "thread_stacks": {
+            "pss": 220,
+            "rss": 220
+          },
+          "wine_unix_libs": {
+            "pss": 5252,
+            "rss": 21768
+          },
+          "wineserver": {
+            "pss": 8235,
+            "rss": 9492
+          }
+        }
+      }
+    ]
+  },
+  {
+    "engine": "hex-v2",
+    "dll_sha256": "e70f05ca3c01d2b6155224e57f998c10a6b4cda66123acdfb6244f7c9940bd00",
+    "checked_saves": 12,
+    "short": {
+      "cpu-cycles:u": 2051142035,
+      "instructions:u": 4323167213,
+      "stalled-cycles-backend:u": 673220895
+    },
+    "long": {
+      "cpu-cycles:u": 14453693183,
+      "instructions:u": 34912982183,
+      "stalled-cycles-backend:u": 2929770307
+    },
+    "delta": {
+      "cpu-cycles:u": 12402551148,
+      "instructions:u": 30589814970,
+      "stalled-cycles-backend:u": 2256549412
+    },
+    "raw": [
+      "Performance counter statistics:\n\n#         count  event_name                 # count / runtime\n  2,051,142,035  cpu-cycles:u               # 0.938256 GHz \n  4,323,167,213  instructions:u             # 1.978 G/sec  \n    673,220,895  stalled-cycles-backend:u   # 307.952 M/sec\n\nTotal test time: 6.299355 seconds.\n",
+      "Performance counter statistics:\n\n#          count  event_name                 # count / runtime\n  14,453,693,183  cpu-cycles:u               # 2.041723 GHz \n  34,912,982,183  instructions:u             # 4.932 G/sec  \n   2,929,770,307  stalled-cycles-backend:u   # 413.858 M/sec\n\nTotal test time: 10.670945 seconds.\n"
+    ],
+    "memory": [
+      {
+        "ticks": 20,
+        "trigger": "exit-save",
+        "total": {
+          "pss": 177185,
+          "rss": 229316
+        },
+        "buckets": {
+          "anon_rw_private": {
+            "pss": 31576,
+            "rss": 31576
+          },
+          "hex.dll": {
+            "pss": 176,
+            "rss": 176
+          },
+          "other": {
+            "pss": 21290,
+            "rss": 28116
+          },
+          "pe_images": {
+            "pss": 104232,
+            "rss": 131764
+          },
+          "rwx_jit_slabs": {
+            "pss": 6204,
+            "rss": 6204
+          },
+          "thread_stacks": {
+            "pss": 224,
+            "rss": 224
+          },
+          "wine_unix_libs": {
+            "pss": 5252,
+            "rss": 21768
+          },
+          "wineserver": {
+            "pss": 8231,
+            "rss": 9488
+          }
+        }
+      },
+      {
+        "ticks": 100000,
+        "trigger": "exit-save",
+        "total": {
+          "pss": 185197,
+          "rss": 237328
+        },
+        "buckets": {
+          "anon_rw_private": {
+            "pss": 38832,
+            "rss": 38832
+          },
+          "hex.dll": {
+            "pss": 176,
+            "rss": 176
+          },
+          "other": {
+            "pss": 21290,
+            "rss": 28116
+          },
+          "pe_images": {
+            "pss": 104232,
+            "rss": 131764
+          },
+          "rwx_jit_slabs": {
+            "pss": 6960,
+            "rss": 6960
+          },
+          "thread_stacks": {
+            "pss": 224,
+            "rss": 224
+          },
+          "wine_unix_libs": {
+            "pss": 5252,
+            "rss": 21768
+          },
+          "wineserver": {
+            "pss": 8231,
+            "rss": 9488
+          }
+        }
+      }
+    ],
+    "profile": {
+      "blocks": 17719594,
+      "cache_mb": 64,
+      "chain": 1,
+      "chains_patched": 62490,
+      "cntfrq": 24576000,
+      "code_bytes": 5483756,
+      "compiled": 4672,
+      "curse_reclaimed_blocks": 0,
+      "deadflags": 1,
+      "diag_no_barriers": 0,
+      "dispatcher_returns": 17719594,
+      "ec_calls": 17608831,
+      "engine": 2,
+      "grimoire_hits": 18024,
+      "guest_bytes": 2656865,
+      "host_bytes": 5483756,
+      "hot": 0,
+      "ibc": 1,
+      "instructions": 69889237,
+      "l1_hits": 0,
+      "l1_misses": 0,
+      "max_live_threads": 5,
+      "mt": 1,
+      "profile": 1,
+      "regpin": 1,
+      "t_compile": 11239746,
+      "t_dispatch": 150095790,
+      "t_ec": 56581509,
+      "t_exec": 131983547,
+      "threads": 179,
+      "trace": 1,
+      "ward_live_bytes": 7851064,
+      "ward_reclaimed_slabs": 0
+    }
+  },
+  {
+    "engine": "hex-reduced",
+    "dll_sha256": "e2b315ce6750053dff420b441ae793456934a060eab89fc37458349bb0394413",
+    "checked_saves": 12,
+    "short": {
+      "cpu-cycles:u": 2030195699,
+      "instructions:u": 4309375202,
+      "stalled-cycles-backend:u": 670058632
+    },
+    "long": {
+      "cpu-cycles:u": 14779008256,
+      "instructions:u": 35148517902,
+      "stalled-cycles-backend:u": 3081302137
+    },
+    "delta": {
+      "cpu-cycles:u": 12748812557,
+      "instructions:u": 30839142700,
+      "stalled-cycles-backend:u": 2411243505
+    },
+    "raw": [
+      "Performance counter statistics:\n\n#         count  event_name                 # count / runtime\n  2,030,195,699  cpu-cycles:u               # 0.947573 GHz \n  4,309,375,202  instructions:u             # 2.011 G/sec  \n    670,058,632  stalled-cycles-backend:u   # 312.743 M/sec\n\nTotal test time: 6.252741 seconds.\n",
+      "Performance counter statistics:\n\n#          count  event_name                 # count / runtime\n  14,779,008,256  cpu-cycles:u               # 1.993117 GHz \n  35,148,517,902  instructions:u             # 4.740 G/sec  \n   3,081,302,137  stalled-cycles-backend:u   # 415.549 M/sec\n\nTotal test time: 10.969048 seconds.\n"
+    ],
+    "memory": [
+      {
+        "ticks": 20,
+        "trigger": "exit-save",
+        "total": {
+          "pss": 177961,
+          "rss": 230092
+        },
+        "buckets": {
+          "anon_rw_private": {
+            "pss": 32612,
+            "rss": 32612
+          },
+          "hex.dll": {
+            "pss": 12,
+            "rss": 12
+          },
+          "other": {
+            "pss": 21178,
+            "rss": 28004
+          },
+          "pe_images": {
+            "pss": 104232,
+            "rss": 131764
+          },
+          "rwx_jit_slabs": {
+            "pss": 6212,
+            "rss": 6212
+          },
+          "thread_stacks": {
+            "pss": 224,
+            "rss": 224
+          },
+          "wine_unix_libs": {
+            "pss": 5252,
+            "rss": 21768
+          },
+          "wineserver": {
+            "pss": 8239,
+            "rss": 9496
+          }
+        }
+      },
+      {
+        "ticks": 100000,
+        "trigger": "exit-save",
+        "total": {
+          "pss": 184757,
+          "rss": 236888
+        },
+        "buckets": {
+          "anon_rw_private": {
+            "pss": 38456,
+            "rss": 38456
+          },
+          "hex.dll": {
+            "pss": 12,
+            "rss": 12
+          },
+          "other": {
+            "pss": 21178,
+            "rss": 28004
+          },
+          "pe_images": {
+            "pss": 104232,
+            "rss": 131764
+          },
+          "rwx_jit_slabs": {
+            "pss": 7172,
+            "rss": 7172
+          },
+          "thread_stacks": {
+            "pss": 220,
+            "rss": 220
+          },
+          "wine_unix_libs": {
+            "pss": 5252,
+            "rss": 21768
+          },
+          "wineserver": {
+            "pss": 8235,
+            "rss": 9492
+          }
+        }
+      }
+    ],
+    "profile": {
+      "blocks": 17771789,
+      "cache_mb": 64,
+      "chain": 1,
+      "chains_patched": 158573,
+      "cntfrq": 24576000,
+      "code_bytes": 5824088,
+      "compiled": 4977,
+      "curse_reclaimed_blocks": 0,
+      "deadflags": 1,
+      "diag_no_barriers": 0,
+      "dispatcher_returns": 17771789,
+      "ec_calls": 17659538,
+      "engine": 2,
+      "grimoire_hits": 18409,
+      "guest_bytes": 2713960,
+      "host_bytes": 5824088,
+      "hot": 0,
+      "ibc": 1,
+      "instructions": 70015853,
+      "l1_hits": 0,
+      "l1_misses": 0,
+      "max_live_threads": 5,
+      "mt": 1,
+      "profile": 1,
+      "regpin": 1,
+      "t_compile": 11068414,
+      "t_dispatch": 152782164,
+      "t_ec": 57854922,
+      "t_exec": 136463668,
+      "threads": 179,
+      "trace": 1,
+      "ward_live_bytes": 8262672,
+      "ward_reclaimed_slabs": 0
+    }
+  }
+]

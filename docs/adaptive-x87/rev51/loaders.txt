@@ -1,0 +1,5 @@
+0144:trace:loaddll:build_module Loaded L"C:\\windows\\system32\\h4722-r.dll" at 000000087D9A0000: native
+00fc:trace:loaddll:build_module Loaded L"C:\\windows\\system32\\h4722-c.dll" at 0000000BFC790000: native
+0100:trace:loaddll:build_module Loaded L"C:\\windows\\system32\\h4722-c.dll" at 0000001FFACC0000: native
+0100:trace:loaddll:build_module Loaded L"C:\\windows\\system32\\h4722-c.dll" at 0000000C63290000: native
+00fc:trace:loaddll:build_module Loaded L"C:\\windows\\system32\\h4722-c.dll" at 0000001E92730000: native

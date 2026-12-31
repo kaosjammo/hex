@@ -1,0 +1,12 @@
+0144:trace:loaddll:build_module Loaded L"C:\\windows\\system32\\hd246-r.dll" at 000000127B8A0000: native
+0104:trace:loaddll:build_module Loaded L"C:\\windows\\system32\\hd246-c.dll" at 0000000A088D0000: native
+0104:trace:loaddll:build_module Loaded L"C:\\windows\\system32\\hd246-c.dll" at 0000000FF98D0000: native
+0104:trace:loaddll:build_module Loaded L"C:\\windows\\system32\\hd246-r.dll" at 0000000079E30000: native
+0104:trace:loaddll:build_module Loaded L"C:\\windows\\system32\\hd246-r.dll" at 0000000F7A220000: native
+0104:trace:loaddll:build_module Loaded L"C:\\windows\\system32\\hd246-c.dll" at 00000012CDCD0000: native
+0104:trace:loaddll:build_module Loaded L"C:\\windows\\system32\\hd246-c.dll" at 00000008E17B0000: native
+0104:trace:loaddll:build_module Loaded L"C:\\windows\\system32\\hd246-r.dll" at 0000000511FF0000: native
+0104:trace:loaddll:build_module Loaded L"C:\\windows\\system32\\hd246-r.dll" at 0000001000A80000: native
+0104:trace:loaddll:build_module Loaded L"C:\\windows\\system32\\hd246-c.dll" at 0000001E37510000: native
+0104:trace:loaddll:build_module Loaded L"C:\\windows\\system32\\hd246-c.dll" at 000000148C5B0000: native
+0104:trace:loaddll:build_module Loaded L"C:\\windows\\system32\\hd246-r.dll" at 000000126F370000: native

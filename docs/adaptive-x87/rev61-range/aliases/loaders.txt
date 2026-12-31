@@ -1,0 +1,8 @@
+0138:trace:loaddll:build_module Loaded L"C:\\windows\\system32\\h2e3e-r.dll" at 0000000606EC0000: native
+0100:trace:loaddll:build_module Loaded L"C:\\windows\\system32\\h2e3e-c.dll" at 000000188F180000: native
+00f8:trace:loaddll:build_module Loaded L"C:\\windows\\system32\\h2e3e-c.dll" at 0000001DE5220000: native
+00f8:trace:loaddll:build_module Loaded L"C:\\windows\\system32\\h2e3e-r.dll" at 0000000142A50000: native
+00f8:trace:loaddll:build_module Loaded L"C:\\windows\\system32\\h2e3e-r.dll" at 0000000E84B80000: native
+0100:trace:loaddll:build_module Loaded L"C:\\windows\\system32\\h2e3e-c.dll" at 0000001B61B60000: native
+00f4:trace:loaddll:build_module Loaded L"C:\\windows\\system32\\h2e3e-c.dll" at 00000004E4F00000: native
+00fc:trace:loaddll:build_module Loaded L"C:\\windows\\system32\\h2e3e-r.dll" at 000000069F500000: native

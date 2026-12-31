@@ -1,0 +1,1 @@
+0134:trace:loaddll:build_module Loaded L"C:\\windows\\system32\\h66ff-c.dll" at 00000018EF180000: native

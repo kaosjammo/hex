@@ -1,0 +1,3 @@
+Pixel 7 Pro
+17
+aarch64

@@ -1,0 +1,8 @@
+013c:trace:loaddll:build_module Loaded L"C:\\windows\\system32\\h58af-r.dll" at 0000000DC9810000: native
+00f4:trace:loaddll:build_module Loaded L"C:\\windows\\system32\\h58af-c.dll" at 0000001315A20000: native
+00f4:trace:loaddll:build_module Loaded L"C:\\windows\\system32\\h58af-c.dll" at 00000007DE610000: native
+00f4:trace:loaddll:build_module Loaded L"C:\\windows\\system32\\h58af-r.dll" at 0000000F2DA40000: native
+00f4:trace:loaddll:build_module Loaded L"C:\\windows\\system32\\h58af-r.dll" at 0000000CF4030000: native
+00f4:trace:loaddll:build_module Loaded L"C:\\windows\\system32\\h58af-c.dll" at 0000000874580000: native
+00f4:trace:loaddll:build_module Loaded L"C:\\windows\\system32\\h58af-c.dll" at 000000096F310000: native
+00fc:trace:loaddll:build_module Loaded L"C:\\windows\\system32\\h58af-r.dll" at 0000001525020000: native

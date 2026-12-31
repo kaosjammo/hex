@@ -1,0 +1,8 @@
+013c:trace:loaddll:build_module Loaded L"C:\\windows\\system32\\h52c6-r.dll" at 000000160DE60000: native
+00f8:trace:loaddll:build_module Loaded L"C:\\windows\\system32\\h52c6-c.dll" at 0000001063120000: native
+00f8:trace:loaddll:build_module Loaded L"C:\\windows\\system32\\h52c6-c.dll" at 0000000B210D0000: native
+00f4:trace:loaddll:build_module Loaded L"C:\\windows\\system32\\h52c6-r.dll" at 000000012C4C0000: native
+00f4:trace:loaddll:build_module Loaded L"C:\\windows\\system32\\h52c6-r.dll" at 0000000A8A340000: native
+00fc:trace:loaddll:build_module Loaded L"C:\\windows\\system32\\h52c6-c.dll" at 0000001B169E0000: native
+00fc:trace:loaddll:build_module Loaded L"C:\\windows\\system32\\h52c6-c.dll" at 00000019C32E0000: native
+00fc:trace:loaddll:build_module Loaded L"C:\\windows\\system32\\h52c6-r.dll" at 0000001C11860000: native

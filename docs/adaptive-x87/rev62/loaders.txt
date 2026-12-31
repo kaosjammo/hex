@@ -1,0 +1,5 @@
+0144:trace:loaddll:build_module Loaded L"C:\\windows\\system32\\h83df-r.dll" at 0000001682B50000: native
+00fc:trace:loaddll:build_module Loaded L"C:\\windows\\system32\\h83df-c.dll" at 0000000D30690000: native
+00f8:trace:loaddll:build_module Loaded L"C:\\windows\\system32\\h83df-c.dll" at 0000001887620000: native
+00f8:trace:loaddll:build_module Loaded L"C:\\windows\\system32\\h83df-c.dll" at 000000163EA80000: native
+00f8:trace:loaddll:build_module Loaded L"C:\\windows\\system32\\h83df-c.dll" at 0000000D0FB60000: native

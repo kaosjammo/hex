@@ -1,0 +1,9 @@
+band,vectors,differing_vectors,value_differences,c1_differences,sign_differences,other_status_differences,over_one_step
+0,131072,892,599,584,0,0,0
+1,131072,96,74,62,0,0,0
+2,131072,9,8,4,0,0,0
+3,131072,1,0,1,0,0,0
+4,131072,418,302,270,0,0,0
+5,131072,0,0,0,0,0,0
+6,131072,0,0,0,0,0,0
+7,131072,1438,981,881,0,0,0

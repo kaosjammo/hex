@@ -1,0 +1,3 @@
+0140:trace:loaddll:build_module Loaded L"C:\\windows\\system32\\h4420-c.dll" at 0000001E4B810000: native
+before 006c:trace:loaddll:build_module Loaded L"C:\\windows\\system32\\hex.dll" at 00006F4EFD3E0000: native
+after 009c:trace:loaddll:build_module Loaded L"C:\\windows\\system32\\hex.dll" at 00006F4EFD4D0000: native

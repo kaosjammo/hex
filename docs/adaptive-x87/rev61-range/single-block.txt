@@ -1,0 +1,26 @@
+control 0164f2520d5d48b8a6f31026217ae4564d3ed23413d2f32187002912e12e84cf
+Pixel [HEX] hot=0 engine=2 chain=1 ibc=1 regpin=1 deadflags=1 trace=0 cache_mb=64 profile=0 diag_no_barriers=0 host_arm64_features=lse,lrcpc,crc32,dp,crypto mt=0
+QEMU [HEX] hot=0 engine=2 chain=1 ibc=1 regpin=1 deadflags=1 trace=0 cache_mb=64 profile=0 diag_no_barriers=0 host_arm64_features=lse,lrcpc,crc32,dp,crypto,jscvt,sve,sve2,lse2 mt=0
+Native, physical and replay stream SHA-256 2a2c815d6cfbdaca112318133631f3b518bd5591b1392420ad5ec9d632f7498f
+edit 14cbfef8e92b96f238509ca2d08521eff2196e182e422a573ccbb4c5dfb46983
+Pixel [HEX] hot=0 engine=2 chain=1 ibc=1 regpin=1 deadflags=1 trace=0 cache_mb=64 profile=0 diag_no_barriers=0 host_arm64_features=lse,lrcpc,crc32,dp,crypto mt=1
+Pixel 23936 faults
+QEMU [HEX] hot=0 engine=2 chain=1 ibc=1 regpin=1 deadflags=1 trace=0 cache_mb=64 profile=0 diag_no_barriers=0 host_arm64_features=lse,lrcpc,crc32,dp,crypto,jscvt,sve,sve2,lse2 mt=1
+QEMU 23936 faults
+Native, physical and replay stream SHA-256 75dd1f72db529cb53f699fad0febb30c2a128f765ccde7dab8b0b8adabe22b11
+mmx 26f2918d559d57b1e045b4cd04e9c9fb1e7888e6d3f0bc9b2f1f9b2a01be08a0
+Pixel [HEX] hot=0 engine=2 chain=1 ibc=1 regpin=1 deadflags=1 trace=0 cache_mb=64 profile=0 diag_no_barriers=0 host_arm64_features=lse,lrcpc,crc32,dp,crypto mt=0
+QEMU [HEX] hot=0 engine=2 chain=1 ibc=1 regpin=1 deadflags=1 trace=0 cache_mb=64 profile=0 diag_no_barriers=0 host_arm64_features=lse,lrcpc,crc32,dp,crypto,jscvt,sve,sve2,lse2 mt=0
+Native, physical and replay stream SHA-256 fd61ea9ce8ae2f1c923256209d4b9a476e4487dc79e719d43c233c1d835a53b5
+convert 1be1cfa1236f84d14162026e0166164618b0916935c47b136572d49f848b512a
+Pixel [HEX] hot=0 engine=2 chain=1 ibc=1 regpin=1 deadflags=1 trace=0 cache_mb=64 profile=0 diag_no_barriers=0 host_arm64_features=lse,lrcpc,crc32,dp,crypto mt=0
+QEMU [HEX] hot=0 engine=2 chain=1 ibc=1 regpin=1 deadflags=1 trace=0 cache_mb=64 profile=0 diag_no_barriers=0 host_arm64_features=lse,lrcpc,crc32,dp,crypto,jscvt,sve,sve2,lse2 mt=0
+Native, physical and replay stream SHA-256 c538c85412283125da1008c731d2ee0fa3642d6cedfd62f4c7e1e8616cb2a885
+tiny cd49d7dff310b8ac360a87a48b4ce4cca8f09a5c164a8feab73ea362e2d4f06a
+Pixel [HEX] hot=0 engine=2 chain=1 ibc=1 regpin=1 deadflags=1 trace=0 cache_mb=64 profile=0 diag_no_barriers=0 host_arm64_features=lse,lrcpc,crc32,dp,crypto mt=0
+QEMU [HEX] hot=0 engine=2 chain=1 ibc=1 regpin=1 deadflags=1 trace=0 cache_mb=64 profile=0 diag_no_barriers=0 host_arm64_features=lse,lrcpc,crc32,dp,crypto,jscvt,sve,sve2,lse2 mt=0
+Native, physical and replay stream SHA-256 5db25f55f33cb5a93a0491288a56f0775513b2c4a68215bc7ceb4e57b9b90bb7
+range 6989eccdefa30ec0d153e630314788be1e2bbd484c049378281de403a1a3dd80
+Pixel [HEX] hot=0 engine=2 chain=1 ibc=1 regpin=1 deadflags=1 trace=0 cache_mb=64 profile=0 diag_no_barriers=0 host_arm64_features=lse,lrcpc,crc32,dp,crypto mt=0
+QEMU [HEX] hot=0 engine=2 chain=1 ibc=1 regpin=1 deadflags=1 trace=0 cache_mb=64 profile=0 diag_no_barriers=0 host_arm64_features=lse,lrcpc,crc32,dp,crypto,jscvt,sve,sve2,lse2 mt=0
+Native, physical and replay stream SHA-256 cbe1d5a89f4f57541322b54af08978f4073138cbfd45ce0501fdc78041b84266

@@ -3,6 +3,7 @@
 //! Operates directly on the resident guest register file (`V2_GPRS` + `v0..v13`)
 //! with six scratch GPRs (`x6, x7, x9, x10, x11, x12`) and two scratch vectors
 //! (`v14, v15`), avoiding SPELL virtual-register indirection and `[sp]` spills.
+use super::x87::ScalarSource;
 use crate::alu;
 use hex_spell::{
     arm64::{Asm, DMB_LD, DMB_ST, EQ, HI, HS, LO, LT, NE, ZR, encode_logical_imm},
@@ -58,6 +59,7 @@ pub(super) enum EaCache {
 
 #[derive(Clone, Copy)]
 pub(super) struct EmitCtx {
+    pub canonical_cf: bool,
     pub order_memory: bool,
     pub order_stack: bool,
     pub use_lrcpc: bool,
@@ -66,7 +68,6 @@ pub(super) struct EmitCtx {
     pub has_crc32: bool,
     pub has_crypto: bool,
     pub gs_is_x18: bool,
-    pub fast_fp: bool,
     pub img_anchor: u64,
     pub ea: EaCache,
     pub rax_dead: bool,
@@ -513,7 +514,7 @@ pub(super) fn mem_addr(a: &mut Asm, i: &I, access_w: u32, ctx: EmitCtx) -> Addr 
     Addr::Base(EA)
 }
 
-fn add_segment(a: &mut Asm, dst: u32, seg: Reg, ctx: EmitCtx) {
+pub(super) fn add_segment(a: &mut Asm, dst: u32, seg: Reg, ctx: EmitCtx) {
     match seg {
         Reg::GS if ctx.gs_is_x18 => a.add(dst, dst, 18),
         Reg::GS => {
@@ -747,15 +748,30 @@ pub(super) fn emit_flush_lazy(a: &mut Asm) {
     a.patch(skip);
 }
 
-/// Fast CF-only flush for non-faulting register `INC`/`DEC` that immediately overwrites `lazy_op`.
-fn emit_flush_lazy_cf(a: &mut Asm) {
+/// Materialise carry before consuming it or replacing its lazy descriptor.
+fn emit_flush_lazy_cf(a: &mut Asm, overwrite_with_unit: bool) {
     a.ldur(T2, 16, lazy_flags::OP_OFF, 64);
     let skip = a.cbz(T2, 64);
+    // An ordinary pending INC/DEC (16..23) already has canonical CF.
+    // Only bypass the helper when the caller immediately replaces that
+    // descriptor. Compare all high bits to reject carry overrides.
+    const {
+        assert!(lazy_flags::encode(lazy_flags::KIND_INC, 8) == 16);
+        assert!(lazy_flags::encode(lazy_flags::KIND_DEC, 64) == 23);
+    }
+    let preserved = overwrite_with_unit.then(|| {
+        a.shr(T3, T2, 3);
+        a.sub_imm(ZR, T3, 2, false, 64, true);
+        a.branch(EQ)
+    });
     a.stur(30, 16, lazy_flags::LR_TMP_OFF, 64);
     a.ldur(T3, 16, lazy_flags::FN_CF_OFF, 64);
     a.emit(0xd63f0140); // blr x10 (hex_v2_flush_cf)
     a.ldur(30, 16, lazy_flags::LR_TMP_OFF, 64);
     a.patch(skip);
+    if let Some(site) = preserved {
+        a.patch(site);
+    }
 }
 
 pub(super) fn emit_clear_lazy(a: &mut Asm) {
@@ -1677,16 +1693,19 @@ pub(super) fn try_fuse_mov_shift_op(
 /// 2-instruction SIMD fusion:
 /// 1. `MOVD/MOVQ xmm, gpr; PSHUFD $0/$0x44, xmm, xmm` -> single `DUP Vd.4S/2D, Wn/Xn`.
 /// 2. 3-address SSE2 integer/bitwise/unpack: `MOVDQA/MOVAPS/... xmm_d, xmm_s; <op> xmm_d, xmm_m` -> single 3-addr NEON op.
-/// 3. 3-address SSE2 packed & scalar FP (when NaN payload dead or `s == m` for add/mul, and hi-lanes clobber-safe for scalar!).
+/// 3. 3-address SSE2 packed & scalar FP (guarded sums, dead NaN payload or equal add/mul inputs, with disposable upper lanes for scalar operations).
 pub(super) fn try_fuse_simd_pair(
     a: &mut Asm,
     i0: &I,
     i1: &I,
     ctx1: EmitCtx,
     i1_non_faulting: bool,
+    scalar_misses: &mut alloc::vec::Vec<super::x87::ScalarMiss>,
 ) -> bool {
     let m0 = i0.mnemonic();
     let m1 = i1.mnemonic();
+    // Scalar sums and products handle both NaN payloads and subnormals in their fallback.
+    let guarded_binary = matches!(m1, Addss | Addsd | Subss | Subsd | Mulss | Mulsd);
     // Redundant-zero elimination: `xorps/xorpd/pxor xmm_d, xmm_d` before scalar op that writes
     // `s_d`/`d_d` (ARM64 scalar FP write already zeroes upper bits of `q_d`!).
     if matches!(m0, Xorps | Xorpd | Pxor)
@@ -1787,7 +1806,7 @@ pub(super) fn try_fuse_simd_pair(
         } else {
             (ctx1.xmm_hi96_clobber_ok & (1u16 << d_num)) != 0
         };
-        if skip_nan && clobber_ok {
+        if (skip_nan || guarded_binary) && clobber_ok {
             let s = if let Some(v) = xmm_host(s_reg, ctx1.xmm_remap) {
                 v
             } else {
@@ -1804,9 +1823,9 @@ pub(super) fn try_fuse_simd_pair(
             };
             let ty = u32::from(is_f64) << 22;
             match m1 {
-                Addss | Addsd => a.emit(0x1e20_2800 | ty | (m << 16) | (s << 5) | 14),
-                Subss | Subsd => a.emit(0x1e20_3800 | ty | (m << 16) | (s << 5) | 14),
-                Mulss | Mulsd => a.emit(0x1e20_0800 | ty | (m << 16) | (s << 5) | 14),
+                Addss | Addsd | Subss | Subsd | Mulss | Mulsd => {
+                    super::x87::scalar_binary(a, scalar_misses, m1, 14, s, ScalarSource::Vector(m));
+                }
                 Divss | Divsd => a.emit(0x1e20_1800 | ty | (m << 16) | (s << 5) | 14),
                 _ => unreachable!(),
             }
@@ -1968,7 +1987,7 @@ pub(super) fn try_fuse_simd_pair(
             } else {
                 (ctx1.xmm_hi96_clobber_ok & (1u16 << d_num)) != 0
             };
-            if skip_nan && clobber_ok && s_reg.is_xmm() && m_reg.is_xmm() {
+            if (skip_nan || guarded_binary) && clobber_ok && s_reg.is_xmm() && m_reg.is_xmm() {
                 let w = if is_f64 { 64 } else { 32 };
                 let s = if let Some(v) = xmm_host(s_reg, ctx1.xmm_remap) {
                     v
@@ -1986,9 +2005,9 @@ pub(super) fn try_fuse_simd_pair(
                 };
                 let ty = u32::from(is_f64) << 22;
                 match m1 {
-                    Addss | Addsd => a.emit(0x1e20_2800 | ty | (m << 16) | (s << 5) | d),
-                    Subss | Subsd => a.emit(0x1e20_3800 | ty | (m << 16) | (s << 5) | d),
-                    Mulss | Mulsd => a.emit(0x1e20_0800 | ty | (m << 16) | (s << 5) | d),
+                    Addss | Addsd | Subss | Subsd | Mulss | Mulsd => {
+                        super::x87::scalar_binary(a, scalar_misses, m1, d, s, ScalarSource::Vector(m));
+                    }
                     Divss | Divsd => a.emit(0x1e20_1800 | ty | (m << 16) | (s << 5) | d),
                     _ => unreachable!(),
                 }
@@ -2018,7 +2037,7 @@ pub(super) fn try_fuse_simd_pair(
             }
             return true;
         }
-        if skip_nan && matches!(m1, Addss | Subss | Mulss | Divss | Addsd | Subsd | Mulsd | Divsd) {
+        if guarded_binary || skip_nan && matches!(m1, Divss | Divsd) {
             let is_f64 = matches!(m1, Addsd | Subsd | Mulsd | Divsd);
             let clobber_ok = if is_f64 {
                 (ctx1.xmm_hi64_clobber_ok & (1u16 << d_num)) != 0
@@ -2034,12 +2053,14 @@ pub(super) fn try_fuse_simd_pair(
                     14
                 };
                 let addr = mem_addr(a, i1, w, ctx1);
+                if guarded_binary {
+                    emit_load(a, T2, addr, w, is_ordered_mem(i1, ctx1), ctx1);
+                    super::x87::scalar_binary(a, scalar_misses, m1, d, s, ScalarSource::Loaded);
+                    return true;
+                }
                 emit_vload(a, 15, addr, w, is_ordered_mem(i1, ctx1), ctx1);
                 let ty = u32::from(is_f64) << 22;
                 match m1 {
-                    Addss | Addsd => a.emit(0x1e20_2800 | ty | (15 << 16) | (s << 5) | d),
-                    Subss | Subsd => a.emit(0x1e20_3800 | ty | (15 << 16) | (s << 5) | d),
-                    Mulss | Mulsd => a.emit(0x1e20_0800 | ty | (15 << 16) | (s << 5) | d),
                     Divss | Divsd => a.emit(0x1e20_1800 | ty | (15 << 16) | (s << 5) | d),
                     _ => unreachable!(),
                 }
@@ -2655,6 +2676,7 @@ pub(super) fn emit_insn(
     cold_traps: &mut alloc::vec::Vec<(usize, u64)>,
     cold_divs: &mut alloc::vec::Vec<ColdDiv>,
     cold_fp_nans: &mut alloc::vec::Vec<ColdFpNan>,
+    scalar_misses: &mut alloc::vec::Vec<super::x87::ScalarMiss>,
     cold_fp_cmps: &mut alloc::vec::Vec<ColdFpCmpDenorm>,
     cold_fp_cvts: &mut alloc::vec::Vec<ColdFpCvt>,
     cold_fp_daz: &mut alloc::vec::Vec<ColdFpCvtPd2DqDaz>,
@@ -2667,6 +2689,22 @@ pub(super) fn emit_insn(
     match m {
         Nop | Fnop | Wait | Endbr64 | Endbr32 | Prefetchw | Prefetchnta | Prefetcht0 | Prefetcht1
         | Prefetcht2 => Outcome::keep(),
+        Sahf => {
+            // Only OF can survive from a pending arithmetic operation.
+            // Copy SF/ZF/AF/PF/CF together, preserving the other RFLAGS bits.
+            if live_out & iced_x86::RflagsBits::OF != 0 {
+                emit_flush_lazy(a);
+            } else {
+                emit_clear_lazy(a);
+            }
+            a.ldr_uimm(T2, 17, off::RFLAGS, 64);
+            a.imm(T1, 0xd5);
+            a.op(0x8a200000, T2, T2, T1); // bic
+            a.op(0x8a402000, T1, T1, gpr(Reg::RAX)); // and x7,x7,x8,lsr #8
+            a.or(T2, T2, T1);
+            a.str_uimm(T2, 17, off::RFLAGS, 64);
+            Outcome::clobber()
+        }
         Pause => {
             a.emit(0xd503203f);
             Outcome::keep()
@@ -2753,10 +2791,6 @@ pub(super) fn emit_insn(
         Movsb | Movsw | Movsd | Movsq | Stosb | Stosw | Stosd | Stosq if i.is_string_instruction() => {
             emit_string_fast(a, i, ctx)
         }
-        Fld | Fldz | Fld1 | Fst | Fstp | Fadd | Faddp | Fsub | Fsubp | Fsubr | Fsubrp | Fmul
-        | Fmulp | Fdiv | Fdivp | Fdivr | Fdivrp | Fsqrt | Fchs | Fabs | Fxch => {
-            emit_x87_fast(a, i, ctx)
-        }
         _ if i.op0_register().is_xmm() || i.op1_register().is_xmm() => {
             let out = emit_simd_fast(
                 a,
@@ -2765,6 +2799,7 @@ pub(super) fn emit_insn(
                 ctx,
                 cold_traps,
                 cold_fp_nans,
+                scalar_misses,
                 cold_fp_cmps,
                 cold_fp_cvts,
                 cold_fp_daz,
@@ -3237,7 +3272,7 @@ fn emit_update_cf_for_incdec(
         a.str_uimm(T3, 17, off::RFLAGS, 64);
         false
     } else {
-        emit_flush_lazy_cf(a);
+        emit_flush_lazy_cf(a, true);
         true
     }
 }
@@ -3491,6 +3526,17 @@ fn emit_alu(
             && let Ok(imm) = i.try_immediate(1)
         {
             let masked = imm & ((1u64 << w) - 1);
+            // A mask excluding the guest sign bit makes N unconditionally
+            // clear. ANDS can produce both NZCV and the lazy result directly.
+            if masked < (1 << (w - 1))
+                && let Some(enc) = encode_logical_imm(masked, 32)
+            {
+                a.emit(0x72000000 | enc | (l << 5) | if mask == 0 { ZR } else { T3 });
+                if mask != 0 {
+                    emit_store_lazy_logic(a, w, T3);
+                }
+                return Outcome::set(Nzcv::int(false, false, false));
+            }
             if mask == 0
                 && let Some(enc) = encode_logical_imm(masked << sh, 32)
             {
@@ -3684,7 +3730,7 @@ fn emit_alu(
     let mem_src = i.op1_kind() == OpKind::Memory;
     // Inc/Dec preserve CF: update bit 0 inline from cf_known/cur_nzcv, or defer CF-only flush
     // until after memory store so `INC [mem]`/`DEC [mem]` NEVER calls full `hex_v2_flush_flags`!
-    let flush_incdec = mask != 0 && unit && (live_out & F::CF) != 0;
+    let flush_incdec = !ctx.canonical_cf && mask != 0 && unit && (live_out & F::CF) != 0;
     let defer_mem_cf = flush_incdec && mem_dest;
     let mut clobbered_nzcv = false;
     if flush_incdec && !defer_mem_cf {
@@ -4126,7 +4172,7 @@ fn emit_adc_sbb(
         if mem_dest || mem_src {
             emit_flush_lazy(a);
         } else {
-            emit_flush_lazy_cf(a);
+            emit_flush_lazy_cf(a, false);
         }
         a.ldr_uimm(T2, 17, off::RFLAGS, 64);
         a.bit(T2, T2, 0);
@@ -4704,7 +4750,7 @@ fn emit_div(
     Outcome::clobber()
 }
 
-/// Emit out-of-line 128-by-64 restoring division slow path in the cold section.
+/// Emit out-of-line 128-by-64 division in the cold section.
 pub(super) fn emit_cold_div(a: &mut Asm, d: ColdDiv) {
     let rax = V2_GPRS[RAX] as u32;
     let rdx = V2_GPRS[RDX] as u32;
@@ -4736,22 +4782,40 @@ pub(super) fn emit_cold_div(a: &mut Asm, d: ColdDiv) {
     a.ldur(T3, 16, lazy_flags::EXIT_FN_OFF, 64);
     a.emit(0xd61f0140);
     a.patch(ok);
+    // The high half is now smaller than the divisor. Append as many
+    // bits as fit in a native dividend. Each quotient digit fits the
+    // vacated low bits of T1, and the remainder retains the invariant.
+    // T1 holds the unconsumed dividend followed by the quotient so far.
+    let mut finishes = [0; 2];
+    for (finish, bits) in finishes.iter_mut().zip([32, 16]) {
+        a.shr(T3, T0, 64 - bits);
+        let wide = a.cbnz(T3, 64);
+        for _ in 0..(64 / bits) {
+            a.op(0x93c00000 | (64 - bits) << 10, T3, T2, T1); // extr T3,T2,T1,#(64-bits)
+            a.udiv_w(T4, T3, T0, 64);
+            a.msub_w(T2, T4, T0, T3, 64);
+            a.op(0x8b000000 | bits << 10, T1, T4, T1); // add T1,T4,T1,lsl #bits
+        }
+        *finish = a.b_uncond();
+        a.patch(wide);
+    }
+    // A full-width remainder needs a 65th bit. Shift the input through
+    // carry. When ADCS carries, force HS in CCMP, since the 65-bit
+    // dividend then exceeds any u64 divisor. The wrapped subtraction
+    // gives the exact remainder in either case where HS holds.
     a.imm(T3, 64);
     let loop_hd = a.pos();
-    a.lsr_imm(T4, T2, 63, 64);
-    a.lsl_imm(T2, T2, 1, 64);
-    a.cmp(T1, ZR);
-    a.op(0x9a800400 | (LT ^ 1) << 12, T2, T2, T2);
-    a.lsl_imm(T1, T1, 1, 64);
-    a.cmp(T2, T0);
-    let do_sub = a.branch(HS);
-    let skip_sub = a.cbz(T4, 64);
-    a.patch(do_sub);
-    a.sub(T2, T2, T0);
-    a.emit(0xb2400000 | (T1 << 5) | T1);
-    a.patch(skip_sub);
+    a.op(0xab000000, T1, T1, T1); // adds
+    a.op(0xba000000, T2, T2, T2); // adcs
+    a.sub(T4, T2, T0);
+    a.emit(0xfa400002 | (T0 << 16) | (LO << 12) | (T2 << 5)); // ccmp T2,T0,#2,lo
+    a.select(T2, T4, T2, HS);
+    a.op(0x9a000000, T1, T1, ZR); // adc
     a.sub_imm(T3, T3, 1, false, 64, true);
     a.back(NE, loop_hd);
+    for finish in finishes {
+        a.patch(finish);
+    }
     if d.signed {
         a.imm(T4, i64::MAX as u64);
         a.bit(T3, EA, 0);
@@ -5045,6 +5109,7 @@ fn emit_simd_fast(
     ctx: EmitCtx,
     cold_traps: &mut alloc::vec::Vec<(usize, u64)>,
     cold_fp_nans: &mut alloc::vec::Vec<ColdFpNan>,
+    scalar_misses: &mut alloc::vec::Vec<super::x87::ScalarMiss>,
     cold_fp_cmps: &mut alloc::vec::Vec<ColdFpCmpDenorm>,
     cold_fp_cvts: &mut alloc::vec::Vec<ColdFpCvt>,
     cold_fp_daz: &mut alloc::vec::Vec<ColdFpCvtPd2DqDaz>,
@@ -5732,11 +5797,20 @@ fn emit_simd_fast(
             let is_f64 = matches!(m, Addsd | Subsd | Mulsd | Divsd | Sqrtsd);
             let w = if is_f64 { 64 } else { 32 };
             let ws = if i.op1_kind() == OpKind::Register { 128 } else { w };
-            let Some(s) = load_xmm(a, i, 1, ws, 15, ctx) else {
+            let memory_binary = matches!(m, Addss | Addsd | Subss | Subsd | Mulss | Mulsd)
+                && i.op1_kind() == OpKind::Memory;
+            let s = if memory_binary {
+                let addr = mem_addr(a, i, w, ctx);
+                emit_load(a, T2, addr, w, is_ordered_mem(i, ctx), ctx);
+                15
+            } else if let Some(s) = load_xmm(a, i, 1, ws, 15, ctx) {
+                s
+            } else {
                 return Outcome::UNHANDLED;
             };
             let is_sqrt = matches!(m, Sqrtss | Sqrtsd);
-            let skip_nan = ctx.spec_fp
+            let skip_nan = matches!(m, Addss | Addsd | Subss | Subsd | Mulss | Mulsd)
+                || ctx.spec_fp
                 || (ctx.nan_payload_live & (1u16 << dst_num)) == 0
                 || (matches!(m, Addss | Mulss | Addsd | Mulsd)
                     && i.op1_kind() == OpKind::Register
@@ -5761,9 +5835,10 @@ fn emit_simd_fast(
                 14
             };
             match m {
-                Addss | Addsd => a.emit(0x1e20_2800 | ty | (s << 16) | (d << 5) | out_v),
-                Subss | Subsd => a.emit(0x1e20_3800 | ty | (s << 16) | (d << 5) | out_v),
-                Mulss | Mulsd => a.emit(0x1e20_0800 | ty | (s << 16) | (d << 5) | out_v),
+                Addss | Addsd | Subss | Subsd | Mulss | Mulsd => {
+                    let src = if memory_binary { ScalarSource::Loaded } else { ScalarSource::Vector(s) };
+                    super::x87::scalar_binary(a, scalar_misses, m, out_v, d, src);
+                }
                 Divss | Divsd => a.emit(0x1e20_1800 | ty | (s << 16) | (d << 5) | out_v),
                 Sqrtss | Sqrtsd => a.emit(0x1e21_c000 | ty | (s << 5) | out_v),
                 _ => unreachable!(),
@@ -6454,7 +6529,7 @@ fn emit_btx(a: &mut Asm, i: &I, w: u32, mask: u32, need_nzcv: bool) -> Outcome {
     Outcome::UNHANDLED
 }
 
-fn addr_to_reg(a: &mut Asm, addr: Addr) -> u32 {
+pub(super) fn addr_to_reg(a: &mut Asm, addr: Addr) -> u32 {
     match addr {
         Addr::Base(b) => b,
         Addr::UImm12 { base, off: 0 } | Addr::SImm9 { base, simm9: 0 } => base,
@@ -6722,548 +6797,4 @@ fn emit_xchg_reg(a: &mut Asm, i: &I, w: u32) -> Outcome {
         a.op(0x2a000000, d1, ZR, T0);
     }
     Outcome::keep()
-}
-
-fn x87_st_idx(r: Reg) -> Option<u32> {
-    match r {
-        Reg::ST0 => Some(0),
-        Reg::ST1 => Some(1),
-        Reg::ST2 => Some(2),
-        Reg::ST3 => Some(3),
-        Reg::ST4 => Some(4),
-        Reg::ST5 => Some(5),
-        Reg::ST6 => Some(6),
-        Reg::ST7 => Some(7),
-        _ => None,
-    }
-}
-
-fn x87_get_top(a: &mut Asm, dst: u32) {
-    a.ldr_uimm(dst, 17, off::FPU_SW, 16);
-    a.bits(dst, dst, 11, 3);
-}
-
-fn x87_set_top(a: &mut Asm, top: u32, tmp: u32) {
-    a.ldr_uimm(tmp, 17, off::FPU_SW, 16);
-    a.insert(tmp, top, 11, 3);
-    a.str_uimm(tmp, 17, off::FPU_SW, 16);
-}
-
-fn x87_set_tag(a: &mut Asm, slot: u32, tag: u64) {
-    a.lsl_imm(T1, slot, 1, 32);
-    a.ldr_uimm(T2, 17, off::FPU_TW, 16);
-    a.imm(T3, 3);
-    a.op(0x1ac0_2000, T3, T3, T1);
-    a.op(0x0a20_0000, T2, T2, T3);
-    if tag != 0 {
-        a.imm(T3, tag);
-        a.op(0x1ac0_2000, T3, T3, T1);
-        a.op(0x2a00_0000, T2, T2, T3);
-    }
-    a.str_uimm(T2, 17, off::FPU_TW, 16);
-}
-
-fn x87_slot_addr(a: &mut Asm, top: u32, idx: u32, out: u32) {
-    a.add_imm(out, 17, off::X87_ST as u32, false, 64, false);
-    if idx == 0 {
-        a.op(0x8b00_0c00, out, out, top);
-    } else {
-        a.add_imm(T1, top, idx, false, 32, false);
-        a.bits(T1, T1, 0, 3);
-        a.op(0x8b00_0c00, out, out, T1);
-    }
-}
-
-/// Execute an x87 FP op without MRS/MSR when `fpu_cw[11:10] == mxcsr[14:13]`.
-/// Preserves `T0` and `NZCV`.
-fn emit_x87_fp_op(a: &mut Asm, fop_word: u32) {
-    a.ldr_uimm(T2, 17, off::FPU_CW, 16);
-    a.bits(T2, T2, 10, 2);
-    a.ldr_uimm(T3, 17, off::MXCSR, 32);
-    a.emit(0x4a40_352a); // eor w10, w9, w10, lsr #13
-    a.bits(T3, T3, 0, 2);
-    let slow = a.cbnz(T3, 32);
-    a.emit(fop_word);
-    let done = a.b_uncond();
-    a.patch(slow);
-    a.emit(0xd53b440a); // mrs x10, fpcr
-    a.mov(T1, T3);
-    a.bit(EA, T2, 0);
-    a.insert(T1, EA, 23, 1);
-    a.bit(EA, T2, 1);
-    a.insert(T1, EA, 22, 1);
-    a.emit(0xd51b4407); // msr fpcr, x7
-    a.emit(fop_word);
-    a.emit(0xd51b440a); // msr fpcr, x10
-    a.patch(done);
-}
-
-fn emit_x87_fast(a: &mut Asm, i: &I, ctx: EmitCtx) -> Outcome {
-    let m = i.mnemonic();
-    match m {
-        Fld => {
-            if i.op0_kind() == OpKind::Memory {
-                let sz = i.memory_size().size();
-                if sz != 4 && sz != 8 {
-                    return Outcome::UNHANDLED;
-                }
-                let addr = mem_addr(a, i, (sz * 8) as u32, ctx);
-                emit_vload(a, 14, addr, (sz * 8) as u32, is_ordered_mem(i, ctx), ctx);
-                if sz == 4 {
-                    a.emit(0x1e22_c000 | (14 << 5) | 14);
-                }
-                x87_get_top(a, T0);
-            } else if let Some(st_i) = x87_st_idx(i.op0_register()) {
-                x87_get_top(a, T0);
-                x87_slot_addr(a, T0, st_i, EA);
-                a.vldr_uimm(14, EA, 0, 64);
-            } else {
-                return Outcome::UNHANDLED;
-            }
-            a.sub_imm(T0, T0, 1, false, 32, false);
-            a.bits(T0, T0, 0, 3);
-            x87_set_top(a, T0, T1);
-            x87_set_tag(a, T0, 0);
-            x87_slot_addr(a, T0, 0, EA);
-            a.vstr_uimm(14, EA, 0, 64);
-            Outcome::keep()
-        }
-        Fldz | Fld1 => {
-            let bits = if m == Fldz { 0.0f64.to_bits() } else { 1.0f64.to_bits() };
-            a.imm(T1, bits);
-            a.emit(0x9e67_0000 | (T1 << 5) | 14);
-            x87_get_top(a, T0);
-            a.sub_imm(T0, T0, 1, false, 32, false);
-            a.bits(T0, T0, 0, 3);
-            x87_set_top(a, T0, T1);
-            x87_set_tag(a, T0, 0);
-            x87_slot_addr(a, T0, 0, EA);
-            a.vstr_uimm(14, EA, 0, 64);
-            Outcome::keep()
-        }
-        Fst | Fstp => {
-            let is_mem = i.op0_kind() == OpKind::Memory;
-            let mem_sz = if is_mem { i.memory_size().size() } else { 0 };
-            if is_mem && mem_sz != 4 && mem_sz != 8 {
-                return Outcome::UNHANDLED;
-            }
-            let dst_reg_idx = if !is_mem {
-                let Some(idx) = x87_st_idx(i.op0_register()) else {
-                    return Outcome::UNHANDLED;
-                };
-                idx
-            } else {
-                0
-            };
-            x87_get_top(a, T0);
-            x87_slot_addr(a, T0, 0, EA);
-            a.vldr_uimm(14, EA, 0, 64);
-            if is_mem {
-                if mem_sz == 4 {
-                    emit_x87_fp_op(a, 0x1e62_4000 | (14 << 5) | 14);
-                }
-                let addr = mem_addr(a, i, (mem_sz * 8) as u32, ctx);
-                emit_vstore(a, 14, addr, (mem_sz * 8) as u32, is_ordered_mem(i, ctx), ctx);
-            } else {
-                x87_slot_addr(a, T0, dst_reg_idx, EA);
-                a.vstr_uimm(14, EA, 0, 64);
-            }
-            if m == Fstp {
-                x87_set_tag(a, T0, 3);
-                a.add_imm(T0, T0, 1, false, 32, false);
-                a.bits(T0, T0, 0, 3);
-                x87_set_top(a, T0, T1);
-            }
-            Outcome::keep()
-        }
-        Fxch => {
-            let st_i = if i.op_count() == 0 {
-                1
-            } else if i.op_count() >= 2 {
-                let Some(idx) = x87_st_idx(i.op1_register()) else {
-                    return Outcome::UNHANDLED;
-                };
-                idx
-            } else {
-                let Some(idx) = x87_st_idx(i.op0_register()) else {
-                    return Outcome::UNHANDLED;
-                };
-                idx
-            };
-            if st_i != 0 {
-                x87_get_top(a, T0);
-                x87_slot_addr(a, T0, 0, T2);
-                x87_slot_addr(a, T0, st_i, EA);
-                a.vldr_uimm(14, T2, 0, 64);
-                a.vldr_uimm(15, EA, 0, 64);
-                a.vstr_uimm(15, T2, 0, 64);
-                a.vstr_uimm(14, EA, 0, 64);
-            }
-            Outcome::keep()
-        }
-        Fchs | Fabs | Fsqrt => {
-            x87_get_top(a, T0);
-            x87_slot_addr(a, T0, 0, EA);
-            a.vldr_uimm(14, EA, 0, 64);
-            match m {
-                Fchs => a.emit(0x1e61_4000 | (14 << 5) | 14),
-                Fabs => a.emit(0x1e60_c000 | (14 << 5) | 14),
-                Fsqrt => {
-                    emit_x87_fp_op(a, 0x1e61_c000 | (14 << 5) | 14);
-                    x87_slot_addr(a, T0, 0, EA);
-                }
-                _ => unreachable!(),
-            }
-            a.vstr_uimm(14, EA, 0, 64);
-            Outcome::keep()
-        }
-        Fadd | Faddp | Fsub | Fsubp | Fsubr | Fsubrp | Fmul | Fmulp | Fdiv | Fdivp | Fdivr
-        | Fdivrp => {
-            let pop = matches!(m, Faddp | Fsubp | Fsubrp | Fmulp | Fdivp | Fdivrp);
-            let is_rev = matches!(m, Fsubr | Fsubrp | Fdivr | Fdivrp);
-            let load_mem = i.op0_kind() == OpKind::Memory;
-            let dst_st = if load_mem {
-                let sz = i.memory_size().size();
-                if sz != 4 && sz != 8 {
-                    return Outcome::UNHANDLED;
-                }
-                0
-            } else if i.op_count() == 0 {
-                1
-            } else {
-                let Some(idx) = x87_st_idx(i.op0_register()) else {
-                    return Outcome::UNHANDLED;
-                };
-                idx
-            };
-            let src_st = if load_mem {
-                0
-            } else if i.op_count() >= 2 {
-                let Some(idx) = x87_st_idx(i.op1_register()) else {
-                    return Outcome::UNHANDLED;
-                };
-                idx
-            } else {
-                0
-            };
-            if load_mem {
-                let sz = i.memory_size().size();
-                let addr = mem_addr(a, i, (sz * 8) as u32, ctx);
-                emit_vload(a, 15, addr, (sz * 8) as u32, is_ordered_mem(i, ctx), ctx);
-                if sz == 4 {
-                    a.emit(0x1e22_c000 | (15 << 5) | 15);
-                }
-                x87_get_top(a, T0);
-                x87_slot_addr(a, T0, 0, EA);
-                a.vldr_uimm(14, EA, 0, 64);
-            } else {
-                x87_get_top(a, T0);
-                x87_slot_addr(a, T0, dst_st, EA);
-                a.vldr_uimm(14, EA, 0, 64);
-                x87_slot_addr(a, T0, src_st, EA);
-                a.vldr_uimm(15, EA, 0, 64);
-            }
-            let (rn, rm) = if is_rev { (15u32, 14u32) } else { (14u32, 15u32) };
-            let opc = match m {
-                Fadd | Faddp => 0x1e60_2800u32,
-                Fsub | Fsubp | Fsubr | Fsubrp => 0x1e60_3800,
-                Fmul | Fmulp => 0x1e60_0800,
-                Fdiv | Fdivp | Fdivr | Fdivrp => 0x1e60_1800,
-                _ => unreachable!(),
-            };
-            emit_x87_fp_op(a, opc | (rm << 16) | (rn << 5) | 14);
-            x87_slot_addr(a, T0, dst_st, EA);
-            a.vstr_uimm(14, EA, 0, 64);
-            if pop {
-                x87_set_tag(a, T0, 3);
-                a.add_imm(T0, T0, 1, false, 32, false);
-                a.bits(T0, T0, 0, 3);
-                x87_set_top(a, T0, T1);
-            }
-            Outcome::keep()
-        }
-        _ => Outcome::UNHANDLED,
-    }
-}
-
-pub(super) fn try_fuse_x87_chain(
-    a: &mut Asm,
-    insns: &[I],
-    k: usize,
-    fall_idx: &[Option<usize>],
-    can_fuse: impl Fn(usize) -> bool,
-    ctx: EmitCtx,
-) -> usize {
-    if !ctx.fast_fp {
-        return 0;
-    }
-    let mut stack = [0u32; 2];
-    let mut depth: usize = 0;
-    let mut needs_rm = false;
-    let mut saw_fp = false;
-    let mut end_step: Option<usize> = None;
-    let mut lead_loads: usize = 0;
-
-    let alloc_reg = |st: &[u32; 2], d: usize| -> u32 {
-        if d == 0 {
-            14
-        } else if st[0] == 14 {
-            15
-        } else {
-            14
-        }
-    };
-
-    for step in 0..16 {
-        let idx = k + step;
-        if idx >= insns.len() {
-            break;
-        }
-        if step > 0 && (fall_idx[idx - 1] != Some(idx) || !can_fuse(idx)) {
-            break;
-        }
-        let i = &insns[idx];
-        let m = i.mnemonic();
-        match m {
-            Fld => {
-                if depth >= 2 {
-                    break;
-                }
-                if i.op0_kind() == OpKind::Memory {
-                    let sz = i.memory_size().size();
-                    if saw_fp || (sz != 4 && sz != 8) {
-                        break;
-                    }
-                    lead_loads += 1;
-                } else if let Some(st_i) = x87_st_idx(i.op0_register()) {
-                    if (st_i as usize) >= depth {
-                        break;
-                    }
-                    saw_fp = true;
-                } else {
-                    break;
-                }
-                stack[depth] = alloc_reg(&stack, depth);
-                depth += 1;
-            }
-            Fldz | Fld1 => {
-                if depth >= 2 {
-                    break;
-                }
-                stack[depth] = alloc_reg(&stack, depth);
-                depth += 1;
-                saw_fp = true;
-            }
-            Fchs | Fabs | Fsqrt => {
-                if depth == 0 {
-                    break;
-                }
-                if m == Fsqrt {
-                    needs_rm = true;
-                }
-                saw_fp = true;
-            }
-            Fxch => {
-                let st_i = if i.op_count() == 0 {
-                    1
-                } else if i.op_count() >= 2 {
-                    let Some(idx) = x87_st_idx(i.op1_register()) else {
-                        break;
-                    };
-                    idx
-                } else {
-                    let Some(idx) = x87_st_idx(i.op0_register()) else {
-                        break;
-                    };
-                    idx
-                };
-                if st_i > 1 || (st_i == 1 && depth < 2) {
-                    break;
-                }
-                if st_i == 1 {
-                    stack.swap(0, 1);
-                }
-                saw_fp = true;
-            }
-            Fadd | Faddp | Fsub | Fsubp | Fsubr | Fsubrp | Fmul | Fmulp | Fdiv | Fdivp | Fdivr
-            | Fdivrp => {
-                if i.op0_kind() == OpKind::Memory {
-                    break;
-                }
-                let pop = matches!(m, Faddp | Fsubp | Fsubrp | Fmulp | Fdivp | Fdivrp);
-                let dst_st = if i.op_count() == 0 {
-                    1
-                } else {
-                    let Some(idx) = x87_st_idx(i.op0_register()) else {
-                        break;
-                    };
-                    idx
-                };
-                let src_st = if i.op_count() >= 2 {
-                    let Some(idx) = x87_st_idx(i.op1_register()) else {
-                        break;
-                    };
-                    idx
-                } else {
-                    0
-                };
-                if (dst_st as usize) >= depth || (src_st as usize) >= depth {
-                    break;
-                }
-                if pop && (depth < 2 || dst_st != 1 || src_st != 0) {
-                    break;
-                }
-                needs_rm = true;
-                saw_fp = true;
-                if pop {
-                    depth -= 1;
-                }
-            }
-            Fstp => {
-                if i.op0_kind() != OpKind::Memory || depth != 1 {
-                    break;
-                }
-                let sz = i.memory_size().size();
-                if sz != 4 && sz != 8 {
-                    break;
-                }
-                if sz == 4 {
-                    needs_rm = true;
-                }
-                if step >= 1 {
-                    end_step = Some(step + 1);
-                }
-                break;
-            }
-            _ => break,
-        }
-    }
-    let Some(consumed) = end_step else {
-        return 0;
-    };
-
-    stack = [0u32; 2];
-    depth = 0;
-    let mut rm_active = false;
-
-    for step in 0..consumed {
-        let i = &insns[k + step];
-        let m = i.mnemonic();
-        if step == lead_loads && needs_rm && !rm_active {
-            a.ldr_uimm(T2, 17, off::FPU_CW, 16);
-            a.bits(T2, T2, 10, 2);
-            a.ldr_uimm(T3, 17, off::MXCSR, 32);
-            a.emit(0x4a40_352a); // eor w10, w9, w10, lsr #13
-            a.bits(T3, T3, 0, 2);
-            let skip_set = a.cbz(T3, 32);
-            a.emit(0xd53b_4400 | T0); // mrs x6, fpcr
-            a.mov(T1, T0);
-            a.insert(T1, T2, 22, 2);
-            a.emit(0xd51b_4400 | T1); // msr fpcr, x7
-            a.patch(skip_set);
-            rm_active = true;
-        }
-        match m {
-            Fld => {
-                let reg = alloc_reg(&stack, depth);
-                if i.op0_kind() == OpKind::Memory {
-                    let sz = i.memory_size().size();
-                    let addr = mem_addr(a, i, (sz * 8) as u32, EmitCtx { ea: EaCache::None, ..ctx });
-                    emit_vload(a, reg, addr, (sz * 8) as u32, is_ordered_mem(i, ctx), ctx);
-                    if sz == 4 {
-                        a.emit(0x1e22_c000 | (reg << 5) | reg);
-                    }
-                } else {
-                    let st_i = x87_st_idx(i.op0_register()).unwrap() as usize;
-                    let src = stack[depth - 1 - st_i];
-                    a.emit(0x1e60_4000 | (src << 5) | reg);
-                }
-                stack[depth] = reg;
-                depth += 1;
-            }
-            Fldz | Fld1 => {
-                let reg = alloc_reg(&stack, depth);
-                if m == Fldz {
-                    a.emit(0x9e67_03e0 | reg);
-                } else {
-                    a.emit(0x1e6e_1000 | reg);
-                }
-                stack[depth] = reg;
-                depth += 1;
-            }
-            Fchs | Fabs | Fsqrt => {
-                let top = stack[depth - 1];
-                let opc = match m {
-                    Fchs => 0x1e61_4000,
-                    Fabs => 0x1e60_c000,
-                    Fsqrt => 0x1e61_c000,
-                    _ => unreachable!(),
-                };
-                a.emit(opc | (top << 5) | top);
-            }
-            Fxch => {
-                let st_i = if i.op_count() == 0 {
-                    1
-                } else if i.op_count() >= 2 {
-                    x87_st_idx(i.op1_register()).unwrap()
-                } else {
-                    x87_st_idx(i.op0_register()).unwrap()
-                };
-                if st_i == 1 {
-                    stack.swap(0, 1);
-                }
-            }
-            Fadd | Faddp | Fsub | Fsubp | Fsubr | Fsubrp | Fmul | Fmulp | Fdiv | Fdivp | Fdivr
-            | Fdivrp => {
-                let pop = matches!(m, Faddp | Fsubp | Fsubrp | Fmulp | Fdivp | Fdivrp);
-                let is_rev = matches!(m, Fsubr | Fsubrp | Fdivr | Fdivrp);
-                let dst_st = if i.op_count() == 0 {
-                    1
-                } else {
-                    x87_st_idx(i.op0_register()).unwrap()
-                } as usize;
-                let src_st = if i.op_count() >= 2 {
-                    x87_st_idx(i.op1_register()).unwrap()
-                } else {
-                    0
-                } as usize;
-                let d_reg = stack[depth - 1 - dst_st];
-                let s_reg = stack[depth - 1 - src_st];
-                let (rn, rm) = if is_rev { (s_reg, d_reg) } else { (d_reg, s_reg) };
-                let opc = match m {
-                    Fadd | Faddp => 0x1e60_2800u32,
-                    Fsub | Fsubp | Fsubr | Fsubrp => 0x1e60_3800,
-                    Fmul | Fmulp => 0x1e60_0800,
-                    Fdiv | Fdivp | Fdivr | Fdivrp => 0x1e60_1800,
-                    _ => unreachable!(),
-                };
-                a.emit(opc | (rm << 16) | (rn << 5) | d_reg);
-                if pop {
-                    depth -= 1;
-                }
-            }
-            Fstp => {
-                let sz = i.memory_size().size();
-                let top = stack[0];
-                if sz == 4 {
-                    a.emit(0x1e62_4000 | (top << 5) | top);
-                }
-                if rm_active {
-                    let skip_restore = a.cbz(T3, 32);
-                    a.emit(0xd51b_4400 | T0);
-                    a.patch(skip_restore);
-                    rm_active = false;
-                }
-                let addr = mem_addr(a, i, (sz * 8) as u32, EmitCtx { ea: EaCache::None, ..ctx });
-                emit_vstore(a, top, addr, (sz * 8) as u32, is_ordered_mem(i, ctx), ctx);
-            }
-            _ => unreachable!(),
-        }
-    }
-    if rm_active {
-        let skip_restore = a.cbz(T3, 32);
-        a.emit(0xd51b_4400 | T0);
-        a.patch(skip_restore);
-    }
-    consumed
 }

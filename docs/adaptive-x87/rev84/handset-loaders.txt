@@ -1,0 +1,6 @@
+0144:trace:loaddll:build_module Loaded L"C:\\windows\\system32\\hf6e2-c.dll" at 00000019634D0000: native
+013c:trace:loaddll:build_module Loaded L"C:\\windows\\system32\\hfa7a-c.dll" at 0000001BB6250000: native
+0144:trace:loaddll:build_module Loaded L"C:\\windows\\system32\\hfc1c-c.dll" at 0000000636690000: native
+0140:trace:loaddll:build_module Loaded L"C:\\windows\\system32\\hfe8d-c.dll" at 000000057B340000: native
+0144:trace:loaddll:build_module Loaded L"C:\\windows\\system32\\h0050-c.dll" at 0000001437F30000: native
+0140:trace:loaddll:build_module Loaded L"C:\\windows\\system32\\h0249-c.dll" at 0000001E9BC00000: native

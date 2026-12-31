@@ -1,0 +1,8 @@
+[HEX] hot=0 engine=2 chain=1 ibc=1 regpin=1 deadflags=1 trace=1 cache_mb=64 profile=0 diag_no_barriers=0 host_arm64_features=crc32,crypto mt=0
+c1139d8c6c341ed7a4580e019db1e8d87ebfe4bffb4e2cffd6c4654baa064774  stream-cortex-a53-1.txt
+[HEX] hot=0 engine=2 chain=1 ibc=1 regpin=1 deadflags=1 trace=0 cache_mb=64 profile=0 diag_no_barriers=0 host_arm64_features=crc32,crypto mt=0
+c1139d8c6c341ed7a4580e019db1e8d87ebfe4bffb4e2cffd6c4654baa064774  stream-cortex-a53-0.txt
+9c5e477d6bf85b087c11d151982d3e358cfb5d881ed949d9899d1eaf3f93cb19  stream-native
+c1139d8c6c341ed7a4580e019db1e8d87ebfe4bffb4e2cffd6c4654baa064774  stream-native.txt
+97185bc6b3ba96857349b8174971d4c02030f9a2133804d73a5c6dc0147580ea  stream.exe
+b8d59d5f93a7d29f5582a18b7e222bf44ae9a293f309ac28f77cda63352d9d71  candidate.dll

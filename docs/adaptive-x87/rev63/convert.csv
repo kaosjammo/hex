@@ -1,0 +1,13 @@
+instruction,source,records,pending,invalid,inexact,access,fault_diff,x87_diff,xmm_diff,mxcsr_diff
+CVTPI2PS,register,16608,64,0,28,0,0,0,0,0
+CVTPI2PS,memory,16608,0,0,28,64,0,0,0,0
+CVTPI2PD,register,16608,64,0,0,0,0,0,0,0
+CVTPI2PD,memory,16608,0,0,0,64,0,0,0,0
+CVTPS2PI,register,16608,64,20,54,0,0,0,0,0
+CVTPS2PI,memory,16608,64,20,54,32,0,0,0,0
+CVTTPS2PI,register,16608,64,20,54,0,0,0,0,0
+CVTTPS2PI,memory,16608,64,20,54,32,0,0,0,0
+CVTPD2PI,register,16608,64,20,54,0,0,0,0,0
+CVTPD2PI,memory,16608,64,20,54,64,0,0,0,0
+CVTTPD2PI,register,16608,64,16,56,0,0,0,0,0
+CVTTPD2PI,memory,16608,64,16,56,64,0,0,0,0

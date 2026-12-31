@@ -1,0 +1,33 @@
+control 25c382c4a85f732b22ea3352bc14305108b05e3148e4abc3363ef9e95f79444e
+Pixel [HEX] hot=0 engine=2 chain=1 ibc=1 regpin=1 deadflags=1 trace=0 cache_mb=64 profile=0 diag_no_barriers=0 host_arm64_features=lse,lrcpc,crc32,dp,crypto mt=0
+QEMU [HEX] hot=0 engine=2 chain=1 ibc=1 regpin=1 deadflags=1 trace=0 cache_mb=64 profile=0 diag_no_barriers=0 host_arm64_features=lse,lrcpc,crc32,dp,crypto,jscvt,sve,sve2,lse2 mt=0
+Native, physical and replay stream SHA-256 2a2c815d6cfbdaca112318133631f3b518bd5591b1392420ad5ec9d632f7498f
+edit 9e56d7fa7441c558a7d245834f6dfc84219aa2b683e44908f6199ee1b0fbf6a1
+Pixel [HEX] hot=0 engine=2 chain=1 ibc=1 regpin=1 deadflags=1 trace=0 cache_mb=64 profile=0 diag_no_barriers=0 host_arm64_features=lse,lrcpc,crc32,dp,crypto mt=0
+Pixel 14112 faults
+QEMU [HEX] hot=0 engine=2 chain=1 ibc=1 regpin=1 deadflags=1 trace=0 cache_mb=64 profile=0 diag_no_barriers=0 host_arm64_features=lse,lrcpc,crc32,dp,crypto,jscvt,sve,sve2,lse2 mt=0
+QEMU 14112 faults
+Native, physical and replay stream SHA-256 92a9ddc7d6b82c0524bf9e71034ef05271a6e3577ba2a00535c2b3c138e66c7d
+mmx 789e9668efcc15a182c1f91c7559c18daad8faa5cedb72da8b098ab663968d56
+Pixel [HEX] hot=0 engine=2 chain=1 ibc=1 regpin=1 deadflags=1 trace=0 cache_mb=64 profile=0 diag_no_barriers=0 host_arm64_features=lse,lrcpc,crc32,dp,crypto mt=0
+QEMU [HEX] hot=0 engine=2 chain=1 ibc=1 regpin=1 deadflags=1 trace=0 cache_mb=64 profile=0 diag_no_barriers=0 host_arm64_features=lse,lrcpc,crc32,dp,crypto,jscvt,sve,sve2,lse2 mt=0
+Native, physical and replay stream SHA-256 fd61ea9ce8ae2f1c923256209d4b9a476e4487dc79e719d43c233c1d835a53b5
+Additional Wine comparison using the same control.exe in all configurations
+7fdab365ac6eb45f1cff163a6d7372f717a974a8d60b30145195e9dad743a45d control.exe
+Previous build 0a5442d7e37970d8fdf2d205a40099e5d1bf65edb02cdce8933b835109d5a8c5
+before-control
+0094:trace:loaddll:build_module Loaded L"C:\\windows\\system32\\hex.dll" at 00006F232D240000: native
+[HEX] hot=0 engine=2 chain=1 ibc=1 regpin=1 deadflags=1 trace=0 cache_mb=64 profile=0 diag_no_barriers=0 host_arm64_features=lse,lrcpc,crc32,dp,crypto,jscvt,sve,sve2,lse2 mt=0
+[HEX] unimplemented rip=0x7ff6e5351401 bytes=[48, 0f, ae, 85, a0, 01, 00, 00]
+test-control
+0094:trace:loaddll:build_module Loaded L"C:\\windows\\system32\\hex.dll" at 00006FD03CDB0000: native
+[HEX] hot=0 engine=2 chain=1 ibc=1 regpin=1 deadflags=1 trace=0 cache_mb=64 profile=0 diag_no_barriers=0 host_arm64_features=lse,lrcpc,crc32,dp,crypto,jscvt,sve,sve2,lse2 mt=0
+2a2c815d6cfbdaca112318133631f3b518bd5591b1392420ad5ec9d632f7498f output
+test-all-off
+00b4:trace:loaddll:build_module Loaded L"C:\\windows\\system32\\hex.dll" at 00006FD03CDB0000: native
+[HEX] hot=0 engine=2 chain=0 ibc=0 regpin=1 deadflags=0 trace=0 cache_mb=64 profile=0 diag_no_barriers=0 host_arm64_features=lse,lrcpc,crc32,dp,crypto,jscvt,sve,sve2,lse2 mt=0
+2a2c815d6cfbdaca112318133631f3b518bd5591b1392420ad5ec9d632f7498f output
+Working tree revision 54 with new decoder regression test
+assertion `left == right` failed: [d9, d8] Fstpnce_sti
+Revision 55 fbd38c13e44bb603aa74a1ee4db6781cdbbc66d8548824d34d8ecf5da06418dc
+test v2::x87::tests::single_block_escape_opcodes ... ok

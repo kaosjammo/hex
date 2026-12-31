@@ -1,0 +1,9 @@
+kernel,n_per_engine,reduced_ms,candidate_ms,reduced_over_candidate,reduced_matches_native
+multiply53,20,0.74565,0.67760,1.100,no
+memoryAdd53,20,1.38740,0.97395,1.425,yes
+memorySub53,20,1.40480,0.94745,1.483,yes
+memoryDiv53,20,1.87525,1.57505,1.191,no
+root53,20,1.00285,0.70440,1.424,no
+liveAdd64,20,0.40050,0.29390,1.363,no
+changing53,20,0.74730,0.54275,1.377,yes
+switchPC,20,0.74950,0.48415,1.548,no

@@ -1,0 +1,17 @@
+instruction,ftz,power_crossed,records,rev60_status_diff,rev60_data_diff,first_biased_exponent,last_biased_exponent,rev61_status_diff,rev61_data_diff
+ADDSS,0,0,2048,0,0,,,0,0
+ADDSS,0,1,2048,0,0,,,0,0
+ADDSS,1,0,2048,704,0,2,23,0,0
+ADDSS,1,1,2048,704,0,3,24,0,0
+SUBSS,0,0,2048,0,0,,,0,0
+SUBSS,0,1,2048,0,0,,,0,0
+SUBSS,1,0,2048,704,0,2,23,0,0
+SUBSS,1,1,2048,704,0,3,24,0,0
+ADDSD,0,0,2048,0,0,,,0,0
+ADDSD,0,1,2048,0,0,,,0,0
+ADDSD,1,0,2048,1632,0,2,52,0,0
+ADDSD,1,1,2048,1632,0,3,53,0,0
+SUBSD,0,0,2048,0,0,,,0,0
+SUBSD,0,1,2048,0,0,,,0,0
+SUBSD,1,0,2048,1632,0,2,52,0,0
+SUBSD,1,1,2048,1632,0,3,53,0,0

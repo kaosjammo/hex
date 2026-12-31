@@ -1,0 +1,5 @@
+instruction,cases,rev61_mismatches,first_fix_mismatches,final_mismatches
+FPREM,602112,10368,0,0
+FPREM1,602112,10368,0,0
+FSCALE,602112,38784,15264,0
+FXTRACT,21504,0,0,0

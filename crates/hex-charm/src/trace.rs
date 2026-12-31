@@ -184,6 +184,9 @@ impl LabelMap {
 #[derive(Default)]
 pub(crate) struct Trace {
     pub insns: Vec<I>,
+    // The decoded mnemonic loses ModR/M addressing bits needed by FNSTENV.
+    // Retain the original opcode from the same bytes as the instruction.
+    x87_ops: Vec<(usize, u16)>,
     pub unsupported: Option<u64>,
     pub written: u16,
     pub blocks: usize,
@@ -212,8 +215,27 @@ pub(crate) struct Trace {
 }
 
 impl Trace {
+    fn remember_x87(&mut self, i: &I, bytes: &[u8]) {
+        if crate::v2::x87_records(i.mnemonic())
+            && let Some(pair) = bytes[..i.len()].windows(2).find(|p| (0xd8..=0xdf).contains(&p[0]))
+        {
+            let opcode = u16::from_be_bytes([pair[0] & 7, pair[1]]);
+            self.x87_ops.push((self.insns.len(), opcode));
+        }
+    }
+
+    pub fn has_x87_ops(&self) -> bool {
+        !self.x87_ops.is_empty()
+    }
+
+    pub fn x87_op(&self, index: usize) -> u16 {
+        let pos = self.x87_ops.binary_search_by_key(&index, |p| p.0).expect("missing x87 opcode");
+        self.x87_ops[pos].1
+    }
+
     pub(crate) fn clear(&mut self) {
         self.insns.clear();
+        self.x87_ops.clear();
         self.unsupported = None;
         self.written = 0;
         self.blocks = 0;
@@ -237,6 +259,7 @@ impl Trace {
             }
         }
         trim_vec(&mut self.insns, 256, 128);
+        trim_vec(&mut self.x87_ops, 256, 128);
         self.labels.trim_if_oversized();
         trim_vec(&mut self.target_idx, 256, 128);
         trim_vec(&mut self.fall_idx, 256, 128);
@@ -305,13 +328,13 @@ fn leaf_touches_rsp(i: &I) -> bool {
 #[inline(always)]
 fn fast_preflight(i: &I) -> Option<bool> {
     use iced_x86::{OpKind, Register as R};
-    if i.is_invalid()
-        || i.has_lock_prefix()
-        || i.has_rep_prefix()
-        || i.has_repne_prefix()
-        || i.segment_prefix() != R::None
-    {
+    if i.is_invalid() || i.has_lock_prefix() {
         return None;
+    }
+    if i.has_rep_prefix() || i.has_repne_prefix() || i.segment_prefix() != R::None {
+        // The v2 x87 emitter computes segment-relative addresses itself.
+        // Falling through to SPELL here would reject v2-only instructions.
+        return (crate::v2::x87_handles(i.mnemonic()) || crate::v2::handles_mmx(i)).then_some(false);
     }
     if i.is_jcc_short_or_near() || i.is_jmp_short_or_near() {
         return Some(true);
@@ -830,6 +853,14 @@ fn try_decode_pre_ec_wrapper(
 
 impl Trace {
     pub fn decode(
+        ip: u64,
+        cfg: CharmConfig,
+        read: impl FnMut(u64, &mut [u8]) -> usize,
+    ) -> Self {
+        Self::decode_linear::<false>(ip, cfg, read)
+    }
+
+    fn decode_linear<const V2: bool>(
         mut ip: u64,
         cfg: CharmConfig,
         mut read: impl FnMut(u64, &mut [u8]) -> usize,
@@ -852,8 +883,20 @@ impl Trace {
             trace.has_flag_writer |= crate::liveness::writes(&i) != 0;
             trace.blocks += usize::from(new_block);
             trace.labels.insert(ip, trace.insns.len());
+            trace.remember_x87(&i, &bytes);
             trace.insns.push(i);
-            // Use SPELL as the authority on supported operand combinations.
+            // With fusion disabled, v2 still lowers the full x87 and MMX
+            // register file itself. SPELL does not recognise all these forms
+            // (including FXSAVE64). Keep its probe for the older backend.
+            if V2
+                && !i.is_invalid()
+                && !i.has_lock_prefix()
+                && (crate::v2::x87_handles(i.mnemonic()) || crate::v2::handles_mmx(&i))
+            {
+                new_block = false;
+                ip = i.next_ip();
+                continue;
+            }
             // Never let a rejected instruction kill incoming flags.
             probe.code.clear();
             let Ok(end) = probe.lift(&i) else {
@@ -942,7 +985,7 @@ impl Trace {
         mut is_compiled: impl FnMut(u64) -> bool,
     ) {
         if !cfg.trace_fusion || cfg.max_trace_blocks <= 1 {
-            *self = Self::decode(start_ip, cfg, read);
+            *self = Self::decode_linear::<true>(start_ip, cfg, read);
             return;
         }
         self.clear();
@@ -1093,6 +1136,8 @@ impl Trace {
                             && !trace.labels.contains_key(&callee)
                             && let Some((leaf, needs_push, wrote_mem, fast_taken)) =
                                 try_decode_leaf(callee, false, probe, &mut read)
+                            // Inline candidates do not retain their original ModR/M bytes.
+                            && !leaf.iter().any(|op| crate::v2::x87_records(op.mnemonic()))
                         {
                             inlined_count += 1;
                             trace.blocks += usize::from(new_block);
@@ -1153,6 +1198,7 @@ impl Trace {
                                 &mut is_readonly,
                                 &mut is_ec,
                             )
+                            && !wrapper.iter().any(|op| crate::v2::x87_records(op.mnemonic()))
                         {
                             inlined_count += 1;
                             trace.blocks += usize::from(new_block);
@@ -1245,6 +1291,7 @@ impl Trace {
                     }
                     trace.blocks += usize::from(new_block);
                     trace.labels.insert_new(ip, trace.insns.len());
+                    trace.remember_x87(&i, &blk_buf[off..]);
                     trace.insns.push(i);
                     trace.leaf_entry_push.push(None);
                     trace.inlined_ret.push(None);

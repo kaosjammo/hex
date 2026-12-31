@@ -1,0 +1,8 @@
+0138:trace:loaddll:build_module Loaded L"C:\\windows\\system32\\h31f6-r.dll" at 0000000A5B8F0000: native
+00f8:trace:loaddll:build_module Loaded L"C:\\windows\\system32\\h31f6-c.dll" at 0000001758EE0000: native
+00f0:trace:loaddll:build_module Loaded L"C:\\windows\\system32\\h31f6-c.dll" at 0000001C4CF10000: native
+00f4:trace:loaddll:build_module Loaded L"C:\\windows\\system32\\h31f6-r.dll" at 0000000D785E0000: native
+0100:trace:loaddll:build_module Loaded L"C:\\windows\\system32\\h31f6-r.dll" at 0000001922980000: native
+00f8:trace:loaddll:build_module Loaded L"C:\\windows\\system32\\h31f6-c.dll" at 000000015F7B0000: native
+00f8:trace:loaddll:build_module Loaded L"C:\\windows\\system32\\h31f6-c.dll" at 0000001123B50000: native
+00f8:trace:loaddll:build_module Loaded L"C:\\windows\\system32\\h31f6-r.dll" at 0000001CF7CF0000: native

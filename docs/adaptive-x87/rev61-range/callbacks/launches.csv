@@ -1,0 +1,9 @@
+kernel,launch,n_per_engine,context_ms,candidate_ms,context_over_candidate
+handlerReturn,1,5,32.60170,8.86670,3.677
+handlerReturn,2,5,34.05290,7.11880,4.784
+handlerReturn,3,5,32.65180,12.77070,2.557
+handlerReturn,4,5,33.47640,7.65530,4.373
+restoreContext,1,5,24.80040,12.00000,2.067
+restoreContext,2,5,26.07090,7.36540,3.540
+restoreContext,3,5,24.78110,12.10090,2.048
+restoreContext,4,5,26.55970,7.71570,3.442

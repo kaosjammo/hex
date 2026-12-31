@@ -1,0 +1,4 @@
+operation,completed,write_faults,pending_exceptions
+maskmovq,3328,8192,360
+movntq,3328,8192,360
+maskmovq_same_register,3328,8192,360

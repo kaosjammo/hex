@@ -1,0 +1,39 @@
+Release DLL SHA-256 1df7ab9d25cbe2a2e207c3a9706e328a867f54fd5976eaf76903da369c03a248
+sums matched native, Pixel and QEMU 3a1ff13d730e457020ff8c791e883891f1667a7d67321a4324b0700484b304bc
+Second replay with physical executable 2dd8a6e5a3ceb298cb6a478b045b372d41a5a0b442b87a741308bd8fd2dda88c
+Pixel [HEX] hot=0 engine=2 chain=1 ibc=1 regpin=1 deadflags=1 trace=1 cache_mb=64 profile=0 diag_no_barriers=0 host_arm64_features=lse,lrcpc,crc32,dp,crypto mt=0
+Pixel 0138:trace:loaddll:build_module Loaded L"C:\\windows\\system32\\h0b01-c.dll" at 00000016328C0000: native
+QEMU [HEX] hot=0 engine=2 chain=1 ibc=1 regpin=1 deadflags=1 trace=1 cache_mb=64 profile=0 diag_no_barriers=0 host_arm64_features=lse,lrcpc,crc32,dp,crypto,jscvt,sve,sve2,lse2 mt=0
+QEMU 0024:trace:loaddll:build_module Loaded L"C:\\windows\\system32\\hex.dll" at 00006F71FE4B0000: native
+one-sums matched native, Pixel and QEMU 3a1ff13d730e457020ff8c791e883891f1667a7d67321a4324b0700484b304bc
+Second replay with physical executable dceb41d46549113236e4a67cb4f3cc9a9bcc5f0e79f05dadd7fe48241c475833
+Pixel [HEX] hot=0 engine=2 chain=1 ibc=1 regpin=1 deadflags=1 trace=0 cache_mb=64 profile=0 diag_no_barriers=0 host_arm64_features=lse,lrcpc,crc32,dp,crypto mt=0
+Pixel 0140:trace:loaddll:build_module Loaded L"C:\\windows\\system32\\h0c5b-c.dll" at 00000012BBEE0000: native
+QEMU [HEX] hot=0 engine=2 chain=1 ibc=1 regpin=1 deadflags=1 trace=0 cache_mb=64 profile=0 diag_no_barriers=0 host_arm64_features=lse,lrcpc,crc32,dp,crypto,jscvt,sve,sve2,lse2 mt=0
+QEMU 0068:trace:loaddll:build_module Loaded L"C:\\windows\\system32\\hex.dll" at 00006F71FE4B0000: native
+sumfault matched native, Pixel and QEMU 76d51b18382902b73e27572b8bd415d31cde965f74d7cb683ff3589c8ac57a63
+Second replay with physical executable aa60ceb7a5f78b49208f1192f396584be432e28fea9f13adac9e31370e83b640
+Pixel [HEX] hot=0 engine=2 chain=1 ibc=1 regpin=1 deadflags=1 trace=1 cache_mb=64 profile=0 diag_no_barriers=0 host_arm64_features=lse,lrcpc,crc32,dp,crypto mt=0
+Pixel 0140:trace:loaddll:build_module Loaded L"C:\\windows\\system32\\h0db0-c.dll" at 0000001A88440000: native
+Pixel 512 faults
+QEMU [HEX] hot=0 engine=2 chain=1 ibc=1 regpin=1 deadflags=1 trace=1 cache_mb=64 profile=0 diag_no_barriers=0 host_arm64_features=lse,lrcpc,crc32,dp,crypto,jscvt,sve,sve2,lse2 mt=0
+QEMU 0070:trace:loaddll:build_module Loaded L"C:\\windows\\system32\\hex.dll" at 00006F71FE4B0000: native
+QEMU 512 faults
+one-sumfault matched native, Pixel and QEMU 76d51b18382902b73e27572b8bd415d31cde965f74d7cb683ff3589c8ac57a63
+Second replay with physical executable 2abb10691d0bdc206ed78bee705d5f90d935c634c5482b2aa08fc346e88034bf
+Pixel [HEX] hot=0 engine=2 chain=1 ibc=1 regpin=1 deadflags=1 trace=0 cache_mb=64 profile=0 diag_no_barriers=0 host_arm64_features=lse,lrcpc,crc32,dp,crypto mt=0
+Pixel 0140:trace:loaddll:build_module Loaded L"C:\\windows\\system32\\h0edc-c.dll" at 00000011C1BE0000: native
+Pixel 512 faults
+QEMU [HEX] hot=0 engine=2 chain=1 ibc=1 regpin=1 deadflags=1 trace=0 cache_mb=64 profile=0 diag_no_barriers=0 host_arm64_features=lse,lrcpc,crc32,dp,crypto,jscvt,sve,sve2,lse2 mt=0
+QEMU 0078:trace:loaddll:build_module Loaded L"C:\\windows\\system32\\hex.dll" at 00006F71FE4B0000: native
+QEMU 512 faults
+guards matched native, Pixel and QEMU b5bd1a6b47dbfce82289f4fa6712b8b7d498cdee09fc9e3639f54184f97c07e1
+Pixel [HEX] hot=0 engine=2 chain=1 ibc=1 regpin=1 deadflags=1 trace=1 cache_mb=64 profile=0 diag_no_barriers=0 host_arm64_features=lse,lrcpc,crc32,dp,crypto mt=0
+Pixel 0144:trace:loaddll:build_module Loaded L"C:\\windows\\system32\\hf1fd-c.dll" at 0000001B5ACA0000: native
+QEMU [HEX] hot=0 engine=2 chain=1 ibc=1 regpin=1 deadflags=1 trace=1 cache_mb=64 profile=0 diag_no_barriers=0 host_arm64_features=lse,lrcpc,crc32,dp,crypto,jscvt,sve,sve2,lse2 mt=0
+QEMU 0024:trace:loaddll:build_module Loaded L"C:\\windows\\system32\\hex.dll" at 00006F1514800000: native
+one-guards matched native, Pixel and QEMU b5bd1a6b47dbfce82289f4fa6712b8b7d498cdee09fc9e3639f54184f97c07e1
+Pixel [HEX] hot=0 engine=2 chain=1 ibc=1 regpin=1 deadflags=1 trace=0 cache_mb=64 profile=0 diag_no_barriers=0 host_arm64_features=lse,lrcpc,crc32,dp,crypto mt=0
+Pixel 013c:trace:loaddll:build_module Loaded L"C:\\windows\\system32\\hf35a-c.dll" at 000000076D2B0000: native
+QEMU [HEX] hot=0 engine=2 chain=1 ibc=1 regpin=1 deadflags=1 trace=0 cache_mb=64 profile=0 diag_no_barriers=0 host_arm64_features=lse,lrcpc,crc32,dp,crypto,jscvt,sve,sve2,lse2 mt=0
+QEMU 0068:trace:loaddll:build_module Loaded L"C:\\windows\\system32\\hex.dll" at 00006F1514800000: native

@@ -1,0 +1,13 @@
+4c669dd82ce96f0987ee1d268f2731c71e6a62ad103684a7c0fd929796e5cdc0  rev84.dll
+7d5dd9290736811c4a2c648bfa243e7ea72a2b6cca9851f82ede00400ffe879c  prototype.dll
+115 passed, 0 failed, 0 ignored
+test v2::x87::tests::register_reduction_inputs ... ok
+Native vs SPELL: 6785 cases, 0 mismatches
+Native vs CHARM: 6785 cases, 0 mismatches
+Native vs RUNE v2: 6785 cases, 0 mismatches
+Persistent boundaries: 7 cases, 0 mismatches
+RUNE v2 ISA extensions (BMI1/2, SSSE3, SSE4.1/4.2, AVX/AVX2/FMA3): 51958 cases, 0 mismatches (total mnemonics: 555)
+v2 TRACE off, DEADFLAGS and IBC false: 57305 cases, 0 mismatches, 32 contracts
+v2 TRACE off, DEADFLAGS and IBC true: 57305 cases, 0 mismatches, 32 contracts
+PASS: 52349723 generated instructions, no forbidden registers or unknown encodings
+PASS: 82 ARM64EC COFF objects (0xa641), no forbidden registers, 20 exports

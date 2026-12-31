@@ -1,0 +1,5 @@
+0094:trace:loaddll:build_module Loaded L"C:\\windows\\system32\\hex.dll" at 00006F49EFE10000: native
+f956360d4a84d1e097fd6b8657a44f8e19c355b7dfdf6cd56e15228b4e4ec7f2  tiny.exe
+5db25f55f33cb5a93a0491288a56f0775513b2c4a68215bc7ceb4e57b9b90bb7  tiny-native.txt
+2383667fbb6ba7287c5469c043e25901a59018c5d42574d75c523a80e92a662d  bypass.txt
+c108357dd99701aa3aa3d80847df7dc9894f562ba172884a0efa5e9bc7b9dde3  diagnostic.dll

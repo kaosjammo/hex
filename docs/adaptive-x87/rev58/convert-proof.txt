@@ -1,0 +1,45 @@
+SHA-256
+e2b315ce6750053dff420b441ae793456934a060eab89fc37458349bb0394413 reduced.dll
+558bd98399be5cae01bc5628e7af6d46787fb4a8d934f7d3dfe7fe7cb0fa0ebb rev56.dll
+ba0d5c8f76c8956cc7a7ddfb28c41e6747a00574446b93489c6768eba7d84104 rev57.dll
+e17d70dfc34b5b171d137000337b8d61567856ce3b402c8918fecf694a12ac30 candidate.dll
+27f882a0a599f5d57e9e362dcf9e85b410fbe1ad1f082a4873e84833428bcf8b direct.exe
+bc9d09abec80a1039bfb1330b1c8e5a9ee84eaf7713e4747fa8dc816f4192f57 chain.exe
+a1dca9f90895e4775deb8f3f37d6eb84bdd0013f1ecc77d8534f3cca80ea2416 x87-convert.c
+c905ad66518134a625372a9cf818ff6deab6aff68d2220b7a1b769029fe6dae0 convert.exe
+db63ed68d54c818dd5a244ef167636ff5c749a15090fa863d92a2b503a83f9c6 convert-native
+c538c85412283125da1008c731d2ee0fa3642d6cedfd62f4c7e1e8616cb2a885 convert-native.txt
+c8b64ef2240d351c81fdca6efc3f2eec2e4998c0fa47f9c6ddf6bd7a7b185284 fixed.exe
+75dd1f72db529cb53f699fad0febb30c2a128f765ccde7dab8b0b8adabe22b11 fixed-native.txt
+
+Standalone direct.exe
+.text
+.globl start
+start:
+  cvtpi2ps %mm5,%xmm2
+  emms
+  xor %eax,%eax
+  ret
+
+reduced
+0024:trace:loaddll:build_module Loaded L"C:\\windows\\system32\\hex.dll" at 00006F6EC3450000: native
+[HEX] unimplemented rip=0x7ff693ab1000 bytes=[0f, 2a, d5]
+exit 29
+revision 56 follow-up
+0060:trace:loaddll:build_module Loaded L"C:\\windows\\system32\\hex.dll" at 00006F6EBE570000: native
+[HEX] unimplemented rip=0x7ff6db2e1000 bytes=[0f, 2a, d5]
+exit 29
+revision 58
+0024:trace:loaddll:build_module Loaded L"C:\\windows\\system32\\hex.dll" at 00006FAA4CE70000: native
+[HEX] blocks=1 instructions=4 ec_calls=0 compiled=1 code_bytes=244 threads=1 max_live_threads=1
+exit 0
+
+Conversion fixture, same Win64 executable
+revision 57 0094:trace:loaddll:build_module Loaded L"C:\\windows\\system32\\hex.dll" at 00006F690FB80000: native
+exit 63 at CVTPI2PD from an MMX register followed by ADDSD
+revision 58 006c:trace:loaddll:build_module Loaded L"C:\\windows\\system32\\hex.dll" at 00006F737FD00000: native
+exit 0, all 199296 images match
+convert 7b2eb0f9fdf7fb2a0a4c4809580b41d39c71eb9c3843387fae4dbad7eab13086 [HEX] hot=0 engine=2 chain=1 ibc=1 regpin=1 deadflags=1 trace=1 cache_mb=64 profile=0 diag_no_barriers=0 host_arm64_features=lse,lrcpc,crc32,dp,crypto mt=0
+one-convert 7ef67d5af1949c5d223b71b5537583643e5f85b7758bb9dbe66e3848cd72b4d1 [HEX] hot=0 engine=2 chain=1 ibc=1 regpin=1 deadflags=1 trace=0 cache_mb=64 profile=0 diag_no_barriers=0 host_arm64_features=lse,lrcpc,crc32,dp,crypto mt=0
+Fixed RSP 0068:trace:loaddll:build_module Loaded L"C:\\windows\\system32\\hex.dll" at 00006FAA4CC70000: native
+exit 0, all 23936 images match

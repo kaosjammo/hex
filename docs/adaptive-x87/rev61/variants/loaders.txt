@@ -1,0 +1,8 @@
+013c:trace:loaddll:build_module Loaded L"C:\\windows\\system32\\haac9-r.dll" at 0000000FF5560000: native
+00f8:trace:loaddll:build_module Loaded L"C:\\windows\\system32\\haac9-c.dll" at 0000000009CE0000: native
+00f4:trace:loaddll:build_module Loaded L"C:\\windows\\system32\\haac9-c.dll" at 0000001156770000: native
+00f8:trace:loaddll:build_module Loaded L"C:\\windows\\system32\\haac9-r.dll" at 00000002118A0000: native
+00fc:trace:loaddll:build_module Loaded L"C:\\windows\\system32\\haac9-r.dll" at 00000015FBE30000: native
+00fc:trace:loaddll:build_module Loaded L"C:\\windows\\system32\\haac9-c.dll" at 000000195AB10000: native
+00f8:trace:loaddll:build_module Loaded L"C:\\windows\\system32\\haac9-c.dll" at 0000000051A60000: native
+00fc:trace:loaddll:build_module Loaded L"C:\\windows\\system32\\haac9-r.dll" at 0000001C07EC0000: native

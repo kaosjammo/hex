@@ -1,0 +1,11 @@
+The revision 52 reference is the archived Wine run from the revision 53 tag comparison.
+00216ca8cc3badec7e25a402656865bf11b0ed55a9a922a40ac73d8652b13034 archived tags.exe
+The two PE files differ only at byte offsets 128, 129, 9220 and 9221. Their .text sections match.
+The physical run and Wine replay below use the revision 54 fixture.
+6268726aa10538c62422398c7730a8621ef376167ffa7e836f9f7309e0cfd0f4 rev52.dll
+3cac34130fa9954c4b33fb2027bcab1c1b39a4ea7bb66e3ae583f6f405223827 tags/tags.exe
+db879234813c70ae04394f57508fa5d73b6139633d475b66f59c3637ea36aa27 tags/tags-native.txt
+bab3643d28217ac57d476b8a00f288db7a5d6208ab623c4add1db64d5f9e31b6 reference-old.txt
+db879234813c70ae04394f57508fa5d73b6139633d475b66f59c3637ea36aa27 tags/tags-device.txt
+db879234813c70ae04394f57508fa5d73b6139633d475b66f59c3637ea36aa27 confirmed/tags.stream
+0024:trace:loaddll:build_module Loaded L"C:\\windows\\system32\\hex.dll" at 00006FC2C9700000: native

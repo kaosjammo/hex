@@ -1,0 +1,16 @@
+0138:trace:loaddll:build_module Loaded L"C:\\windows\\system32\\h5157-r.dll" at 0000001837FE0000: native
+00fc:trace:loaddll:build_module Loaded L"C:\\windows\\system32\\h5157-c.dll" at 000000147BBB0000: native
+00f8:trace:loaddll:build_module Loaded L"C:\\windows\\system32\\h5157-c.dll" at 000000026AAF0000: native
+00fc:trace:loaddll:build_module Loaded L"C:\\windows\\system32\\h5157-r.dll" at 000000024F0F0000: native
+00f4:trace:loaddll:build_module Loaded L"C:\\windows\\system32\\h5157-r.dll" at 00000012616E0000: native
+00f8:trace:loaddll:build_module Loaded L"C:\\windows\\system32\\h5157-c.dll" at 0000001F53530000: native
+00fc:trace:loaddll:build_module Loaded L"C:\\windows\\system32\\h5157-c.dll" at 0000000161300000: native
+00fc:trace:loaddll:build_module Loaded L"C:\\windows\\system32\\h5157-r.dll" at 0000000C1C4B0000: native
+00f8:trace:loaddll:build_module Loaded L"C:\\windows\\system32\\h5157-r.dll" at 00000000C6440000: native
+0100:trace:loaddll:build_module Loaded L"C:\\windows\\system32\\h5157-c.dll" at 0000000D9BA60000: native
+00f8:trace:loaddll:build_module Loaded L"C:\\windows\\system32\\h5157-c.dll" at 0000000037C80000: native
+00fc:trace:loaddll:build_module Loaded L"C:\\windows\\system32\\h5157-r.dll" at 0000000EDEA70000: native
+00fc:trace:loaddll:build_module Loaded L"C:\\windows\\system32\\h5157-r.dll" at 0000001500D50000: native
+00f4:trace:loaddll:build_module Loaded L"C:\\windows\\system32\\h5157-c.dll" at 000000190A5A0000: native
+00fc:trace:loaddll:build_module Loaded L"C:\\windows\\system32\\h5157-c.dll" at 0000000921210000: native
+00f4:trace:loaddll:build_module Loaded L"C:\\windows\\system32\\h5157-r.dll" at 0000000247430000: native

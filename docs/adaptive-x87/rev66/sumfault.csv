@@ -1,0 +1,9 @@
+instruction,form,records,differences
+ADDSS,load,64,0
+SUBSS,load,64,0
+ADDSD,load,64,0
+SUBSD,load,64,0
+ADDSS,store,64,0
+SUBSS,store,64,0
+ADDSD,store,64,0
+SUBSD,store,64,0

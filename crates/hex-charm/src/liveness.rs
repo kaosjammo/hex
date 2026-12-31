@@ -8,7 +8,9 @@ pub const ALL: u32 = F::CF | F::PF | F::AF | F::ZF | F::SF | F::OF;
 
 #[inline(always)]
 pub(crate) fn may_fault(i: &I) -> bool {
-    i.is_stack_instruction()
+    crate::v2::x87_waits(i.mnemonic())
+        || crate::v2::handles_mmx(i)
+        || i.is_stack_instruction()
         || i.is_string_instruction()
         || matches!(i.mnemonic(), Div | Idiv)
         || (i.mnemonic() != Lea
@@ -574,7 +576,7 @@ fn is_nzcv_producer(i: &I) -> Option<(bool, bool, bool, bool)> {
 }
 
 fn preserves_nzcv_in_v2(i: &I) -> bool {
-    if i.has_lock_prefix() {
+    if i.has_lock_prefix() || crate::v2::handles_mmx(i) {
         return false;
     }
     let w = hex_spell::width(i, 0);
@@ -1347,6 +1349,15 @@ pub(crate) fn analyse_v2(
                 st.recipe_prod = NONE_IDX;
                 st.recipe_cpsr_dep = NONE_IDX;
             }
+        }
+        // A following x87 expression may need both scratch registers
+        // for fault replay. Keep the integer flags live at a control
+        // change so no earlier recipe spans that expression.
+        if i.mnemonic() == Fldcw {
+            st.recipe = None;
+            st.recipe_prod = NONE_IDX;
+            st.recipe_cpsr_dep = NONE_IDX;
+            st.nzcv = None;
         }
         if enable_recipes && faults_arr[k] && !matches!(i.mnemonic(), Div | Idiv) {
             if let Some(r) = st.recipe

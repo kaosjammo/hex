@@ -1,0 +1,16 @@
+0138:trace:loaddll:build_module Loaded L"C:\\windows\\system32\\h46ec-r.dll" at 0000001F46AF0000: native
+00f4:trace:loaddll:build_module Loaded L"C:\\windows\\system32\\h46ec-c.dll" at 00000014DACC0000: native
+00f8:trace:loaddll:build_module Loaded L"C:\\windows\\system32\\h46ec-c.dll" at 0000001851530000: native
+00f8:trace:loaddll:build_module Loaded L"C:\\windows\\system32\\h46ec-r.dll" at 00000005C78D0000: native
+00f8:trace:loaddll:build_module Loaded L"C:\\windows\\system32\\h46ec-r.dll" at 00000015F86A0000: native
+00fc:trace:loaddll:build_module Loaded L"C:\\windows\\system32\\h46ec-c.dll" at 0000001BF6F30000: native
+00f8:trace:loaddll:build_module Loaded L"C:\\windows\\system32\\h46ec-c.dll" at 0000000E7EF50000: native
+00f4:trace:loaddll:build_module Loaded L"C:\\windows\\system32\\h46ec-r.dll" at 0000000EAA5D0000: native
+00f4:trace:loaddll:build_module Loaded L"C:\\windows\\system32\\h46ec-r.dll" at 0000001D9AA70000: native
+00f4:trace:loaddll:build_module Loaded L"C:\\windows\\system32\\h46ec-c.dll" at 00000010DF580000: native
+00fc:trace:loaddll:build_module Loaded L"C:\\windows\\system32\\h46ec-c.dll" at 0000001280BB0000: native
+00f8:trace:loaddll:build_module Loaded L"C:\\windows\\system32\\h46ec-r.dll" at 00000019BE8F0000: native
+00f8:trace:loaddll:build_module Loaded L"C:\\windows\\system32\\h46ec-r.dll" at 0000000D1E230000: native
+00f8:trace:loaddll:build_module Loaded L"C:\\windows\\system32\\h46ec-c.dll" at 0000000C12E60000: native
+00fc:trace:loaddll:build_module Loaded L"C:\\windows\\system32\\h46ec-c.dll" at 0000000A841B0000: native
+0100:trace:loaddll:build_module Loaded L"C:\\windows\\system32\\h46ec-r.dll" at 0000000E1A3C0000: native

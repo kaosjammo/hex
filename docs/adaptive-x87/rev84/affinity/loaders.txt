@@ -1,0 +1,12 @@
+0144:trace:loaddll:build_module Loaded L"C:\\windows\\system32\\h4ef4-r.dll" at 000000008BCC0000: native
+0104:trace:loaddll:build_module Loaded L"C:\\windows\\system32\\h4ef4-c.dll" at 0000001768F10000: native
+0104:trace:loaddll:build_module Loaded L"C:\\windows\\system32\\h4ef4-c.dll" at 000000035F0E0000: native
+0104:trace:loaddll:build_module Loaded L"C:\\windows\\system32\\h4ef4-r.dll" at 00000009FD200000: native
+0104:trace:loaddll:build_module Loaded L"C:\\windows\\system32\\h4ef4-r.dll" at 00000010A2EA0000: native
+0104:trace:loaddll:build_module Loaded L"C:\\windows\\system32\\h4ef4-c.dll" at 0000000D037E0000: native
+0100:trace:loaddll:build_module Loaded L"C:\\windows\\system32\\h4ef4-c.dll" at 000000157A000000: native
+0104:trace:loaddll:build_module Loaded L"C:\\windows\\system32\\h4ef4-r.dll" at 0000000480B10000: native
+0104:trace:loaddll:build_module Loaded L"C:\\windows\\system32\\h4ef4-r.dll" at 0000000AEA770000: native
+0104:trace:loaddll:build_module Loaded L"C:\\windows\\system32\\h4ef4-c.dll" at 0000001412B50000: native
+0104:trace:loaddll:build_module Loaded L"C:\\windows\\system32\\h4ef4-c.dll" at 0000000A71530000: native
+0104:trace:loaddll:build_module Loaded L"C:\\windows\\system32\\h4ef4-r.dll" at 0000001416AB0000: native

@@ -1,0 +1,2 @@
+kernels,faster_medians,minimum_ratio,maximum_ratio,faster_pairs,pairs,reduced_value_differences,reduced_status_differences
+32,32,1.031,2.913,193,200,11,22

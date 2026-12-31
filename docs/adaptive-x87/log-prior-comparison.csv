@@ -1,0 +1,7 @@
+instruction,band,vectors,differing_vectors,value_differences,c1_differences,other_status_differences,max_steps
+fyl2x,0,32768,3,2,1,0,1
+fyl2x,1,32768,0,0,0,0,0
+fyl2x,2,32768,0,0,0,0,0
+fyl2xp1,0,32768,1,1,0,0,1
+fyl2xp1,1,32768,0,0,0,0,0
+fyl2xp1,2,32768,0,0,0,0,0

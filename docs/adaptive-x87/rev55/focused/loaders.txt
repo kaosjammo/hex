@@ -1,0 +1,16 @@
+013c:trace:loaddll:build_module Loaded L"C:\\windows\\system32\\h1275-r.dll" at 0000000DAE440000: native
+00fc:trace:loaddll:build_module Loaded L"C:\\windows\\system32\\h1275-c.dll" at 0000000C4D790000: native
+00f8:trace:loaddll:build_module Loaded L"C:\\windows\\system32\\h1275-c.dll" at 00000011D6490000: native
+00f4:trace:loaddll:build_module Loaded L"C:\\windows\\system32\\h1275-r.dll" at 0000001158300000: native
+00f8:trace:loaddll:build_module Loaded L"C:\\windows\\system32\\h1275-r.dll" at 0000000CDB6D0000: native
+0100:trace:loaddll:build_module Loaded L"C:\\windows\\system32\\h1275-c.dll" at 0000001C82970000: native
+00fc:trace:loaddll:build_module Loaded L"C:\\windows\\system32\\h1275-c.dll" at 0000000293160000: native
+00fc:trace:loaddll:build_module Loaded L"C:\\windows\\system32\\h1275-r.dll" at 00000000417D0000: native
+00fc:trace:loaddll:build_module Loaded L"C:\\windows\\system32\\h1275-r.dll" at 0000000884590000: native
+00f4:trace:loaddll:build_module Loaded L"C:\\windows\\system32\\h1275-c.dll" at 0000001794C80000: native
+0100:trace:loaddll:build_module Loaded L"C:\\windows\\system32\\h1275-c.dll" at 0000000500A80000: native
+00fc:trace:loaddll:build_module Loaded L"C:\\windows\\system32\\h1275-r.dll" at 0000001D868C0000: native
+00f8:trace:loaddll:build_module Loaded L"C:\\windows\\system32\\h1275-r.dll" at 00000018EF3F0000: native
+00f8:trace:loaddll:build_module Loaded L"C:\\windows\\system32\\h1275-c.dll" at 0000000303170000: native
+00fc:trace:loaddll:build_module Loaded L"C:\\windows\\system32\\h1275-c.dll" at 00000011A2E10000: native
+00f8:trace:loaddll:build_module Loaded L"C:\\windows\\system32\\h1275-r.dll" at 00000002849A0000: native

@@ -1,0 +1,14 @@
+Release DLL 24e76b3fd48b0afc0a8c0e2c7575ee64be600b7ecf516890e2037168999cecdb
+PASS Ryzen, Pixel, Wine under QEMU environment guest 54d36c9ba22cac661f3b5c94ebd6ec38afbc171f4d12591ed0bd772b816c4f84 stream e0f7ee086b837ba3782f57da034bb902e6591b3d32eb819923f99f1d486af08e
+PASS Ryzen and Wine under QEMU comparison trace 1 guest c83c5f01f8b4007160a35f6e0896b81b2ab98359febae22f89af7e3360228e43 stream a3d26477c0a03553c1bc40f2d16ccde015c923e58f3bc486ae9ece5c0649eb43
+PASS address trace 1 QEMU max features lse,lrcpc,crc32,dp,crypto,jscvt,sve,sve2,lse2 faults 0 realignments 4 stream ba46b4cc9970561ea55a5b7c8d794f00ce13ed57691e558cb7a1d653eb1ebe7f
+PASS split trace 1 QEMU max features lse,lrcpc,crc32,dp,crypto,jscvt,sve,sve2,lse2 faults 930 realignments 0 stream 8677cea52140f9a71f2dd29a6ccb0eb6a609b52a4b859835ed8676fd92c67f9e
+PASS address trace 1 QEMU cortex-a53 features crc32,crypto faults 0 realignments 0 stream ba46b4cc9970561ea55a5b7c8d794f00ce13ed57691e558cb7a1d653eb1ebe7f
+PASS split trace 1 QEMU cortex-a53 features crc32,crypto faults 930 realignments 0 stream 8677cea52140f9a71f2dd29a6ccb0eb6a609b52a4b859835ed8676fd92c67f9e
+PASS Ryzen, Pixel, Wine under QEMU single-environment guest a4e3a1f92a5016912e4691ba44a62cda03c7d0a18bdd200445e307c6ca4ab209 stream e0f7ee086b837ba3782f57da034bb902e6591b3d32eb819923f99f1d486af08e
+PASS Ryzen and Wine under QEMU comparison trace 0 guest c83c5f01f8b4007160a35f6e0896b81b2ab98359febae22f89af7e3360228e43 stream a3d26477c0a03553c1bc40f2d16ccde015c923e58f3bc486ae9ece5c0649eb43
+PASS address trace 0 QEMU max features lse,lrcpc,crc32,dp,crypto,jscvt,sve,sve2,lse2 faults 0 realignments 4 stream ba46b4cc9970561ea55a5b7c8d794f00ce13ed57691e558cb7a1d653eb1ebe7f
+PASS split trace 0 QEMU max features lse,lrcpc,crc32,dp,crypto,jscvt,sve,sve2,lse2 faults 930 realignments 0 stream 8677cea52140f9a71f2dd29a6ccb0eb6a609b52a4b859835ed8676fd92c67f9e
+PASS address trace 0 QEMU cortex-a53 features crc32,crypto faults 0 realignments 0 stream ba46b4cc9970561ea55a5b7c8d794f00ce13ed57691e558cb7a1d653eb1ebe7f
+PASS split trace 0 QEMU cortex-a53 features crc32,crypto faults 930 realignments 0 stream 8677cea52140f9a71f2dd29a6ccb0eb6a609b52a4b859835ed8676fd92c67f9e
+PASS Pixel split 8677cea52140f9a71f2dd29a6ccb0eb6a609b52a4b859835ed8676fd92c67f9e

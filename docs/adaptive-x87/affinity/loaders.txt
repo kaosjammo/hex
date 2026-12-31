@@ -1,0 +1,12 @@
+0144:trace:loaddll:build_module Loaded L"C:\\windows\\system32\\h605c-r.dll" at 0000000018110000: native
+0104:trace:loaddll:build_module Loaded L"C:\\windows\\system32\\h605c-c.dll" at 0000001BB23B0000: native
+0104:trace:loaddll:build_module Loaded L"C:\\windows\\system32\\h605c-c.dll" at 00000003802C0000: native
+0104:trace:loaddll:build_module Loaded L"C:\\windows\\system32\\h605c-r.dll" at 00000002E2BA0000: native
+0104:trace:loaddll:build_module Loaded L"C:\\windows\\system32\\h605c-r.dll" at 0000000FF2360000: native
+0104:trace:loaddll:build_module Loaded L"C:\\windows\\system32\\h605c-c.dll" at 0000000E0A050000: native
+0104:trace:loaddll:build_module Loaded L"C:\\windows\\system32\\h605c-c.dll" at 0000000C2B610000: native
+0104:trace:loaddll:build_module Loaded L"C:\\windows\\system32\\h605c-r.dll" at 0000001886BE0000: native
+0104:trace:loaddll:build_module Loaded L"C:\\windows\\system32\\h605c-r.dll" at 00000012D4460000: native
+0104:trace:loaddll:build_module Loaded L"C:\\windows\\system32\\h605c-c.dll" at 0000001D4C940000: native
+0104:trace:loaddll:build_module Loaded L"C:\\windows\\system32\\h605c-c.dll" at 0000001356860000: native
+0104:trace:loaddll:build_module Loaded L"C:\\windows\\system32\\h605c-r.dll" at 000000138D3D0000: native

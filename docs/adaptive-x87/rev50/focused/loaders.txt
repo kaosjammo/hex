@@ -1,0 +1,16 @@
+0144:trace:loaddll:build_module Loaded L"C:\\windows\\system32\\hef61-r.dll" at 000000123E0E0000: native
+00fc:trace:loaddll:build_module Loaded L"C:\\windows\\system32\\hef61-c.dll" at 00000015E62B0000: native
+00f8:trace:loaddll:build_module Loaded L"C:\\windows\\system32\\hef61-c.dll" at 00000012C23F0000: native
+00f4:trace:loaddll:build_module Loaded L"C:\\windows\\system32\\hef61-r.dll" at 0000001474320000: native
+00fc:trace:loaddll:build_module Loaded L"C:\\windows\\system32\\hef61-r.dll" at 000000146B6F0000: native
+0100:trace:loaddll:build_module Loaded L"C:\\windows\\system32\\hef61-c.dll" at 0000000C506D0000: native
+00fc:trace:loaddll:build_module Loaded L"C:\\windows\\system32\\hef61-c.dll" at 0000000EB3B70000: native
+00fc:trace:loaddll:build_module Loaded L"C:\\windows\\system32\\hef61-r.dll" at 00000003838F0000: native
+0100:trace:loaddll:build_module Loaded L"C:\\windows\\system32\\hef61-r.dll" at 0000001B2CEA0000: native
+00f0:trace:loaddll:build_module Loaded L"C:\\windows\\system32\\hef61-c.dll" at 00000005D3D90000: native
+00f4:trace:loaddll:build_module Loaded L"C:\\windows\\system32\\hef61-c.dll" at 0000000DDD190000: native
+00f8:trace:loaddll:build_module Loaded L"C:\\windows\\system32\\hef61-r.dll" at 0000001A42830000: native
+0100:trace:loaddll:build_module Loaded L"C:\\windows\\system32\\hef61-r.dll" at 0000001D62770000: native
+00f8:trace:loaddll:build_module Loaded L"C:\\windows\\system32\\hef61-c.dll" at 000000197C6F0000: native
+00f8:trace:loaddll:build_module Loaded L"C:\\windows\\system32\\hef61-c.dll" at 000000193CE50000: native
+00f8:trace:loaddll:build_module Loaded L"C:\\windows\\system32\\hef61-r.dll" at 00000017586E0000: native

@@ -1,0 +1,56 @@
+SHA-256
+b8ce62e7b77d5a5537b984c31bf0f4b93d2a8d980e60704a53766ab79d4a7b53 rev61.dll
+b3d27769edb5ccaddad9e3a33670091e0451b198e5823c465a49465364da655c candidate.dll
+c78c8602ada632964844d69cb0fe37a28bc19708943f611ce1bbe751a464ac48 range.exe
+1d4781948d24a8044e52575c482979b685041d8902cad0ae93fb1bcba4dc9746 range-native
+cbe1d5a89f4f57541322b54af08978f4073138cbfd45ce0501fdc78041b84266 range-native.txt
+5ceb03f0bd65e3edd62cec6e6b84407718aaa179a7dba1e32496a51c6024ec57 old-range.txt
+cbe1d5a89f4f57541322b54af08978f4073138cbfd45ce0501fdc78041b84266 range.txt
+23febc34daa7c5afdee040e14722a14a02c039f612b291d173ab8f7517f801cb pending.exe
+5616a249da031625730dface77541ac941d3c7dd133128091524464c1aefd90b pending-native
+10437b3471ccc595057934e7dd3067a4cefe457cdb1b6df6198181249bb68017 pending-native.txt
+abbb2650995c59ba32ab7eeae6fe14d8c7f867f6628396ad8271f28a0281c4d0 rev61-pending.txt
+10437b3471ccc595057934e7dd3067a4cefe457cdb1b6df6198181249bb68017 old-pending.txt
+594706675c418ef0fefdb628fa22cf4fdf3a825b452f46fb838db8f8b1425819 fixed.exe
+75dd1f72db529cb53f699fad0febb30c2a128f765ccde7dab8b0b8adabe22b11 fixed-native.txt
+974b35174ac3e5d1a9e61723dbd520e6bac05177aab1b94822b1c618961c4957 boundary
+c8d383521c68645c855df5a572242b21904bb858f967be95c16c24895af11a76 scale.csv
+7adf03873cac79d035ad170c2f81871bbd440956ae493ab5bb66abfba7cfe0e3 crates/hex-charm/src/v2/x87/number.rs
+b0a9ac4c8ff96458a1bf325c4f6308be133dbffebc5344528be81b664dd144ee crates/hex-charm/src/v2/x87/mod.rs
+3a3396ed61b88bc405b683745c07af359d294134f34279bbd976bd65add827ec crates/hex-charm/src/v2/x87/tests.rs
+54c7ca0ba57fbe2fe01298bb5062920fac6973ce4fa5cefbcd273037903e9086 crates/hex-rune/tests/x87-range.c
+d9657be1f1f8e467945efc79fbf71f07a3feca40bdde7ac8900ab4e99e335a11 crates/hex-rune/tests/x87-pending.c
+7acd89de77f98511948ce5c3f85b9565cd31080c2797f2490e6b34bca835e6d7 crates/hex-omen/scale-boundaries.c
+
+Original revision 61
+0024:trace:loaddll:build_module Loaded L"C:\\windows\\system32\\hex.dll" at 00006F2D56230000: native
+[HEX] hot=0 engine=2 chain=1 ibc=1 regpin=1 deadflags=1 trace=1 cache_mb=64 profile=0 diag_no_barriers=0 host_arm64_features=lse,lrcpc,crc32,dp,crypto,jscvt,sve,sve2,lse2 mt=0
+
+Range correction
+005c:trace:loaddll:build_module Loaded L"C:\\windows\\system32\\hex.dll" at 00006FA80B160000: native
+[HEX] hot=0 engine=2 chain=1 ibc=1 regpin=1 deadflags=1 trace=1 cache_mb=64 profile=0 diag_no_barriers=0 host_arm64_features=lse,lrcpc,crc32,dp,crypto,jscvt,sve,sve2,lse2 mt=0
+
+Original pending test with four new cases
+0024:trace:loaddll:build_module Loaded L"C:\\windows\\system32\\hex.dll" at 00006FDC942C0000: native
+[HEX] hot=0 engine=2 chain=1 ibc=1 regpin=1 deadflags=1 trace=1 cache_mb=64 profile=0 diag_no_barriers=0 host_arm64_features=lse,lrcpc,crc32,dp,crypto,jscvt,sve,sve2,lse2 mt=0
+Delivered exceptions 23
+Exit 44 at remainder (no new fault reported)
+
+Corrected pending test
+0068:trace:loaddll:build_module Loaded L"C:\\windows\\system32\\hex.dll" at 00006FDC941D0000: native
+[HEX] hot=0 engine=2 chain=1 ibc=1 regpin=1 deadflags=1 trace=1 cache_mb=64 profile=0 diag_no_barriers=0 host_arm64_features=lse,lrcpc,crc32,dp,crypto,jscvt,sve,sve2,lse2 mt=0
+Delivered exceptions 27
+[HEX] fault rip=0x7ff6cc7a1f00 exception=0xc0000093 address=0x0
+[HEX] fault rip=0x7ff6cc7a1f7b exception=0xc0000093 address=0x0
+[HEX] fault rip=0x7ff6cc7a1ff6 exception=0xc0000091 address=0x0
+[HEX] fault rip=0x7ff6cc7a207a exception=0xc0000093 address=0x0
+
+Corrected fixed RSP
+0094:trace:loaddll:build_module Loaded L"C:\\windows\\system32\\hex.dll" at 00006F03DD690000: native
+[HEX] hot=0 engine=2 chain=1 ibc=1 regpin=1 deadflags=1 trace=1 cache_mb=64 profile=0 diag_no_barriers=0 host_arm64_features=lse,lrcpc,crc32,dp,crypto,jscvt,sve,sve2,lse2 mt=1
+
+Pixel range cf178e9fb7445866fea3238597082a729f33ad6df3bb213e24d018e17518b1e6
+[HEX] hot=0 engine=2 chain=1 ibc=1 regpin=1 deadflags=1 trace=1 cache_mb=64 profile=0 diag_no_barriers=0 host_arm64_features=lse,lrcpc,crc32,dp,crypto mt=0
+
+Pixel one-range 6989eccdefa30ec0d153e630314788be1e2bbd484c049378281de403a1a3dd80
+[HEX] hot=0 engine=2 chain=1 ibc=1 regpin=1 deadflags=1 trace=0 cache_mb=64 profile=0 diag_no_barriers=0 host_arm64_features=lse,lrcpc,crc32,dp,crypto mt=0

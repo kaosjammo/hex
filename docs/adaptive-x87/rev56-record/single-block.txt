@@ -1,0 +1,14 @@
+control b60c421cfdaf55b28138dede153ab019effb4d23c4fdfcbb7a63e091e8e16f04
+Pixel [HEX] hot=0 engine=2 chain=1 ibc=1 regpin=1 deadflags=1 trace=0 cache_mb=64 profile=0 diag_no_barriers=0 host_arm64_features=lse,lrcpc,crc32,dp,crypto mt=0
+QEMU [HEX] hot=0 engine=2 chain=1 ibc=1 regpin=1 deadflags=1 trace=0 cache_mb=64 profile=0 diag_no_barriers=0 host_arm64_features=lse,lrcpc,crc32,dp,crypto,jscvt,sve,sve2,lse2 mt=0
+Native, physical and replay stream SHA-256 2a2c815d6cfbdaca112318133631f3b518bd5591b1392420ad5ec9d632f7498f
+edit 9ff2c4a73082f1b87c56cd6aa514f9338dd35d5df83b51890748f58de5e7f3fb
+Pixel [HEX] hot=0 engine=2 chain=1 ibc=1 regpin=1 deadflags=1 trace=0 cache_mb=64 profile=0 diag_no_barriers=0 host_arm64_features=lse,lrcpc,crc32,dp,crypto mt=1
+Pixel 23936 faults
+QEMU [HEX] hot=0 engine=2 chain=1 ibc=1 regpin=1 deadflags=1 trace=0 cache_mb=64 profile=0 diag_no_barriers=0 host_arm64_features=lse,lrcpc,crc32,dp,crypto,jscvt,sve,sve2,lse2 mt=1
+QEMU 23936 faults
+Native, physical and replay stream SHA-256 75dd1f72db529cb53f699fad0febb30c2a128f765ccde7dab8b0b8adabe22b11
+mmx 3496c98ea4e1c41e729cb550d1c6e83951891f3fd3256a61501a0f79383e9d14
+Pixel [HEX] hot=0 engine=2 chain=1 ibc=1 regpin=1 deadflags=1 trace=0 cache_mb=64 profile=0 diag_no_barriers=0 host_arm64_features=lse,lrcpc,crc32,dp,crypto mt=0
+QEMU [HEX] hot=0 engine=2 chain=1 ibc=1 regpin=1 deadflags=1 trace=0 cache_mb=64 profile=0 diag_no_barriers=0 host_arm64_features=lse,lrcpc,crc32,dp,crypto,jscvt,sve,sve2,lse2 mt=0
+Native, physical and replay stream SHA-256 fd61ea9ce8ae2f1c923256209d4b9a476e4487dc79e719d43c233c1d835a53b5

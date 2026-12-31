@@ -1,0 +1,9 @@
+instruction,vectors,differing_vectors,value_differences,c1_differences,other_status_differences,max_steps,guest_ms_per_100000
+fsin,320,0,0,0,0,0,28.21480
+fcos,320,0,0,0,0,0,27.83930
+fsincos,320,0,0,0,0,0,47.00840
+fptan,320,0,0,0,0,0,33.24530
+f2xm1,256,0,0,0,0,0,25.63480
+fpatan,320,0,0,0,0,0,38.70230
+fyl2x,320,0,0,0,0,0,12.25950
+fyl2xp1,256,0,0,0,0,0,37.71550

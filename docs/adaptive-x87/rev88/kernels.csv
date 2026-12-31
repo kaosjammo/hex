@@ -1,0 +1,5 @@
+group,kernels,wins,pairs,min_speedup,max_speedup
+focused,14,112,112,1.043,2.747
+variants,8,31,32,1.124,1.541
+arrays,6,24,24,1.434,3.118
+status,4,26,32,0.930,1.908

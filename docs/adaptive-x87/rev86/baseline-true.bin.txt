@@ -1,0 +1,29 @@
+
+baseline-true.bin.o:	file format elf64-littleaarch64
+
+Disassembly of section .text:
+
+0000000000000000
+       0:      	mov	x12, x1
+       4:      	add	x9, x12, #0x1
+       8:      	eor	x10, x12, x9
+       c:      	tbz	w10, #0xc, 0x18
+      10:      	staddb	wzr, [x12]
+      14:      	staddb	wzr, [x9]
+      18:      	ldrh	w7, [x17, #0xb0]
+      1c:      	strh	w7, [x12]
+      20:      	add	x12, x1, #0x2
+      24:      	add	x9, x12, #0x1
+      28:      	eor	x10, x12, x9
+      2c:      	tbz	w10, #0xc, 0x38
+      30:      	staddb	wzr, [x12]
+      34:      	staddb	wzr, [x9]
+      38:      	ldrh	w7, [x17, #0xb2]
+      3c:      	strh	w7, [x12]
+      40:      	ldr	w8, [x1]
+      44:      	add	x27, x27, x8
+      48:      	mov	x9, #0x6f               // =111
+      4c:      	stp	x9, x0, [x16, #-0x80]
+      50:      	subs	x0, x0, #0x1
+      54:      	b.ne	0x0
+      58:      	b	0x5c

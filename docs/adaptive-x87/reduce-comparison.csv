@@ -1,0 +1,7 @@
+operation,records,rev48_differences,rev49_differences
+fprem,24576,528,0
+fprem1,24576,528,0
+fscale,24576,0,0
+fxtract,24576,0,0
+fprem_three,24576,528,0
+fprem1_three,24576,528,0

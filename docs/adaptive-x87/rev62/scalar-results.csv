@@ -1,0 +1,13 @@
+group,instruction,records,result_diff,mxcsr_diff,carry_diff
+grid,ADDSS,4096,0,0,0
+grid,SUBSS,4096,0,0,0
+grid,ADDSD,4096,0,0,0
+grid,SUBSD,4096,0,0,0
+adjacent_positive,ADDSS,4096,0,0,0
+adjacent_positive,SUBSS,4096,0,0,0
+adjacent_positive,ADDSD,4096,0,0,0
+adjacent_positive,SUBSD,4096,0,0,0
+adjacent_negative,ADDSS,4096,0,0,0
+adjacent_negative,SUBSS,4096,0,0,0
+adjacent_negative,ADDSD,4096,0,0,0
+adjacent_negative,SUBSD,4096,0,0,0

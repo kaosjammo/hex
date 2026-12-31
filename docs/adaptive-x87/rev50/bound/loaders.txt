@@ -1,0 +1,12 @@
+0144:trace:loaddll:build_module Loaded L"C:\\windows\\system32\\he70a-r.dll" at 000000093EF60000: native
+0104:trace:loaddll:build_module Loaded L"C:\\windows\\system32\\he70a-c.dll" at 0000001B12170000: native
+0104:trace:loaddll:build_module Loaded L"C:\\windows\\system32\\he70a-c.dll" at 0000000D37CC0000: native
+0104:trace:loaddll:build_module Loaded L"C:\\windows\\system32\\he70a-r.dll" at 000000141AF90000: native
+0104:trace:loaddll:build_module Loaded L"C:\\windows\\system32\\he70a-r.dll" at 0000000639FB0000: native
+0104:trace:loaddll:build_module Loaded L"C:\\windows\\system32\\he70a-c.dll" at 0000001C0B510000: native
+0104:trace:loaddll:build_module Loaded L"C:\\windows\\system32\\he70a-c.dll" at 00000007D01D0000: native
+0104:trace:loaddll:build_module Loaded L"C:\\windows\\system32\\he70a-r.dll" at 0000000A4B7D0000: native
+0104:trace:loaddll:build_module Loaded L"C:\\windows\\system32\\he70a-r.dll" at 00000005C8160000: native
+0104:trace:loaddll:build_module Loaded L"C:\\windows\\system32\\he70a-c.dll" at 0000001CF0770000: native
+0104:trace:loaddll:build_module Loaded L"C:\\windows\\system32\\he70a-c.dll" at 0000000979440000: native
+0104:trace:loaddll:build_module Loaded L"C:\\windows\\system32\\he70a-r.dll" at 0000001A3EC40000: native

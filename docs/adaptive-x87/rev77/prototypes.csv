@@ -1,0 +1,16 @@
+prototype,kernel,cpu,rev66_ms,test_ms,wins,paired_change_percent
+pair,fp32_scalar_nbody,0,781.2640,750.9935,4,-3.74
+pair,fp32_scalar_nbody,4,165.0755,161.0400,3,-2.36
+pair,fp32_scalar_nbody,6,114.7770,108.9965,4,-5.21
+square,fp32_scalar_nbody,0,783.2980,735.7400,4,-5.97
+square,fp32_scalar_nbody,4,164.8925,140.2475,4,-14.95
+square,fp32_scalar_nbody,6,115.0485,105.2265,4,-8.64
+flush,fp32_scalar_nbody,0,780.8290,745.9005,4,-4.53
+flush,fp32_scalar_nbody,4,165.1230,138.7045,4,-16.03
+flush,fp32_scalar_nbody,6,116.1055,102.0040,4,-12.61
+splat,fp32_scalar_nbody,0,780.3695,742.0990,4,-4.86
+splat,fp32_scalar_nbody,4,166.0975,123.1185,4,-25.81
+splat,fp32_scalar_nbody,6,115.2365,93.3620,4,-19.02
+early,fp64_scalar_matmul,0,73.6050,75.6845,1,3.15
+early,fp64_scalar_matmul,4,8.9815,9.0015,1,0.74
+early,fp64_scalar_matmul,6,8.3205,8.2090,2,-0.84

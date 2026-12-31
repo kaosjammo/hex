@@ -1,0 +1,9 @@
+instruction,form,records,differences
+ADDSS,register,49152,0
+SUBSS,register,49152,0
+ADDSD,register,49152,0
+SUBSD,register,49152,0
+ADDSS,memory,49152,0
+SUBSS,memory,49152,0
+ADDSD,memory,49152,0
+SUBSD,memory,49152,0

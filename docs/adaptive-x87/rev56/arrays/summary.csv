@@ -1,0 +1,7 @@
+kernel,n_per_engine,reduced_ms,candidate_ms,reduced_over_candidate,reduced_matches_native
+sum53,20,1.03165,0.48970,2.107,yes
+dot53,20,2.09685,1.27845,1.640,yes
+normArray53,20,2.11655,0.62925,3.364,no
+sum64,20,1.03275,0.46305,2.230,yes
+dot64,20,2.08790,1.31245,1.591,yes
+normArray64,20,2.09995,0.67505,3.111,no

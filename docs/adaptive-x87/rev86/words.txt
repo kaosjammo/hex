@@ -1,0 +1,14 @@
+[HEX] hot=0 engine=2 chain=1 ibc=1 regpin=1 deadflags=1 trace=1 cache_mb=64 profile=0 diag_no_barriers=0 host_arm64_features=lse,lrcpc,crc32,dp,crypto,jscvt,sve,sve2,lse2 mt=0
+d816bff31874d64d0cf04f915cd6fd20793457f7351aca7a43d9204658b248ab  words-max-1.txt
+[HEX] hot=0 engine=2 chain=1 ibc=1 regpin=1 deadflags=1 trace=0 cache_mb=64 profile=0 diag_no_barriers=0 host_arm64_features=lse,lrcpc,crc32,dp,crypto,jscvt,sve,sve2,lse2 mt=0
+d816bff31874d64d0cf04f915cd6fd20793457f7351aca7a43d9204658b248ab  words-max-0.txt
+[HEX] hot=0 engine=2 chain=1 ibc=1 regpin=1 deadflags=1 trace=1 cache_mb=64 profile=0 diag_no_barriers=0 host_arm64_features=crc32,crypto mt=0
+d816bff31874d64d0cf04f915cd6fd20793457f7351aca7a43d9204658b248ab  words-cortex-a53-1.txt
+[HEX] hot=0 engine=2 chain=1 ibc=1 regpin=1 deadflags=1 trace=0 cache_mb=64 profile=0 diag_no_barriers=0 host_arm64_features=crc32,crypto mt=0
+d816bff31874d64d0cf04f915cd6fd20793457f7351aca7a43d9204658b248ab  words-cortex-a53-0.txt
+3bd97bb2b76cc7a6005bba8ee30f0f1e2cd3b994e61a702d36ef700f3503fae1  words-native
+d816bff31874d64d0cf04f915cd6fd20793457f7351aca7a43d9204658b248ab  words-native.txt
+2aa0cf03a40fe30f270b32c69464646fe739e876e25228b17b83cd9a0069dac7  words.exe
+35ca8f575982f40241cb650db2ca61095e79c662e3797bfe5f284749fde515ac  direct.dll
+d816bff31874d64d0cf04f915cd6fd20793457f7351aca7a43d9204658b248ab  words-replay/words-0.stream
+d816bff31874d64d0cf04f915cd6fd20793457f7351aca7a43d9204658b248ab  words-replay/words-1.stream

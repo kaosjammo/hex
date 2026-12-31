@@ -1,0 +1,1 @@
+013c:trace:loaddll:build_module Loaded L"C:\\windows\\system32\\ha0dc-c.dll" at 000000117E990000: native

@@ -1,0 +1,8 @@
+0140:trace:loaddll:build_module Loaded L"C:\\windows\\system32\\h3654-r.dll" at 00000000BB3B0000: native
+00f8:trace:loaddll:build_module Loaded L"C:\\windows\\system32\\h3654-r.dll" at 0000000C0DE10000: native
+00fc:trace:loaddll:build_module Loaded L"C:\\windows\\system32\\h3654-r.dll" at 0000001F2F050000: native
+00f4:trace:loaddll:build_module Loaded L"C:\\windows\\system32\\h3654-r.dll" at 000000143CBB0000: native
+00fc:trace:loaddll:build_module Loaded L"C:\\windows\\system32\\h3654-c.dll" at 000000074E1F0000: native
+00f8:trace:loaddll:build_module Loaded L"C:\\windows\\system32\\h3654-c.dll" at 0000001E50110000: native
+00f4:trace:loaddll:build_module Loaded L"C:\\windows\\system32\\h3654-c.dll" at 0000001877C10000: native
+00fc:trace:loaddll:build_module Loaded L"C:\\windows\\system32\\h3654-c.dll" at 0000000137D20000: native

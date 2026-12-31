@@ -1,0 +1,5 @@
+instruction,records,pending,differences,status,tags,registers
+FPREM,196608,75840,0,0,0,0
+FPREM1,196608,76416,0,0,0,0
+FSCALE,196608,89376,0,0,0,0
+FXTRACT,196608,49152,0,0,0,0

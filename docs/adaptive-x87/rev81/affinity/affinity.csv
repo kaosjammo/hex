@@ -1,0 +1,13 @@
+cpu,kernel,n_per_engine,reduced_ms,candidate_ms,reduced_over_candidate
+0,statusAX,10,4.63425,2.38340,1.944
+0,statusMemory,10,1.94890,1.79545,1.085
+0,clearStatus,10,1.94120,1.63700,1.186
+0,compareCarry,10,9.50110,6.67340,1.424
+4,statusAX,10,1.58670,0.75970,2.089
+4,statusMemory,10,1.41650,1.39875,1.013
+4,clearStatus,10,0.58510,0.59855,0.978
+4,compareCarry,10,3.14435,2.65480,1.184
+6,statusAX,10,1.46955,0.72305,2.032
+6,statusMemory,10,1.30400,1.30580,0.999
+6,clearStatus,10,0.53535,0.55765,0.960
+6,compareCarry,10,2.88695,2.45255,1.177

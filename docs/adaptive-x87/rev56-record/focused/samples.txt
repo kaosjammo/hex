@@ -1,0 +1,1632 @@
+1 reduced X87 norm53 trial=0 ms=1.7666 result=402aea0000000000 sw=0000
+1 reduced X87 add64 trial=0 ms=0.6884 result=401d6a0000000000 sw=0000
+1 reduced X87 inexact53 trial=0 ms=0.7326 result=40c388a00000287d sw=0000
+1 reduced X87 tiny64 trial=0 ms=0.6919 result=3ff4000000000000 sw=0000
+1 reduced X87 round24 trial=0 ms=0.6529 result=3ff40c3500000000 sw=0000
+1 reduced X87 negative53 trial=0 ms=0.6238 result=3fdf2c0000000000 sw=0000
+1 reduced X87 directed64 trial=0 ms=1.6223 result=40c388a000004196 sw=0000
+1 reduced X87 wide53 trial=0 ms=0.6675 result=3ff4000000000000 sw=0000
+1 reduced X87 fallback64 trial=0 ms=1.5731 result=c0c3876000004191 sw=0000
+1 reduced X87 opposite64 trial=0 ms=1.6201 result=3ff18effffff63c0 sw=0000
+1 reduced X87 truncate53 trial=0 ms=1.8453 result=40c3889fffff903f sw=0000
+1 reduced X87 subnormal53 trial=0 ms=0.7244 result=3ff4000000000000 sw=0000
+1 reduced X87 subnormalUp53 trial=0 ms=1.8394 result=3ff4000000000000 sw=0000
+1 reduced X87 mixed64 trial=0 ms=1.8955 result=40c388a00000287d sw=0000
+1 reduced DIV d1000000007 trial=0 ms=27.3040 result=000000003a48b117:6d59004d26e1ea66
+1 reduced DIV d4294967297 trial=0 ms=24.5553 result=000000004da1afa4:d866dacfdbc3dc7d
+1 reduced DIV d16476488873943399191 trial=0 ms=19.0789 result=ba88fab439905021:f352b9e87b398088
+1 reduced X87 norm53 trial=1 ms=1.4647 result=402aea0000000000 sw=0000
+1 reduced X87 add64 trial=1 ms=0.5714 result=401d6a0000000000 sw=0000
+1 reduced X87 inexact53 trial=1 ms=0.5712 result=40c388a00000287d sw=0000
+1 reduced X87 tiny64 trial=1 ms=0.6264 result=3ff4000000000000 sw=0000
+1 reduced X87 round24 trial=1 ms=0.5539 result=3ff40c3500000000 sw=0000
+1 reduced X87 negative53 trial=1 ms=0.5557 result=3fdf2c0000000000 sw=0000
+1 reduced X87 directed64 trial=1 ms=1.3935 result=40c388a000004196 sw=0000
+1 reduced X87 wide53 trial=1 ms=0.5558 result=3ff4000000000000 sw=0000
+1 reduced X87 fallback64 trial=1 ms=1.4127 result=c0c3876000004191 sw=0000
+1 reduced X87 opposite64 trial=1 ms=1.3984 result=3ff18effffff63c0 sw=0000
+1 reduced X87 truncate53 trial=1 ms=1.3966 result=40c3889fffff903f sw=0000
+1 reduced X87 subnormal53 trial=1 ms=0.5705 result=3ff4000000000000 sw=0000
+1 reduced X87 subnormalUp53 trial=1 ms=1.3953 result=3ff4000000000000 sw=0000
+1 reduced X87 mixed64 trial=1 ms=1.4141 result=40c388a00000287d sw=0000
+1 reduced DIV d1000000007 trial=1 ms=21.9061 result=000000003a48b117:6d59004d26e1ea66
+1 reduced DIV d4294967297 trial=1 ms=21.9325 result=000000004da1afa4:d866dacfdbc3dc7d
+1 reduced DIV d16476488873943399191 trial=1 ms=17.6156 result=ba88fab439905021:f352b9e87b398088
+1 reduced X87 norm53 trial=2 ms=1.3713 result=402aea0000000000 sw=0000
+1 reduced X87 add64 trial=2 ms=0.5378 result=401d6a0000000000 sw=0000
+1 reduced X87 inexact53 trial=2 ms=0.5368 result=40c388a00000287d sw=0000
+1 reduced X87 tiny64 trial=2 ms=0.5344 result=3ff4000000000000 sw=0000
+1 reduced X87 round24 trial=2 ms=0.5548 result=3ff40c3500000000 sw=0000
+1 reduced X87 negative53 trial=2 ms=0.5325 result=3fdf2c0000000000 sw=0000
+1 reduced X87 directed64 trial=2 ms=1.3446 result=40c388a000004196 sw=0000
+1 reduced X87 wide53 trial=2 ms=0.5311 result=3ff4000000000000 sw=0000
+1 reduced X87 fallback64 trial=2 ms=1.3446 result=c0c3876000004191 sw=0000
+1 reduced X87 opposite64 trial=2 ms=1.3933 result=3ff18effffff63c0 sw=0000
+1 reduced X87 truncate53 trial=2 ms=1.3243 result=40c3889fffff903f sw=0000
+1 reduced X87 subnormal53 trial=2 ms=0.5267 result=3ff4000000000000 sw=0000
+1 reduced X87 subnormalUp53 trial=2 ms=1.3407 result=3ff4000000000000 sw=0000
+1 reduced X87 mixed64 trial=2 ms=1.3506 result=40c388a00000287d sw=0000
+1 reduced DIV d1000000007 trial=2 ms=21.0288 result=000000003a48b117:6d59004d26e1ea66
+1 reduced DIV d4294967297 trial=2 ms=21.0865 result=000000004da1afa4:d866dacfdbc3dc7d
+1 reduced DIV d16476488873943399191 trial=2 ms=17.7156 result=ba88fab439905021:f352b9e87b398088
+1 reduced X87 norm53 trial=3 ms=1.3594 result=402aea0000000000 sw=0000
+1 reduced X87 add64 trial=3 ms=0.5224 result=401d6a0000000000 sw=0000
+1 reduced X87 inexact53 trial=3 ms=0.5264 result=40c388a00000287d sw=0000
+1 reduced X87 tiny64 trial=3 ms=0.5519 result=3ff4000000000000 sw=0000
+1 reduced X87 round24 trial=3 ms=0.5286 result=3ff40c3500000000 sw=0000
+1 reduced X87 negative53 trial=3 ms=0.5240 result=3fdf2c0000000000 sw=0000
+1 reduced X87 directed64 trial=3 ms=1.3243 result=40c388a000004196 sw=0000
+1 reduced X87 wide53 trial=3 ms=0.5270 result=3ff4000000000000 sw=0000
+1 reduced X87 fallback64 trial=3 ms=1.3491 result=c0c3876000004191 sw=0000
+1 reduced X87 opposite64 trial=3 ms=1.3213 result=3ff18effffff63c0 sw=0000
+1 reduced X87 truncate53 trial=3 ms=1.3243 result=40c3889fffff903f sw=0000
+1 reduced X87 subnormal53 trial=3 ms=0.5269 result=3ff4000000000000 sw=0000
+1 reduced X87 subnormalUp53 trial=3 ms=1.3253 result=3ff4000000000000 sw=0000
+1 reduced X87 mixed64 trial=3 ms=1.3543 result=40c388a00000287d sw=0000
+1 reduced DIV d1000000007 trial=3 ms=21.2533 result=000000003a48b117:6d59004d26e1ea66
+1 reduced DIV d4294967297 trial=3 ms=21.4375 result=000000004da1afa4:d866dacfdbc3dc7d
+1 reduced DIV d16476488873943399191 trial=3 ms=17.2842 result=ba88fab439905021:f352b9e87b398088
+1 reduced X87 norm53 trial=4 ms=1.3607 result=402aea0000000000 sw=0000
+1 reduced X87 add64 trial=4 ms=0.5269 result=401d6a0000000000 sw=0000
+1 reduced X87 inexact53 trial=4 ms=0.5240 result=40c388a00000287d sw=0000
+1 reduced X87 tiny64 trial=4 ms=0.5271 result=3ff4000000000000 sw=0000
+1 reduced X87 round24 trial=4 ms=0.5282 result=3ff40c3500000000 sw=0000
+1 reduced X87 negative53 trial=4 ms=0.5269 result=3fdf2c0000000000 sw=0000
+1 reduced X87 directed64 trial=4 ms=1.3486 result=40c388a000004196 sw=0000
+1 reduced X87 wide53 trial=4 ms=0.5288 result=3ff4000000000000 sw=0000
+1 reduced X87 fallback64 trial=4 ms=1.3214 result=c0c3876000004191 sw=0000
+1 reduced X87 opposite64 trial=4 ms=1.3243 result=3ff18effffff63c0 sw=0000
+1 reduced X87 truncate53 trial=4 ms=1.3499 result=40c3889fffff903f sw=0000
+1 reduced X87 subnormal53 trial=4 ms=0.5285 result=3ff4000000000000 sw=0000
+1 reduced X87 subnormalUp53 trial=4 ms=1.3214 result=3ff4000000000000 sw=0000
+1 reduced X87 mixed64 trial=4 ms=1.3608 result=40c388a00000287d sw=0000
+1 reduced DIV d1000000007 trial=4 ms=21.0657 result=000000003a48b117:6d59004d26e1ea66
+1 reduced DIV d4294967297 trial=4 ms=20.9913 result=000000004da1afa4:d866dacfdbc3dc7d
+1 reduced DIV d16476488873943399191 trial=4 ms=17.3008 result=ba88fab439905021:f352b9e87b398088
+1 reduced X87 norm53 trial=5 ms=1.3638 result=402aea0000000000 sw=0000
+1 reduced X87 add64 trial=5 ms=0.5209 result=401d6a0000000000 sw=0000
+1 reduced X87 inexact53 trial=5 ms=0.5291 result=40c388a00000287d sw=0000
+1 reduced X87 tiny64 trial=5 ms=0.5237 result=3ff4000000000000 sw=0000
+1 reduced X87 round24 trial=5 ms=0.5239 result=3ff40c3500000000 sw=0000
+1 reduced X87 negative53 trial=5 ms=0.5266 result=3fdf2c0000000000 sw=0000
+1 reduced X87 directed64 trial=5 ms=1.3494 result=40c388a000004196 sw=0000
+1 reduced X87 wide53 trial=5 ms=0.5266 result=3ff4000000000000 sw=0000
+1 reduced X87 fallback64 trial=5 ms=1.3214 result=c0c3876000004191 sw=0000
+1 reduced X87 opposite64 trial=5 ms=1.3213 result=3ff18effffff63c0 sw=0000
+1 reduced X87 truncate53 trial=5 ms=1.3495 result=40c3889fffff903f sw=0000
+1 reduced X87 subnormal53 trial=5 ms=0.5238 result=3ff4000000000000 sw=0000
+1 reduced X87 subnormalUp53 trial=5 ms=1.3214 result=3ff4000000000000 sw=0000
+1 reduced X87 mixed64 trial=5 ms=1.3662 result=40c388a00000287d sw=0000
+1 reduced DIV d1000000007 trial=5 ms=21.5072 result=000000003a48b117:6d59004d26e1ea66
+1 reduced DIV d4294967297 trial=5 ms=21.5843 result=000000004da1afa4:d866dacfdbc3dc7d
+1 reduced DIV d16476488873943399191 trial=5 ms=17.5093 result=ba88fab439905021:f352b9e87b398088
+1 candidate X87 norm53 trial=0 ms=0.7363 result=402aea0000000000 sw=0000
+1 candidate X87 add64 trial=0 ms=0.7373 result=401d6a0000000000 sw=0000
+1 candidate X87 inexact53 trial=0 ms=0.7725 result=40c388a00000287d sw=0020
+1 candidate X87 tiny64 trial=0 ms=0.6406 result=3ff4000000000000 sw=0020
+1 candidate X87 round24 trial=0 ms=0.6394 result=3ff4000000000000 sw=0020
+1 candidate X87 negative53 trial=0 ms=0.6075 result=3fdf2c0000000000 sw=0000
+1 candidate X87 directed64 trial=0 ms=0.7263 result=40c3889fffff903f sw=0020
+1 candidate X87 wide53 trial=0 ms=0.6388 result=3ff4000000000000 sw=0020
+1 candidate X87 fallback64 trial=0 ms=0.6208 result=c0c3875fffff9053 sw=0020
+1 candidate X87 opposite64 trial=0 ms=0.6866 result=3ff18f000000ea60 sw=0220
+1 candidate X87 truncate53 trial=0 ms=0.6713 result=40c3889fffff903f sw=0020
+1 candidate X87 subnormal53 trial=0 ms=0.5870 result=3ff4000000000000 sw=0022
+1 candidate X87 subnormalUp53 trial=0 ms=0.5675 result=3ff40000000186a0 sw=0022
+1 candidate X87 mixed64 trial=0 ms=0.5839 result=40c388a00000287d sw=0220
+1 candidate DIV d1000000007 trial=0 ms=1.8254 result=000000003a48b117:6d59004d26e1ea66
+1 candidate DIV d4294967297 trial=0 ms=2.6835 result=000000004da1afa4:d866dacfdbc3dc7d
+1 candidate DIV d16476488873943399191 trial=0 ms=14.8761 result=ba88fab439905021:f352b9e87b398088
+1 candidate X87 norm53 trial=1 ms=0.6523 result=402aea0000000000 sw=0000
+1 candidate X87 add64 trial=1 ms=0.6118 result=401d6a0000000000 sw=0000
+1 candidate X87 inexact53 trial=1 ms=0.6945 result=40c388a00000287d sw=0020
+1 candidate X87 tiny64 trial=1 ms=0.6391 result=3ff4000000000000 sw=0020
+1 candidate X87 round24 trial=1 ms=0.6383 result=3ff4000000000000 sw=0020
+1 candidate X87 negative53 trial=1 ms=0.6083 result=3fdf2c0000000000 sw=0000
+1 candidate X87 directed64 trial=1 ms=0.6207 result=40c3889fffff903f sw=0020
+1 candidate X87 wide53 trial=1 ms=0.6389 result=3ff4000000000000 sw=0020
+1 candidate X87 fallback64 trial=1 ms=0.6836 result=c0c3875fffff9053 sw=0020
+1 candidate X87 opposite64 trial=1 ms=0.5983 result=3ff18f000000ea60 sw=0220
+1 candidate X87 truncate53 trial=1 ms=0.6021 result=40c3889fffff903f sw=0020
+1 candidate X87 subnormal53 trial=1 ms=0.5864 result=3ff4000000000000 sw=0022
+1 candidate X87 subnormalUp53 trial=1 ms=0.5673 result=3ff40000000186a0 sw=0022
+1 candidate X87 mixed64 trial=1 ms=0.5810 result=40c388a00000287d sw=0220
+1 candidate DIV d1000000007 trial=1 ms=2.5532 result=000000003a48b117:6d59004d26e1ea66
+1 candidate DIV d4294967297 trial=1 ms=2.9603 result=000000004da1afa4:d866dacfdbc3dc7d
+1 candidate DIV d16476488873943399191 trial=1 ms=12.6605 result=ba88fab439905021:f352b9e87b398088
+1 candidate X87 norm53 trial=2 ms=0.5837 result=402aea0000000000 sw=0000
+1 candidate X87 add64 trial=2 ms=0.5892 result=401d6a0000000000 sw=0000
+1 candidate X87 inexact53 trial=2 ms=0.5925 result=40c388a00000287d sw=0020
+1 candidate X87 tiny64 trial=2 ms=0.5867 result=3ff4000000000000 sw=0020
+1 candidate X87 round24 trial=2 ms=0.6117 result=3ff4000000000000 sw=0020
+1 candidate X87 negative53 trial=2 ms=0.5879 result=3fdf2c0000000000 sw=0000
+1 candidate X87 directed64 trial=2 ms=0.5549 result=40c3889fffff903f sw=0020
+1 candidate X87 wide53 trial=2 ms=0.5482 result=3ff4000000000000 sw=0020
+1 candidate X87 fallback64 trial=2 ms=0.5568 result=c0c3875fffff9053 sw=0020
+1 candidate X87 opposite64 trial=2 ms=0.5507 result=3ff18f000000ea60 sw=0220
+1 candidate X87 truncate53 trial=2 ms=0.5546 result=40c3889fffff903f sw=0020
+1 candidate X87 subnormal53 trial=2 ms=0.5700 result=3ff4000000000000 sw=0022
+1 candidate X87 subnormalUp53 trial=2 ms=0.5509 result=3ff40000000186a0 sw=0022
+1 candidate X87 mixed64 trial=2 ms=0.5492 result=40c388a00000287d sw=0220
+1 candidate DIV d1000000007 trial=2 ms=1.6395 result=000000003a48b117:6d59004d26e1ea66
+1 candidate DIV d4294967297 trial=2 ms=2.4315 result=000000004da1afa4:d866dacfdbc3dc7d
+1 candidate DIV d16476488873943399191 trial=2 ms=11.6346 result=ba88fab439905021:f352b9e87b398088
+1 candidate X87 norm53 trial=3 ms=0.5096 result=402aea0000000000 sw=0000
+1 candidate X87 add64 trial=3 ms=0.5106 result=401d6a0000000000 sw=0000
+1 candidate X87 inexact53 trial=3 ms=0.5052 result=40c388a00000287d sw=0020
+1 candidate X87 tiny64 trial=3 ms=0.4992 result=3ff4000000000000 sw=0020
+1 candidate X87 round24 trial=3 ms=0.5000 result=3ff4000000000000 sw=0020
+1 candidate X87 negative53 trial=3 ms=0.5233 result=3fdf2c0000000000 sw=0000
+1 candidate X87 directed64 trial=3 ms=0.5057 result=40c3889fffff903f sw=0020
+1 candidate X87 wide53 trial=3 ms=0.4999 result=3ff4000000000000 sw=0020
+1 candidate X87 fallback64 trial=3 ms=0.5073 result=c0c3875fffff9053 sw=0020
+1 candidate X87 opposite64 trial=3 ms=0.5020 result=3ff18f000000ea60 sw=0220
+1 candidate X87 truncate53 trial=3 ms=0.5055 result=40c3889fffff903f sw=0020
+1 candidate X87 subnormal53 trial=3 ms=0.5009 result=3ff4000000000000 sw=0022
+1 candidate X87 subnormalUp53 trial=3 ms=0.5284 result=3ff40000000186a0 sw=0022
+1 candidate X87 mixed64 trial=3 ms=0.5052 result=40c388a00000287d sw=0220
+1 candidate DIV d1000000007 trial=3 ms=1.4940 result=000000003a48b117:6d59004d26e1ea66
+1 candidate DIV d4294967297 trial=3 ms=2.2174 result=000000004da1afa4:d866dacfdbc3dc7d
+1 candidate DIV d16476488873943399191 trial=3 ms=10.5449 result=ba88fab439905021:f352b9e87b398088
+1 candidate X87 norm53 trial=4 ms=0.4732 result=402aea0000000000 sw=0000
+1 candidate X87 add64 trial=4 ms=0.4807 result=401d6a0000000000 sw=0000
+1 candidate X87 inexact53 trial=4 ms=0.5033 result=40c388a00000287d sw=0020
+1 candidate X87 tiny64 trial=4 ms=0.4786 result=3ff4000000000000 sw=0020
+1 candidate X87 round24 trial=4 ms=0.4791 result=3ff4000000000000 sw=0020
+1 candidate X87 negative53 trial=4 ms=0.4979 result=3fdf2c0000000000 sw=0000
+1 candidate X87 directed64 trial=4 ms=0.4848 result=40c3889fffff903f sw=0020
+1 candidate X87 wide53 trial=4 ms=0.4791 result=3ff4000000000000 sw=0020
+1 candidate X87 fallback64 trial=4 ms=0.4860 result=c0c3875fffff9053 sw=0020
+1 candidate X87 opposite64 trial=4 ms=0.4802 result=3ff18f000000ea60 sw=0220
+1 candidate X87 truncate53 trial=4 ms=0.5050 result=40c3889fffff903f sw=0020
+1 candidate X87 subnormal53 trial=4 ms=0.4786 result=3ff4000000000000 sw=0022
+1 candidate X87 subnormalUp53 trial=4 ms=0.4971 result=3ff40000000186a0 sw=0022
+1 candidate X87 mixed64 trial=4 ms=0.4787 result=40c388a00000287d sw=0220
+1 candidate DIV d1000000007 trial=4 ms=1.4305 result=000000003a48b117:6d59004d26e1ea66
+1 candidate DIV d4294967297 trial=4 ms=2.1238 result=000000004da1afa4:d866dacfdbc3dc7d
+1 candidate DIV d16476488873943399191 trial=4 ms=9.8496 result=ba88fab439905021:f352b9e87b398088
+1 candidate X87 norm53 trial=5 ms=0.4512 result=402aea0000000000 sw=0000
+1 candidate X87 add64 trial=5 ms=0.4583 result=401d6a0000000000 sw=0000
+1 candidate X87 inexact53 trial=5 ms=0.4876 result=40c388a00000287d sw=0020
+1 candidate X87 tiny64 trial=5 ms=0.4573 result=3ff4000000000000 sw=0020
+1 candidate X87 round24 trial=5 ms=0.4559 result=3ff4000000000000 sw=0020
+1 candidate X87 negative53 trial=5 ms=0.4586 result=3fdf2c0000000000 sw=0000
+1 candidate X87 directed64 trial=5 ms=0.4607 result=40c3889fffff903f sw=0020
+1 candidate X87 wide53 trial=5 ms=0.4562 result=3ff4000000000000 sw=0020
+1 candidate X87 fallback64 trial=5 ms=0.4629 result=c0c3875fffff9053 sw=0020
+1 candidate X87 opposite64 trial=5 ms=0.4581 result=3ff18f000000ea60 sw=0220
+1 candidate X87 truncate53 trial=5 ms=0.4867 result=40c3889fffff903f sw=0020
+1 candidate X87 subnormal53 trial=5 ms=0.4562 result=3ff4000000000000 sw=0022
+1 candidate X87 subnormalUp53 trial=5 ms=0.4580 result=3ff40000000186a0 sw=0022
+1 candidate X87 mixed64 trial=5 ms=0.4552 result=40c388a00000287d sw=0220
+1 candidate DIV d1000000007 trial=5 ms=1.3637 result=000000003a48b117:6d59004d26e1ea66
+1 candidate DIV d4294967297 trial=5 ms=2.0327 result=000000004da1afa4:d866dacfdbc3dc7d
+1 candidate DIV d16476488873943399191 trial=5 ms=9.7389 result=ba88fab439905021:f352b9e87b398088
+2 candidate X87 norm53 trial=0 ms=0.7650 result=402aea0000000000 sw=0000
+2 candidate X87 add64 trial=0 ms=0.7320 result=401d6a0000000000 sw=0000
+2 candidate X87 inexact53 trial=0 ms=0.7318 result=40c388a00000287d sw=0020
+2 candidate X87 tiny64 trial=0 ms=0.7069 result=3ff4000000000000 sw=0020
+2 candidate X87 round24 trial=0 ms=0.6394 result=3ff4000000000000 sw=0020
+2 candidate X87 negative53 trial=0 ms=0.6394 result=3fdf2c0000000000 sw=0000
+2 candidate X87 directed64 trial=0 ms=0.7441 result=40c3889fffff903f sw=0020
+2 candidate X87 wide53 trial=0 ms=0.6394 result=3ff4000000000000 sw=0020
+2 candidate X87 fallback64 trial=0 ms=0.6713 result=c0c3875fffff9053 sw=0020
+2 candidate X87 opposite64 trial=0 ms=0.6168 result=3ff18f000000ea60 sw=0220
+2 candidate X87 truncate53 trial=0 ms=0.7112 result=40c3889fffff903f sw=0020
+2 candidate X87 subnormal53 trial=0 ms=0.6396 result=3ff4000000000000 sw=0022
+2 candidate X87 subnormalUp53 trial=0 ms=0.6051 result=3ff40000000186a0 sw=0022
+2 candidate X87 mixed64 trial=0 ms=0.6362 result=40c388a00000287d sw=0220
+2 candidate DIV d1000000007 trial=0 ms=1.9446 result=000000003a48b117:6d59004d26e1ea66
+2 candidate DIV d4294967297 trial=0 ms=2.8443 result=000000004da1afa4:d866dacfdbc3dc7d
+2 candidate DIV d16476488873943399191 trial=0 ms=14.8723 result=ba88fab439905021:f352b9e87b398088
+2 candidate X87 norm53 trial=1 ms=0.6776 result=402aea0000000000 sw=0000
+2 candidate X87 add64 trial=1 ms=0.6134 result=401d6a0000000000 sw=0000
+2 candidate X87 inexact53 trial=1 ms=0.6577 result=40c388a00000287d sw=0020
+2 candidate X87 tiny64 trial=1 ms=0.6399 result=3ff4000000000000 sw=0020
+2 candidate X87 round24 trial=1 ms=0.6398 result=3ff4000000000000 sw=0020
+2 candidate X87 negative53 trial=1 ms=0.6523 result=3fdf2c0000000000 sw=0000
+2 candidate X87 directed64 trial=1 ms=0.6705 result=40c3889fffff903f sw=0020
+2 candidate X87 wide53 trial=1 ms=0.6343 result=3ff4000000000000 sw=0020
+2 candidate X87 fallback64 trial=1 ms=0.5695 result=c0c3875fffff9053 sw=0020
+2 candidate X87 opposite64 trial=1 ms=0.5995 result=3ff18f000000ea60 sw=0220
+2 candidate X87 truncate53 trial=1 ms=0.5628 result=40c3889fffff903f sw=0020
+2 candidate X87 subnormal53 trial=1 ms=0.5883 result=3ff4000000000000 sw=0022
+2 candidate X87 subnormalUp53 trial=1 ms=0.5546 result=3ff40000000186a0 sw=0022
+2 candidate X87 mixed64 trial=1 ms=1.3505 result=40c388a00000287d sw=0220
+2 candidate DIV d1000000007 trial=1 ms=1.7522 result=000000003a48b117:6d59004d26e1ea66
+2 candidate DIV d4294967297 trial=1 ms=2.6142 result=000000004da1afa4:d866dacfdbc3dc7d
+2 candidate DIV d16476488873943399191 trial=1 ms=12.5162 result=ba88fab439905021:f352b9e87b398088
+2 candidate X87 norm53 trial=2 ms=0.5832 result=402aea0000000000 sw=0000
+2 candidate X87 add64 trial=2 ms=0.5905 result=401d6a0000000000 sw=0000
+2 candidate X87 inexact53 trial=2 ms=0.5922 result=40c388a00000287d sw=0020
+2 candidate X87 tiny64 trial=2 ms=0.6079 result=3ff4000000000000 sw=0020
+2 candidate X87 round24 trial=2 ms=0.5898 result=3ff4000000000000 sw=0020
+2 candidate X87 negative53 trial=2 ms=0.5514 result=3fdf2c0000000000 sw=0000
+2 candidate X87 directed64 trial=2 ms=0.5546 result=40c3889fffff903f sw=0020
+2 candidate X87 wide53 trial=2 ms=0.5485 result=3ff4000000000000 sw=0020
+2 candidate X87 fallback64 trial=2 ms=0.5577 result=c0c3875fffff9053 sw=0020
+2 candidate X87 opposite64 trial=2 ms=0.5500 result=3ff18f000000ea60 sw=0220
+2 candidate X87 truncate53 trial=2 ms=0.5736 result=40c3889fffff903f sw=0020
+2 candidate X87 subnormal53 trial=2 ms=0.5492 result=3ff4000000000000 sw=0022
+2 candidate X87 subnormalUp53 trial=2 ms=0.5693 result=3ff40000000186a0 sw=0022
+2 candidate X87 mixed64 trial=2 ms=0.5487 result=40c388a00000287d sw=0220
+2 candidate DIV d1000000007 trial=2 ms=1.6395 result=000000003a48b117:6d59004d26e1ea66
+2 candidate DIV d4294967297 trial=2 ms=2.4308 result=000000004da1afa4:d866dacfdbc3dc7d
+2 candidate DIV d16476488873943399191 trial=2 ms=11.6958 result=ba88fab439905021:f352b9e87b398088
+2 candidate X87 norm53 trial=3 ms=0.5089 result=402aea0000000000 sw=0000
+2 candidate X87 add64 trial=3 ms=0.5190 result=401d6a0000000000 sw=0000
+2 candidate X87 inexact53 trial=3 ms=0.5103 result=40c388a00000287d sw=0020
+2 candidate X87 tiny64 trial=3 ms=0.5004 result=3ff4000000000000 sw=0020
+2 candidate X87 round24 trial=3 ms=0.5197 result=3ff4000000000000 sw=0020
+2 candidate X87 negative53 trial=3 ms=0.5028 result=3fdf2c0000000000 sw=0000
+2 candidate X87 directed64 trial=3 ms=0.5057 result=40c3889fffff903f sw=0020
+2 candidate X87 wide53 trial=3 ms=0.4995 result=3ff4000000000000 sw=0020
+2 candidate X87 fallback64 trial=3 ms=0.5073 result=c0c3875fffff9053 sw=0020
+2 candidate X87 opposite64 trial=3 ms=0.5019 result=3ff18f000000ea60 sw=0220
+2 candidate X87 truncate53 trial=3 ms=0.5070 result=40c3889fffff903f sw=0020
+2 candidate X87 subnormal53 trial=3 ms=0.5006 result=3ff4000000000000 sw=0022
+2 candidate X87 subnormalUp53 trial=3 ms=0.5261 result=3ff40000000186a0 sw=0022
+2 candidate X87 mixed64 trial=3 ms=0.5148 result=40c388a00000287d sw=0220
+2 candidate DIV d1000000007 trial=3 ms=1.4940 result=000000003a48b117:6d59004d26e1ea66
+2 candidate DIV d4294967297 trial=3 ms=2.2189 result=000000004da1afa4:d866dacfdbc3dc7d
+2 candidate DIV d16476488873943399191 trial=3 ms=10.5315 result=ba88fab439905021:f352b9e87b398088
+2 candidate X87 norm53 trial=4 ms=0.4734 result=402aea0000000000 sw=0000
+2 candidate X87 add64 trial=4 ms=0.5000 result=401d6a0000000000 sw=0000
+2 candidate X87 inexact53 trial=4 ms=0.4840 result=40c388a00000287d sw=0020
+2 candidate X87 tiny64 trial=4 ms=0.4782 result=3ff4000000000000 sw=0020
+2 candidate X87 round24 trial=4 ms=0.4788 result=3ff4000000000000 sw=0020
+2 candidate X87 negative53 trial=4 ms=0.4811 result=3fdf2c0000000000 sw=0000
+2 candidate X87 directed64 trial=4 ms=0.4840 result=40c3889fffff903f sw=0020
+2 candidate X87 wide53 trial=4 ms=0.4783 result=3ff4000000000000 sw=0020
+2 candidate X87 fallback64 trial=4 ms=0.4856 result=c0c3875fffff9053 sw=0020
+2 candidate X87 opposite64 trial=4 ms=0.5014 result=3ff18f000000ea60 sw=0220
+2 candidate X87 truncate53 trial=4 ms=0.4837 result=40c3889fffff903f sw=0020
+2 candidate X87 subnormal53 trial=4 ms=0.4781 result=3ff4000000000000 sw=0022
+2 candidate X87 subnormalUp53 trial=4 ms=0.4807 result=3ff40000000186a0 sw=0022
+2 candidate X87 mixed64 trial=4 ms=0.4792 result=40c388a00000287d sw=0220
+2 candidate DIV d1000000007 trial=4 ms=1.4305 result=000000003a48b117:6d59004d26e1ea66
+2 candidate DIV d4294967297 trial=4 ms=2.1093 result=000000004da1afa4:d866dacfdbc3dc7d
+2 candidate DIV d16476488873943399191 trial=4 ms=9.8588 result=ba88fab439905021:f352b9e87b398088
+2 candidate X87 norm53 trial=5 ms=0.4514 result=402aea0000000000 sw=0000
+2 candidate X87 add64 trial=5 ms=0.4908 result=401d6a0000000000 sw=0000
+2 candidate X87 inexact53 trial=5 ms=0.4778 result=40c388a00000287d sw=0020
+2 candidate X87 tiny64 trial=5 ms=0.4564 result=3ff4000000000000 sw=0020
+2 candidate X87 round24 trial=5 ms=0.4557 result=3ff4000000000000 sw=0020
+2 candidate X87 negative53 trial=5 ms=0.4589 result=3fdf2c0000000000 sw=0000
+2 candidate X87 directed64 trial=5 ms=0.4614 result=40c3889fffff903f sw=0020
+2 candidate X87 wide53 trial=5 ms=0.4567 result=3ff4000000000000 sw=0020
+2 candidate X87 fallback64 trial=5 ms=0.4631 result=c0c3875fffff9053 sw=0020
+2 candidate X87 opposite64 trial=5 ms=0.4829 result=3ff18f000000ea60 sw=0220
+2 candidate X87 truncate53 trial=5 ms=0.4611 result=40c3889fffff903f sw=0020
+2 candidate X87 subnormal53 trial=5 ms=0.4557 result=3ff4000000000000 sw=0022
+2 candidate X87 subnormalUp53 trial=5 ms=0.4584 result=3ff40000000186a0 sw=0022
+2 candidate X87 mixed64 trial=5 ms=0.4564 result=40c388a00000287d sw=0220
+2 candidate DIV d1000000007 trial=5 ms=1.3637 result=000000003a48b117:6d59004d26e1ea66
+2 candidate DIV d4294967297 trial=5 ms=2.0309 result=000000004da1afa4:d866dacfdbc3dc7d
+2 candidate DIV d16476488873943399191 trial=5 ms=9.7366 result=ba88fab439905021:f352b9e87b398088
+2 reduced X87 norm53 trial=0 ms=2.1067 result=402aea0000000000 sw=0000
+2 reduced X87 add64 trial=0 ms=0.8354 result=401d6a0000000000 sw=0000
+2 reduced X87 inexact53 trial=0 ms=0.8153 result=40c388a00000287d sw=0000
+2 reduced X87 tiny64 trial=0 ms=0.7249 result=3ff4000000000000 sw=0000
+2 reduced X87 round24 trial=0 ms=0.7452 result=3ff40c3500000000 sw=0000
+2 reduced X87 negative53 trial=0 ms=0.7473 result=3fdf2c0000000000 sw=0000
+2 reduced X87 directed64 trial=0 ms=2.0754 result=40c388a000004196 sw=0000
+2 reduced X87 wide53 trial=0 ms=0.7428 result=3ff4000000000000 sw=0000
+2 reduced X87 fallback64 trial=0 ms=2.0227 result=c0c3876000004191 sw=0000
+2 reduced X87 opposite64 trial=0 ms=1.8297 result=3ff18effffff63c0 sw=0000
+2 reduced X87 truncate53 trial=0 ms=2.1142 result=40c3889fffff903f sw=0000
+2 reduced X87 subnormal53 trial=0 ms=0.8087 result=3ff4000000000000 sw=0000
+2 reduced X87 subnormalUp53 trial=0 ms=2.1349 result=3ff4000000000000 sw=0000
+2 reduced X87 mixed64 trial=0 ms=2.2243 result=40c388a00000287d sw=0000
+2 reduced DIV d1000000007 trial=0 ms=32.6791 result=000000003a48b117:6d59004d26e1ea66
+2 reduced DIV d4294967297 trial=0 ms=27.4843 result=000000004da1afa4:d866dacfdbc3dc7d
+2 reduced DIV d16476488873943399191 trial=0 ms=20.2539 result=ba88fab439905021:f352b9e87b398088
+2 reduced X87 norm53 trial=1 ms=1.5654 result=402aea0000000000 sw=0000
+2 reduced X87 add64 trial=1 ms=0.5964 result=401d6a0000000000 sw=0000
+2 reduced X87 inexact53 trial=1 ms=0.6008 result=40c388a00000287d sw=0000
+2 reduced X87 tiny64 trial=1 ms=0.6005 result=3ff4000000000000 sw=0000
+2 reduced X87 round24 trial=1 ms=0.5972 result=3ff40c3500000000 sw=0000
+2 reduced X87 negative53 trial=1 ms=0.5954 result=3fdf2c0000000000 sw=0000
+2 reduced X87 directed64 trial=1 ms=1.5236 result=40c388a000004196 sw=0000
+2 reduced X87 wide53 trial=1 ms=0.6009 result=3ff4000000000000 sw=0000
+2 reduced X87 fallback64 trial=1 ms=1.5061 result=c0c3876000004191 sw=0000
+2 reduced X87 opposite64 trial=1 ms=1.5438 result=3ff18effffff63c0 sw=0000
+2 reduced X87 truncate53 trial=1 ms=1.4325 result=40c3889fffff903f sw=0000
+2 reduced X87 subnormal53 trial=1 ms=0.5710 result=3ff4000000000000 sw=0000
+2 reduced X87 subnormalUp53 trial=1 ms=1.4527 result=3ff4000000000000 sw=0000
+2 reduced X87 mixed64 trial=1 ms=1.4832 result=40c388a00000287d sw=0000
+2 reduced DIV d1000000007 trial=1 ms=22.7888 result=000000003a48b117:6d59004d26e1ea66
+2 reduced DIV d4294967297 trial=1 ms=21.8280 result=000000004da1afa4:d866dacfdbc3dc7d
+2 reduced DIV d16476488873943399191 trial=1 ms=17.7058 result=ba88fab439905021:f352b9e87b398088
+2 reduced X87 norm53 trial=2 ms=1.3623 result=402aea0000000000 sw=0000
+2 reduced X87 add64 trial=2 ms=0.5314 result=401d6a0000000000 sw=0000
+2 reduced X87 inexact53 trial=2 ms=0.5296 result=40c388a00000287d sw=0000
+2 reduced X87 tiny64 trial=2 ms=0.5361 result=3ff4000000000000 sw=0000
+2 reduced X87 round24 trial=2 ms=0.5369 result=3ff40c3500000000 sw=0000
+2 reduced X87 negative53 trial=2 ms=0.5562 result=3fdf2c0000000000 sw=0000
+2 reduced X87 directed64 trial=2 ms=1.3446 result=40c388a000004196 sw=0000
+2 reduced X87 wide53 trial=2 ms=0.5364 result=3ff4000000000000 sw=0000
+2 reduced X87 fallback64 trial=2 ms=1.3445 result=c0c3876000004191 sw=0000
+2 reduced X87 opposite64 trial=2 ms=1.3721 result=3ff18effffff63c0 sw=0000
+2 reduced X87 truncate53 trial=2 ms=1.3475 result=40c3889fffff903f sw=0000
+2 reduced X87 subnormal53 trial=2 ms=0.5362 result=3ff4000000000000 sw=0000
+2 reduced X87 subnormalUp53 trial=2 ms=1.3758 result=3ff4000000000000 sw=0000
+2 reduced X87 mixed64 trial=2 ms=1.3634 result=40c388a00000287d sw=0000
+2 reduced DIV d1000000007 trial=2 ms=21.3270 result=000000003a48b117:6d59004d26e1ea66
+2 reduced DIV d4294967297 trial=2 ms=21.5079 result=000000004da1afa4:d866dacfdbc3dc7d
+2 reduced DIV d16476488873943399191 trial=2 ms=17.1574 result=ba88fab439905021:f352b9e87b398088
+2 reduced X87 norm53 trial=3 ms=1.3487 result=402aea0000000000 sw=0000
+2 reduced X87 add64 trial=3 ms=0.5243 result=401d6a0000000000 sw=0000
+2 reduced X87 inexact53 trial=3 ms=0.5253 result=40c388a00000287d sw=0000
+2 reduced X87 tiny64 trial=3 ms=0.5505 result=3ff4000000000000 sw=0000
+2 reduced X87 round24 trial=3 ms=0.5262 result=3ff40c3500000000 sw=0000
+2 reduced X87 negative53 trial=3 ms=0.5266 result=3fdf2c0000000000 sw=0000
+2 reduced X87 directed64 trial=3 ms=1.3243 result=40c388a000004196 sw=0000
+2 reduced X87 wide53 trial=3 ms=0.5265 result=3ff4000000000000 sw=0000
+2 reduced X87 fallback64 trial=3 ms=1.3492 result=c0c3876000004191 sw=0000
+2 reduced X87 opposite64 trial=3 ms=1.3243 result=3ff18effffff63c0 sw=0000
+2 reduced X87 truncate53 trial=3 ms=1.3214 result=40c3889fffff903f sw=0000
+2 reduced X87 subnormal53 trial=3 ms=0.5271 result=3ff4000000000000 sw=0000
+2 reduced X87 subnormalUp53 trial=3 ms=1.3217 result=3ff4000000000000 sw=0000
+2 reduced X87 mixed64 trial=3 ms=1.3545 result=40c388a00000287d sw=0000
+2 reduced DIV d1000000007 trial=3 ms=21.0518 result=000000003a48b117:6d59004d26e1ea66
+2 reduced DIV d4294967297 trial=3 ms=21.5435 result=000000004da1afa4:d866dacfdbc3dc7d
+2 reduced DIV d16476488873943399191 trial=3 ms=17.2317 result=ba88fab439905021:f352b9e87b398088
+2 reduced X87 norm53 trial=4 ms=1.3556 result=402aea0000000000 sw=0000
+2 reduced X87 add64 trial=4 ms=0.5266 result=401d6a0000000000 sw=0000
+2 reduced X87 inexact53 trial=4 ms=0.5269 result=40c388a00000287d sw=0000
+2 reduced X87 tiny64 trial=4 ms=0.5238 result=3ff4000000000000 sw=0000
+2 reduced X87 round24 trial=4 ms=0.5203 result=3ff40c3500000000 sw=0000
+2 reduced X87 negative53 trial=4 ms=0.5202 result=3fdf2c0000000000 sw=0000
+2 reduced X87 directed64 trial=4 ms=1.3243 result=40c388a000004196 sw=0000
+2 reduced X87 wide53 trial=4 ms=0.5518 result=3ff4000000000000 sw=0000
+2 reduced X87 fallback64 trial=4 ms=1.3243 result=c0c3876000004191 sw=0000
+2 reduced X87 opposite64 trial=4 ms=1.3243 result=3ff18effffff63c0 sw=0000
+2 reduced X87 truncate53 trial=4 ms=1.3485 result=40c3889fffff903f sw=0000
+2 reduced X87 subnormal53 trial=4 ms=0.5270 result=3ff4000000000000 sw=0000
+2 reduced X87 subnormalUp53 trial=4 ms=1.3214 result=3ff4000000000000 sw=0000
+2 reduced X87 mixed64 trial=4 ms=1.3651 result=40c388a00000287d sw=0000
+2 reduced DIV d1000000007 trial=4 ms=20.8551 result=000000003a48b117:6d59004d26e1ea66
+2 reduced DIV d4294967297 trial=4 ms=20.8964 result=000000004da1afa4:d866dacfdbc3dc7d
+2 reduced DIV d16476488873943399191 trial=4 ms=17.3164 result=ba88fab439905021:f352b9e87b398088
+2 reduced X87 norm53 trial=5 ms=1.3763 result=402aea0000000000 sw=0000
+2 reduced X87 add64 trial=5 ms=0.5232 result=401d6a0000000000 sw=0000
+2 reduced X87 inexact53 trial=5 ms=0.5267 result=40c388a00000287d sw=0000
+2 reduced X87 tiny64 trial=5 ms=0.5267 result=3ff4000000000000 sw=0000
+2 reduced X87 round24 trial=5 ms=0.5271 result=3ff40c3500000000 sw=0000
+2 reduced X87 negative53 trial=5 ms=0.5270 result=3fdf2c0000000000 sw=0000
+2 reduced X87 directed64 trial=5 ms=1.3485 result=40c388a000004196 sw=0000
+2 reduced X87 wide53 trial=5 ms=0.5283 result=3ff4000000000000 sw=0000
+2 reduced X87 fallback64 trial=5 ms=1.3214 result=c0c3876000004191 sw=0000
+2 reduced X87 opposite64 trial=5 ms=1.3214 result=3ff18effffff63c0 sw=0000
+2 reduced X87 truncate53 trial=5 ms=1.3459 result=40c3889fffff903f sw=0000
+2 reduced X87 subnormal53 trial=5 ms=0.5270 result=3ff4000000000000 sw=0000
+2 reduced X87 subnormalUp53 trial=5 ms=1.3243 result=3ff4000000000000 sw=0000
+2 reduced X87 mixed64 trial=5 ms=1.3416 result=40c388a00000287d sw=0000
+2 reduced DIV d1000000007 trial=5 ms=21.1493 result=000000003a48b117:6d59004d26e1ea66
+2 reduced DIV d4294967297 trial=5 ms=20.8497 result=000000004da1afa4:d866dacfdbc3dc7d
+2 reduced DIV d16476488873943399191 trial=5 ms=17.4333 result=ba88fab439905021:f352b9e87b398088
+3 reduced X87 norm53 trial=0 ms=1.9808 result=402aea0000000000 sw=0000
+3 reduced X87 add64 trial=0 ms=0.7128 result=401d6a0000000000 sw=0000
+3 reduced X87 inexact53 trial=0 ms=0.7663 result=40c388a00000287d sw=0000
+3 reduced X87 tiny64 trial=0 ms=0.6744 result=3ff4000000000000 sw=0000
+3 reduced X87 round24 trial=0 ms=0.6570 result=3ff40c3500000000 sw=0000
+3 reduced X87 negative53 trial=0 ms=0.7274 result=3fdf2c0000000000 sw=0000
+3 reduced X87 directed64 trial=0 ms=1.7725 result=40c388a000004196 sw=0000
+3 reduced X87 wide53 trial=0 ms=0.6399 result=3ff4000000000000 sw=0000
+3 reduced X87 fallback64 trial=0 ms=1.7663 result=c0c3876000004191 sw=0000
+3 reduced X87 opposite64 trial=0 ms=2.0478 result=3ff18effffff63c0 sw=0000
+3 reduced X87 truncate53 trial=0 ms=2.3609 result=40c3889fffff903f sw=0000
+3 reduced X87 subnormal53 trial=0 ms=0.7312 result=3ff4000000000000 sw=0000
+3 reduced X87 subnormalUp53 trial=0 ms=1.9952 result=3ff4000000000000 sw=0000
+3 reduced X87 mixed64 trial=0 ms=2.0245 result=40c388a00000287d sw=0000
+3 reduced DIV d1000000007 trial=0 ms=34.0413 result=000000003a48b117:6d59004d26e1ea66
+3 reduced DIV d4294967297 trial=0 ms=27.1696 result=000000004da1afa4:d866dacfdbc3dc7d
+3 reduced DIV d16476488873943399191 trial=0 ms=20.3498 result=ba88fab439905021:f352b9e87b398088
+3 reduced X87 norm53 trial=1 ms=1.5370 result=402aea0000000000 sw=0000
+3 reduced X87 add64 trial=1 ms=0.5953 result=401d6a0000000000 sw=0000
+3 reduced X87 inexact53 trial=1 ms=0.5992 result=40c388a00000287d sw=0000
+3 reduced X87 tiny64 trial=1 ms=0.5942 result=3ff4000000000000 sw=0000
+3 reduced X87 round24 trial=1 ms=0.6134 result=3ff40c3500000000 sw=0000
+3 reduced X87 negative53 trial=1 ms=0.5930 result=3fdf2c0000000000 sw=0000
+3 reduced X87 directed64 trial=1 ms=1.5028 result=40c388a000004196 sw=0000
+3 reduced X87 wide53 trial=1 ms=0.5956 result=3ff4000000000000 sw=0000
+3 reduced X87 fallback64 trial=1 ms=1.5769 result=c0c3876000004191 sw=0000
+3 reduced X87 opposite64 trial=1 ms=1.4325 result=3ff18effffff63c0 sw=0000
+3 reduced X87 truncate53 trial=1 ms=1.4325 result=40c3889fffff903f sw=0000
+3 reduced X87 subnormal53 trial=1 ms=0.6074 result=3ff4000000000000 sw=0000
+3 reduced X87 subnormalUp53 trial=1 ms=1.4357 result=3ff4000000000000 sw=0000
+3 reduced X87 mixed64 trial=1 ms=1.4573 result=40c388a00000287d sw=0000
+3 reduced DIV d1000000007 trial=1 ms=22.9624 result=000000003a48b117:6d59004d26e1ea66
+3 reduced DIV d4294967297 trial=1 ms=22.0465 result=000000004da1afa4:d866dacfdbc3dc7d
+3 reduced DIV d16476488873943399191 trial=1 ms=17.4915 result=ba88fab439905021:f352b9e87b398088
+3 reduced X87 norm53 trial=2 ms=1.3707 result=402aea0000000000 sw=0000
+3 reduced X87 add64 trial=2 ms=0.5360 result=401d6a0000000000 sw=0000
+3 reduced X87 inexact53 trial=2 ms=0.5358 result=40c388a00000287d sw=0000
+3 reduced X87 tiny64 trial=2 ms=0.5515 result=3ff4000000000000 sw=0000
+3 reduced X87 round24 trial=2 ms=0.5359 result=3ff40c3500000000 sw=0000
+3 reduced X87 negative53 trial=2 ms=0.5299 result=3fdf2c0000000000 sw=0000
+3 reduced X87 directed64 trial=2 ms=1.3446 result=40c388a000004196 sw=0000
+3 reduced X87 wide53 trial=2 ms=0.5335 result=3ff4000000000000 sw=0000
+3 reduced X87 fallback64 trial=2 ms=1.3607 result=c0c3876000004191 sw=0000
+3 reduced X87 opposite64 trial=2 ms=1.3475 result=3ff18effffff63c0 sw=0000
+3 reduced X87 truncate53 trial=2 ms=1.3330 result=40c3889fffff903f sw=0000
+3 reduced X87 subnormal53 trial=2 ms=0.5572 result=3ff4000000000000 sw=0000
+3 reduced X87 subnormalUp53 trial=2 ms=1.3476 result=3ff4000000000000 sw=0000
+3 reduced X87 mixed64 trial=2 ms=1.3584 result=40c388a00000287d sw=0000
+3 reduced DIV d1000000007 trial=2 ms=21.8000 result=000000003a48b117:6d59004d26e1ea66
+3 reduced DIV d4294967297 trial=2 ms=21.6370 result=000000004da1afa4:d866dacfdbc3dc7d
+3 reduced DIV d16476488873943399191 trial=2 ms=17.4819 result=ba88fab439905021:f352b9e87b398088
+3 reduced X87 norm53 trial=3 ms=1.3616 result=402aea0000000000 sw=0000
+3 reduced X87 add64 trial=3 ms=0.5224 result=401d6a0000000000 sw=0000
+3 reduced X87 inexact53 trial=3 ms=0.5198 result=40c388a00000287d sw=0000
+3 reduced X87 tiny64 trial=3 ms=0.5276 result=3ff4000000000000 sw=0000
+3 reduced X87 round24 trial=3 ms=0.5282 result=3ff40c3500000000 sw=0000
+3 reduced X87 negative53 trial=3 ms=0.5271 result=3fdf2c0000000000 sw=0000
+3 reduced X87 directed64 trial=3 ms=1.3459 result=40c388a000004196 sw=0000
+3 reduced X87 wide53 trial=3 ms=0.5209 result=3ff4000000000000 sw=0000
+3 reduced X87 fallback64 trial=3 ms=1.3243 result=c0c3876000004191 sw=0000
+3 reduced X87 opposite64 trial=3 ms=1.3504 result=3ff18effffff63c0 sw=0000
+3 reduced X87 truncate53 trial=3 ms=1.3214 result=40c3889fffff903f sw=0000
+3 reduced X87 subnormal53 trial=3 ms=0.5241 result=3ff4000000000000 sw=0000
+3 reduced X87 subnormalUp53 trial=3 ms=1.3252 result=3ff4000000000000 sw=0000
+3 reduced X87 mixed64 trial=3 ms=1.3769 result=40c388a00000287d sw=0000
+3 reduced DIV d1000000007 trial=3 ms=21.6236 result=000000003a48b117:6d59004d26e1ea66
+3 reduced DIV d4294967297 trial=3 ms=21.2911 result=000000004da1afa4:d866dacfdbc3dc7d
+3 reduced DIV d16476488873943399191 trial=3 ms=17.4232 result=ba88fab439905021:f352b9e87b398088
+3 reduced X87 norm53 trial=4 ms=1.3383 result=402aea0000000000 sw=0000
+3 reduced X87 add64 trial=4 ms=0.5238 result=401d6a0000000000 sw=0000
+3 reduced X87 inexact53 trial=4 ms=0.5245 result=40c388a00000287d sw=0000
+3 reduced X87 tiny64 trial=4 ms=0.5514 result=3ff4000000000000 sw=0000
+3 reduced X87 round24 trial=4 ms=0.5198 result=3ff40c3500000000 sw=0000
+3 reduced X87 negative53 trial=4 ms=0.5260 result=3fdf2c0000000000 sw=0000
+3 reduced X87 directed64 trial=4 ms=1.3269 result=40c388a000004196 sw=0000
+3 reduced X87 wide53 trial=4 ms=0.5255 result=3ff4000000000000 sw=0000
+3 reduced X87 fallback64 trial=4 ms=1.3473 result=c0c3876000004191 sw=0000
+3 reduced X87 opposite64 trial=4 ms=1.3243 result=3ff18effffff63c0 sw=0000
+3 reduced X87 truncate53 trial=4 ms=1.3214 result=40c3889fffff903f sw=0000
+3 reduced X87 subnormal53 trial=4 ms=0.5230 result=3ff4000000000000 sw=0000
+3 reduced X87 subnormalUp53 trial=4 ms=1.3481 result=3ff4000000000000 sw=0000
+3 reduced X87 mixed64 trial=4 ms=1.3382 result=40c388a00000287d sw=0000
+3 reduced DIV d1000000007 trial=4 ms=21.4364 result=000000003a48b117:6d59004d26e1ea66
+3 reduced DIV d4294967297 trial=4 ms=21.3230 result=000000004da1afa4:d866dacfdbc3dc7d
+3 reduced DIV d16476488873943399191 trial=4 ms=17.2909 result=ba88fab439905021:f352b9e87b398088
+3 reduced X87 norm53 trial=5 ms=1.3358 result=402aea0000000000 sw=0000
+3 reduced X87 add64 trial=5 ms=0.5518 result=401d6a0000000000 sw=0000
+3 reduced X87 inexact53 trial=5 ms=0.5217 result=40c388a00000287d sw=0000
+3 reduced X87 tiny64 trial=5 ms=0.5231 result=3ff4000000000000 sw=0000
+3 reduced X87 round24 trial=5 ms=0.5265 result=3ff40c3500000000 sw=0000
+3 reduced X87 negative53 trial=5 ms=0.5241 result=3fdf2c0000000000 sw=0000
+3 reduced X87 directed64 trial=5 ms=1.3215 result=40c388a000004196 sw=0000
+3 reduced X87 wide53 trial=5 ms=0.5501 result=3ff4000000000000 sw=0000
+3 reduced X87 fallback64 trial=5 ms=1.3300 result=c0c3876000004191 sw=0000
+3 reduced X87 opposite64 trial=5 ms=1.3243 result=3ff18effffff63c0 sw=0000
+3 reduced X87 truncate53 trial=5 ms=1.3471 result=40c3889fffff903f sw=0000
+3 reduced X87 subnormal53 trial=5 ms=0.5246 result=3ff4000000000000 sw=0000
+3 reduced X87 subnormalUp53 trial=5 ms=1.3214 result=3ff4000000000000 sw=0000
+3 reduced X87 mixed64 trial=5 ms=1.3335 result=40c388a00000287d sw=0000
+3 reduced DIV d1000000007 trial=5 ms=21.7139 result=000000003a48b117:6d59004d26e1ea66
+3 reduced DIV d4294967297 trial=5 ms=21.0280 result=000000004da1afa4:d866dacfdbc3dc7d
+3 reduced DIV d16476488873943399191 trial=5 ms=17.3881 result=ba88fab439905021:f352b9e87b398088
+3 candidate X87 norm53 trial=0 ms=0.8225 result=402aea0000000000 sw=0000
+3 candidate X87 add64 trial=0 ms=0.9256 result=401d6a0000000000 sw=0000
+3 candidate X87 inexact53 trial=0 ms=0.8695 result=40c388a00000287d sw=0020
+3 candidate X87 tiny64 trial=0 ms=0.7588 result=3ff4000000000000 sw=0020
+3 candidate X87 round24 trial=0 ms=0.7585 result=3ff4000000000000 sw=0020
+3 candidate X87 negative53 trial=0 ms=0.7637 result=3fdf2c0000000000 sw=0000
+3 candidate X87 directed64 trial=0 ms=0.8691 result=40c3889fffff903f sw=0020
+3 candidate X87 wide53 trial=0 ms=0.7583 result=3ff4000000000000 sw=0020
+3 candidate X87 fallback64 trial=0 ms=0.7682 result=c0c3875fffff9053 sw=0020
+3 candidate X87 opposite64 trial=0 ms=0.7626 result=3ff18f000000ea60 sw=0220
+3 candidate X87 truncate53 trial=0 ms=0.8730 result=40c3889fffff903f sw=0020
+3 candidate X87 subnormal53 trial=0 ms=0.7602 result=3ff4000000000000 sw=0022
+3 candidate X87 subnormalUp53 trial=0 ms=0.6898 result=3ff40000000186a0 sw=0022
+3 candidate X87 mixed64 trial=0 ms=0.6887 result=40c388a00000287d sw=0220
+3 candidate DIV d1000000007 trial=0 ms=2.2862 result=000000003a48b117:6d59004d26e1ea66
+3 candidate DIV d4294967297 trial=0 ms=3.7133 result=000000004da1afa4:d866dacfdbc3dc7d
+3 candidate DIV d16476488873943399191 trial=0 ms=15.7374 result=ba88fab439905021:f352b9e87b398088
+3 candidate X87 norm53 trial=1 ms=0.6842 result=402aea0000000000 sw=0000
+3 candidate X87 add64 trial=1 ms=0.6915 result=401d6a0000000000 sw=0000
+3 candidate X87 inexact53 trial=1 ms=0.6957 result=40c388a00000287d sw=0020
+3 candidate X87 tiny64 trial=1 ms=0.6873 result=3ff4000000000000 sw=0020
+3 candidate X87 round24 trial=1 ms=0.6872 result=3ff4000000000000 sw=0020
+3 candidate X87 negative53 trial=1 ms=0.7352 result=3fdf2c0000000000 sw=0000
+3 candidate X87 directed64 trial=1 ms=0.6643 result=40c3889fffff903f sw=0020
+3 candidate X87 wide53 trial=1 ms=0.6569 result=3ff4000000000000 sw=0020
+3 candidate X87 fallback64 trial=1 ms=0.6661 result=c0c3875fffff9053 sw=0020
+3 candidate X87 opposite64 trial=1 ms=0.6586 result=3ff18f000000ea60 sw=0220
+3 candidate X87 truncate53 trial=1 ms=0.6806 result=40c3889fffff903f sw=0020
+3 candidate X87 subnormal53 trial=1 ms=0.6565 result=3ff4000000000000 sw=0022
+3 candidate X87 subnormalUp53 trial=1 ms=0.6590 result=3ff40000000186a0 sw=0022
+3 candidate X87 mixed64 trial=1 ms=0.6579 result=40c388a00000287d sw=0220
+3 candidate DIV d1000000007 trial=1 ms=1.9850 result=000000003a48b117:6d59004d26e1ea66
+3 candidate DIV d4294967297 trial=1 ms=2.6996 result=000000004da1afa4:d866dacfdbc3dc7d
+3 candidate DIV d16476488873943399191 trial=1 ms=12.6570 result=ba88fab439905021:f352b9e87b398088
+3 candidate X87 norm53 trial=2 ms=0.5799 result=402aea0000000000 sw=0000
+3 candidate X87 add64 trial=2 ms=0.6337 result=401d6a0000000000 sw=0000
+3 candidate X87 inexact53 trial=2 ms=0.5694 result=40c388a00000287d sw=0020
+3 candidate X87 tiny64 trial=2 ms=0.5493 result=3ff4000000000000 sw=0020
+3 candidate X87 round24 trial=2 ms=0.5483 result=3ff4000000000000 sw=0020
+3 candidate X87 negative53 trial=2 ms=0.5516 result=3fdf2c0000000000 sw=0000
+3 candidate X87 directed64 trial=2 ms=0.5534 result=40c3889fffff903f sw=0020
+3 candidate X87 wide53 trial=2 ms=0.5494 result=3ff4000000000000 sw=0020
+3 candidate X87 fallback64 trial=2 ms=0.5725 result=c0c3875fffff9053 sw=0020
+3 candidate X87 opposite64 trial=2 ms=0.5502 result=3ff18f000000ea60 sw=0220
+3 candidate X87 truncate53 trial=2 ms=0.5542 result=40c3889fffff903f sw=0020
+3 candidate X87 subnormal53 trial=2 ms=0.5493 result=3ff4000000000000 sw=0022
+3 candidate X87 subnormalUp53 trial=2 ms=0.5502 result=3ff40000000186a0 sw=0022
+3 candidate X87 mixed64 trial=2 ms=0.5487 result=40c388a00000287d sw=0220
+3 candidate DIV d1000000007 trial=2 ms=1.6572 result=000000003a48b117:6d59004d26e1ea66
+3 candidate DIV d4294967297 trial=2 ms=2.4110 result=000000004da1afa4:d866dacfdbc3dc7d
+3 candidate DIV d16476488873943399191 trial=2 ms=11.4592 result=ba88fab439905021:f352b9e87b398088
+3 candidate X87 norm53 trial=3 ms=0.4941 result=402aea0000000000 sw=0000
+3 candidate X87 add64 trial=3 ms=0.5025 result=401d6a0000000000 sw=0000
+3 candidate X87 inexact53 trial=3 ms=0.5226 result=40c388a00000287d sw=0020
+3 candidate X87 tiny64 trial=3 ms=0.5013 result=3ff4000000000000 sw=0020
+3 candidate X87 round24 trial=3 ms=0.5006 result=3ff4000000000000 sw=0020
+3 candidate X87 negative53 trial=3 ms=0.5022 result=3fdf2c0000000000 sw=0000
+3 candidate X87 directed64 trial=3 ms=0.5045 result=40c3889fffff903f sw=0020
+3 candidate X87 wide53 trial=3 ms=0.4994 result=3ff4000000000000 sw=0020
+3 candidate X87 fallback64 trial=3 ms=0.5072 result=c0c3875fffff9053 sw=0020
+3 candidate X87 opposite64 trial=3 ms=0.5020 result=3ff18f000000ea60 sw=0220
+3 candidate X87 truncate53 trial=3 ms=0.5223 result=40c3889fffff903f sw=0020
+3 candidate X87 subnormal53 trial=3 ms=0.5009 result=3ff4000000000000 sw=0022
+3 candidate X87 subnormalUp53 trial=3 ms=0.5022 result=3ff40000000186a0 sw=0022
+3 candidate X87 mixed64 trial=3 ms=0.5009 result=40c388a00000287d sw=0220
+3 candidate DIV d1000000007 trial=3 ms=1.4941 result=000000003a48b117:6d59004d26e1ea66
+3 candidate DIV d4294967297 trial=3 ms=2.2244 result=000000004da1afa4:d866dacfdbc3dc7d
+3 candidate DIV d16476488873943399191 trial=3 ms=10.4975 result=ba88fab439905021:f352b9e87b398088
+3 candidate X87 norm53 trial=4 ms=0.4734 result=402aea0000000000 sw=0000
+3 candidate X87 add64 trial=4 ms=0.4809 result=401d6a0000000000 sw=0000
+3 candidate X87 inexact53 trial=4 ms=0.4830 result=40c388a00000287d sw=0020
+3 candidate X87 tiny64 trial=4 ms=0.4787 result=3ff4000000000000 sw=0020
+3 candidate X87 round24 trial=4 ms=0.4785 result=3ff4000000000000 sw=0020
+3 candidate X87 negative53 trial=4 ms=0.4808 result=3fdf2c0000000000 sw=0000
+3 candidate X87 directed64 trial=4 ms=0.4839 result=40c3889fffff903f sw=0020
+3 candidate X87 wide53 trial=4 ms=0.4974 result=3ff4000000000000 sw=0020
+3 candidate X87 fallback64 trial=4 ms=0.4857 result=c0c3875fffff9053 sw=0020
+3 candidate X87 opposite64 trial=4 ms=0.4811 result=3ff18f000000ea60 sw=0220
+3 candidate X87 truncate53 trial=4 ms=0.4832 result=40c3889fffff903f sw=0020
+3 candidate X87 subnormal53 trial=4 ms=0.4784 result=3ff4000000000000 sw=0022
+3 candidate X87 subnormalUp53 trial=4 ms=0.4806 result=3ff40000000186a0 sw=0022
+3 candidate X87 mixed64 trial=4 ms=0.4788 result=40c388a00000287d sw=0220
+3 candidate DIV d1000000007 trial=4 ms=1.4882 result=000000003a48b117:6d59004d26e1ea66
+3 candidate DIV d4294967297 trial=4 ms=2.0055 result=000000004da1afa4:d866dacfdbc3dc7d
+3 candidate DIV d16476488873943399191 trial=4 ms=9.8596 result=ba88fab439905021:f352b9e87b398088
+3 candidate X87 norm53 trial=5 ms=0.4496 result=402aea0000000000 sw=0000
+3 candidate X87 add64 trial=5 ms=0.4742 result=401d6a0000000000 sw=0000
+3 candidate X87 inexact53 trial=5 ms=0.4607 result=40c388a00000287d sw=0020
+3 candidate X87 tiny64 trial=5 ms=0.4558 result=3ff4000000000000 sw=0020
+3 candidate X87 round24 trial=5 ms=0.4559 result=3ff4000000000000 sw=0020
+3 candidate X87 negative53 trial=5 ms=0.4589 result=3fdf2c0000000000 sw=0000
+3 candidate X87 directed64 trial=5 ms=0.4610 result=40c3889fffff903f sw=0020
+3 candidate X87 wide53 trial=5 ms=0.4761 result=3ff4000000000000 sw=0020
+3 candidate X87 fallback64 trial=5 ms=0.4634 result=c0c3875fffff9053 sw=0020
+3 candidate X87 opposite64 trial=5 ms=0.4581 result=3ff18f000000ea60 sw=0220
+3 candidate X87 truncate53 trial=5 ms=0.4608 result=40c3889fffff903f sw=0020
+3 candidate X87 subnormal53 trial=5 ms=0.4563 result=3ff4000000000000 sw=0022
+3 candidate X87 subnormalUp53 trial=5 ms=0.4581 result=3ff40000000186a0 sw=0022
+3 candidate X87 mixed64 trial=5 ms=0.4564 result=40c388a00000287d sw=0220
+3 candidate DIV d1000000007 trial=5 ms=1.3816 result=000000003a48b117:6d59004d26e1ea66
+3 candidate DIV d4294967297 trial=5 ms=2.0055 result=000000004da1afa4:d866dacfdbc3dc7d
+3 candidate DIV d16476488873943399191 trial=5 ms=9.6867 result=ba88fab439905021:f352b9e87b398088
+4 candidate X87 norm53 trial=0 ms=0.7641 result=402aea0000000000 sw=0000
+4 candidate X87 add64 trial=0 ms=0.7179 result=401d6a0000000000 sw=0000
+4 candidate X87 inexact53 trial=0 ms=0.7323 result=40c388a00000287d sw=0020
+4 candidate X87 tiny64 trial=0 ms=0.6407 result=3ff4000000000000 sw=0020
+4 candidate X87 round24 trial=0 ms=0.6398 result=3ff4000000000000 sw=0020
+4 candidate X87 negative53 trial=0 ms=0.6174 result=3fdf2c0000000000 sw=0000
+4 candidate X87 directed64 trial=0 ms=0.7574 result=40c3889fffff903f sw=0020
+4 candidate X87 wide53 trial=0 ms=0.7126 result=3ff4000000000000 sw=0020
+4 candidate X87 fallback64 trial=0 ms=0.6606 result=c0c3875fffff9053 sw=0020
+4 candidate X87 opposite64 trial=0 ms=0.6050 result=3ff18f000000ea60 sw=0220
+4 candidate X87 truncate53 trial=0 ms=0.7274 result=40c3889fffff903f sw=0020
+4 candidate X87 subnormal53 trial=0 ms=0.7009 result=3ff4000000000000 sw=0022
+4 candidate X87 subnormalUp53 trial=0 ms=0.7352 result=3ff40000000186a0 sw=0022
+4 candidate X87 mixed64 trial=0 ms=0.7834 result=40c388a00000287d sw=0220
+4 candidate DIV d1000000007 trial=0 ms=2.5049 result=000000003a48b117:6d59004d26e1ea66
+4 candidate DIV d4294967297 trial=0 ms=3.2075 result=000000004da1afa4:d866dacfdbc3dc7d
+4 candidate DIV d16476488873943399191 trial=0 ms=17.6551 result=ba88fab439905021:f352b9e87b398088
+4 candidate X87 norm53 trial=1 ms=0.6507 result=402aea0000000000 sw=0000
+4 candidate X87 add64 trial=1 ms=0.6155 result=401d6a0000000000 sw=0000
+4 candidate X87 inexact53 trial=1 ms=0.6570 result=40c388a00000287d sw=0020
+4 candidate X87 tiny64 trial=1 ms=0.6881 result=3ff4000000000000 sw=0020
+4 candidate X87 round24 trial=1 ms=0.6151 result=3ff4000000000000 sw=0020
+4 candidate X87 negative53 trial=1 ms=0.5753 result=3fdf2c0000000000 sw=0000
+4 candidate X87 directed64 trial=1 ms=0.5741 result=40c3889fffff903f sw=0020
+4 candidate X87 wide53 trial=1 ms=0.5863 result=3ff4000000000000 sw=0020
+4 candidate X87 fallback64 trial=1 ms=0.5660 result=c0c3875fffff9053 sw=0020
+4 candidate X87 opposite64 trial=1 ms=0.5561 result=3ff18f000000ea60 sw=0220
+4 candidate X87 truncate53 trial=1 ms=1.2866 result=40c3889fffff903f sw=0020
+4 candidate X87 subnormal53 trial=1 ms=0.6565 result=3ff4000000000000 sw=0022
+4 candidate X87 subnormalUp53 trial=1 ms=0.6596 result=3ff40000000186a0 sw=0022
+4 candidate X87 mixed64 trial=1 ms=0.6579 result=40c388a00000287d sw=0220
+4 candidate DIV d1000000007 trial=1 ms=2.0130 result=000000003a48b117:6d59004d26e1ea66
+4 candidate DIV d4294967297 trial=1 ms=2.9299 result=000000004da1afa4:d866dacfdbc3dc7d
+4 candidate DIV d16476488873943399191 trial=1 ms=12.8129 result=ba88fab439905021:f352b9e87b398088
+4 candidate X87 norm53 trial=2 ms=0.5794 result=402aea0000000000 sw=0000
+4 candidate X87 add64 trial=2 ms=0.5888 result=401d6a0000000000 sw=0000
+4 candidate X87 inexact53 trial=2 ms=0.6128 result=40c388a00000287d sw=0020
+4 candidate X87 tiny64 trial=2 ms=0.5875 result=3ff4000000000000 sw=0020
+4 candidate X87 round24 trial=2 ms=0.5874 result=3ff4000000000000 sw=0020
+4 candidate X87 negative53 trial=2 ms=0.6415 result=3fdf2c0000000000 sw=0000
+4 candidate X87 directed64 trial=2 ms=0.5584 result=40c3889fffff903f sw=0020
+4 candidate X87 wide53 trial=2 ms=0.5480 result=3ff4000000000000 sw=0020
+4 candidate X87 fallback64 trial=2 ms=0.5559 result=c0c3875fffff9053 sw=0020
+4 candidate X87 opposite64 trial=2 ms=0.5499 result=3ff18f000000ea60 sw=0220
+4 candidate X87 truncate53 trial=2 ms=0.5534 result=40c3889fffff903f sw=0020
+4 candidate X87 subnormal53 trial=2 ms=0.5481 result=3ff4000000000000 sw=0022
+4 candidate X87 subnormalUp53 trial=2 ms=0.5669 result=3ff40000000186a0 sw=0022
+4 candidate X87 mixed64 trial=2 ms=0.5488 result=40c388a00000287d sw=0220
+4 candidate DIV d1000000007 trial=2 ms=1.6395 result=000000003a48b117:6d59004d26e1ea66
+4 candidate DIV d4294967297 trial=2 ms=2.4284 result=000000004da1afa4:d866dacfdbc3dc7d
+4 candidate DIV d16476488873943399191 trial=2 ms=11.6661 result=ba88fab439905021:f352b9e87b398088
+4 candidate X87 norm53 trial=3 ms=0.4935 result=402aea0000000000 sw=0000
+4 candidate X87 add64 trial=3 ms=0.5019 result=401d6a0000000000 sw=0000
+4 candidate X87 inexact53 trial=3 ms=0.5044 result=40c388a00000287d sw=0020
+4 candidate X87 tiny64 trial=3 ms=0.4996 result=3ff4000000000000 sw=0020
+4 candidate X87 round24 trial=3 ms=0.4994 result=3ff4000000000000 sw=0020
+4 candidate X87 negative53 trial=3 ms=0.5024 result=3fdf2c0000000000 sw=0000
+4 candidate X87 directed64 trial=3 ms=0.5239 result=40c3889fffff903f sw=0020
+4 candidate X87 wide53 trial=3 ms=0.5002 result=3ff4000000000000 sw=0020
+4 candidate X87 fallback64 trial=3 ms=0.5068 result=c0c3875fffff9053 sw=0020
+4 candidate X87 opposite64 trial=3 ms=0.5010 result=3ff18f000000ea60 sw=0220
+4 candidate X87 truncate53 trial=3 ms=0.5041 result=40c3889fffff903f sw=0020
+4 candidate X87 subnormal53 trial=3 ms=0.5001 result=3ff4000000000000 sw=0022
+4 candidate X87 subnormalUp53 trial=3 ms=0.5036 result=3ff40000000186a0 sw=0022
+4 candidate X87 mixed64 trial=3 ms=0.5003 result=40c388a00000287d sw=0220
+4 candidate DIV d1000000007 trial=3 ms=1.5163 result=000000003a48b117:6d59004d26e1ea66
+4 candidate DIV d4294967297 trial=3 ms=2.1971 result=000000004da1afa4:d866dacfdbc3dc7d
+4 candidate DIV d16476488873943399191 trial=3 ms=10.5890 result=ba88fab439905021:f352b9e87b398088
+4 candidate X87 norm53 trial=4 ms=0.4800 result=402aea0000000000 sw=0000
+4 candidate X87 add64 trial=4 ms=0.4809 result=401d6a0000000000 sw=0000
+4 candidate X87 inexact53 trial=4 ms=0.4829 result=40c388a00000287d sw=0020
+4 candidate X87 tiny64 trial=4 ms=0.4974 result=3ff4000000000000 sw=0020
+4 candidate X87 round24 trial=4 ms=0.4782 result=3ff4000000000000 sw=0020
+4 candidate X87 negative53 trial=4 ms=0.4807 result=3fdf2c0000000000 sw=0000
+4 candidate X87 directed64 trial=4 ms=0.4825 result=40c3889fffff903f sw=0020
+4 candidate X87 wide53 trial=4 ms=0.4786 result=3ff4000000000000 sw=0020
+4 candidate X87 fallback64 trial=4 ms=0.4854 result=c0c3875fffff9053 sw=0020
+4 candidate X87 opposite64 trial=4 ms=0.4797 result=3ff18f000000ea60 sw=0220
+4 candidate X87 truncate53 trial=4 ms=0.4832 result=40c3889fffff903f sw=0020
+4 candidate X87 subnormal53 trial=4 ms=0.4990 result=3ff4000000000000 sw=0022
+4 candidate X87 subnormalUp53 trial=4 ms=0.4803 result=3ff40000000186a0 sw=0022
+4 candidate X87 mixed64 trial=4 ms=0.4788 result=40c388a00000287d sw=0220
+4 candidate DIV d1000000007 trial=4 ms=1.4305 result=000000003a48b117:6d59004d26e1ea66
+4 candidate DIV d4294967297 trial=4 ms=2.1576 result=000000004da1afa4:d866dacfdbc3dc7d
+4 candidate DIV d16476488873943399191 trial=4 ms=9.8502 result=ba88fab439905021:f352b9e87b398088
+4 candidate X87 norm53 trial=5 ms=0.4496 result=402aea0000000000 sw=0000
+4 candidate X87 add64 trial=5 ms=0.4576 result=401d6a0000000000 sw=0000
+4 candidate X87 inexact53 trial=5 ms=0.4603 result=40c388a00000287d sw=0020
+4 candidate X87 tiny64 trial=5 ms=0.4763 result=3ff4000000000000 sw=0020
+4 candidate X87 round24 trial=5 ms=0.4557 result=3ff4000000000000 sw=0020
+4 candidate X87 negative53 trial=5 ms=0.4585 result=3fdf2c0000000000 sw=0000
+4 candidate X87 directed64 trial=5 ms=0.4603 result=40c3889fffff903f sw=0020
+4 candidate X87 wide53 trial=5 ms=0.4567 result=3ff4000000000000 sw=0020
+4 candidate X87 fallback64 trial=5 ms=0.4619 result=c0c3875fffff9053 sw=0020
+4 candidate X87 opposite64 trial=5 ms=0.4574 result=3ff18f000000ea60 sw=0220
+4 candidate X87 truncate53 trial=5 ms=0.4600 result=40c3889fffff903f sw=0020
+4 candidate X87 subnormal53 trial=5 ms=0.4755 result=3ff4000000000000 sw=0022
+4 candidate X87 subnormalUp53 trial=5 ms=0.4579 result=3ff40000000186a0 sw=0022
+4 candidate X87 mixed64 trial=5 ms=0.4568 result=40c388a00000287d sw=0220
+4 candidate DIV d1000000007 trial=5 ms=1.3637 result=000000003a48b117:6d59004d26e1ea66
+4 candidate DIV d4294967297 trial=5 ms=2.0657 result=000000004da1afa4:d866dacfdbc3dc7d
+4 candidate DIV d16476488873943399191 trial=5 ms=9.5785 result=ba88fab439905021:f352b9e87b398088
+4 reduced X87 norm53 trial=0 ms=2.5196 result=402aea0000000000 sw=0000
+4 reduced X87 add64 trial=0 ms=0.9759 result=401d6a0000000000 sw=0000
+4 reduced X87 inexact53 trial=0 ms=1.0077 result=40c388a00000287d sw=0000
+4 reduced X87 tiny64 trial=0 ms=0.9416 result=3ff4000000000000 sw=0000
+4 reduced X87 round24 trial=0 ms=1.0322 result=3ff40c3500000000 sw=0000
+4 reduced X87 negative53 trial=0 ms=0.8548 result=3fdf2c0000000000 sw=0000
+4 reduced X87 directed64 trial=0 ms=2.2853 result=40c388a000004196 sw=0000
+4 reduced X87 wide53 trial=0 ms=1.0377 result=3ff4000000000000 sw=0000
+4 reduced X87 fallback64 trial=0 ms=2.6485 result=c0c3876000004191 sw=0000
+4 reduced X87 opposite64 trial=0 ms=2.6736 result=3ff18effffff63c0 sw=0000
+4 reduced X87 truncate53 trial=0 ms=2.7671 result=40c3889fffff903f sw=0000
+4 reduced X87 subnormal53 trial=0 ms=1.0537 result=3ff4000000000000 sw=0000
+4 reduced X87 subnormalUp53 trial=0 ms=2.6306 result=3ff4000000000000 sw=0000
+4 reduced X87 mixed64 trial=0 ms=2.4060 result=40c388a00000287d sw=0000
+4 reduced DIV d1000000007 trial=0 ms=33.0100 result=000000003a48b117:6d59004d26e1ea66
+4 reduced DIV d4294967297 trial=0 ms=28.0672 result=000000004da1afa4:d866dacfdbc3dc7d
+4 reduced DIV d16476488873943399191 trial=0 ms=20.1679 result=ba88fab439905021:f352b9e87b398088
+4 reduced X87 norm53 trial=1 ms=1.5229 result=402aea0000000000 sw=0000
+4 reduced X87 add64 trial=1 ms=0.5992 result=401d6a0000000000 sw=0000
+4 reduced X87 inexact53 trial=1 ms=0.5953 result=40c388a00000287d sw=0000
+4 reduced X87 tiny64 trial=1 ms=0.6198 result=3ff4000000000000 sw=0000
+4 reduced X87 round24 trial=1 ms=0.6007 result=3ff40c3500000000 sw=0000
+4 reduced X87 negative53 trial=1 ms=0.5992 result=3fdf2c0000000000 sw=0000
+4 reduced X87 directed64 trial=1 ms=1.5061 result=40c388a000004196 sw=0000
+4 reduced X87 wide53 trial=1 ms=0.5937 result=3ff4000000000000 sw=0000
+4 reduced X87 fallback64 trial=1 ms=1.5289 result=c0c3876000004191 sw=0000
+4 reduced X87 opposite64 trial=1 ms=1.5028 result=3ff18effffff63c0 sw=0000
+4 reduced X87 truncate53 trial=1 ms=1.5616 result=40c3889fffff903f sw=0000
+4 reduced X87 subnormal53 trial=1 ms=0.5661 result=3ff4000000000000 sw=0000
+4 reduced X87 subnormalUp53 trial=1 ms=1.4357 result=3ff4000000000000 sw=0000
+4 reduced X87 mixed64 trial=1 ms=1.4682 result=40c388a00000287d sw=0000
+4 reduced DIV d1000000007 trial=1 ms=22.5592 result=000000003a48b117:6d59004d26e1ea66
+4 reduced DIV d4294967297 trial=1 ms=22.5670 result=000000004da1afa4:d866dacfdbc3dc7d
+4 reduced DIV d16476488873943399191 trial=1 ms=17.5069 result=ba88fab439905021:f352b9e87b398088
+4 reduced X87 norm53 trial=2 ms=1.3724 result=402aea0000000000 sw=0000
+4 reduced X87 add64 trial=2 ms=0.5528 result=401d6a0000000000 sw=0000
+4 reduced X87 inexact53 trial=2 ms=0.5362 result=40c388a00000287d sw=0000
+4 reduced X87 tiny64 trial=2 ms=0.5323 result=3ff4000000000000 sw=0000
+4 reduced X87 round24 trial=2 ms=0.5360 result=3ff40c3500000000 sw=0000
+4 reduced X87 negative53 trial=2 ms=0.5328 result=3fdf2c0000000000 sw=0000
+4 reduced X87 directed64 trial=2 ms=1.3445 result=40c388a000004196 sw=0000
+4 reduced X87 wide53 trial=2 ms=0.5549 result=3ff4000000000000 sw=0000
+4 reduced X87 fallback64 trial=2 ms=1.3475 result=c0c3876000004191 sw=0000
+4 reduced X87 opposite64 trial=2 ms=1.3481 result=3ff18effffff63c0 sw=0000
+4 reduced X87 truncate53 trial=2 ms=1.3659 result=40c3889fffff903f sw=0000
+4 reduced X87 subnormal53 trial=2 ms=0.5376 result=3ff4000000000000 sw=0000
+4 reduced X87 subnormalUp53 trial=2 ms=1.3558 result=3ff4000000000000 sw=0000
+4 reduced X87 mixed64 trial=2 ms=1.3605 result=40c388a00000287d sw=0000
+4 reduced DIV d1000000007 trial=2 ms=21.5529 result=000000003a48b117:6d59004d26e1ea66
+4 reduced DIV d4294967297 trial=2 ms=21.1113 result=000000004da1afa4:d866dacfdbc3dc7d
+4 reduced DIV d16476488873943399191 trial=2 ms=17.4178 result=ba88fab439905021:f352b9e87b398088
+4 reduced X87 norm53 trial=3 ms=1.3573 result=402aea0000000000 sw=0000
+4 reduced X87 add64 trial=3 ms=0.5271 result=401d6a0000000000 sw=0000
+4 reduced X87 inexact53 trial=3 ms=0.5269 result=40c388a00000287d sw=0000
+4 reduced X87 tiny64 trial=3 ms=0.5231 result=3ff4000000000000 sw=0000
+4 reduced X87 round24 trial=3 ms=0.5268 result=3ff40c3500000000 sw=0000
+4 reduced X87 negative53 trial=3 ms=0.5269 result=3fdf2c0000000000 sw=0000
+4 reduced X87 directed64 trial=3 ms=1.3431 result=40c388a000004196 sw=0000
+4 reduced X87 wide53 trial=3 ms=0.5270 result=3ff4000000000000 sw=0000
+4 reduced X87 fallback64 trial=3 ms=1.3228 result=c0c3876000004191 sw=0000
+4 reduced X87 opposite64 trial=3 ms=1.3375 result=3ff18effffff63c0 sw=0000
+4 reduced X87 truncate53 trial=3 ms=1.3240 result=40c3889fffff903f sw=0000
+4 reduced X87 subnormal53 trial=3 ms=0.5270 result=3ff4000000000000 sw=0000
+4 reduced X87 subnormalUp53 trial=3 ms=1.3231 result=3ff4000000000000 sw=0000
+4 reduced X87 mixed64 trial=3 ms=1.3652 result=40c388a00000287d sw=0000
+4 reduced DIV d1000000007 trial=3 ms=21.1121 result=000000003a48b117:6d59004d26e1ea66
+4 reduced DIV d4294967297 trial=3 ms=21.4692 result=000000004da1afa4:d866dacfdbc3dc7d
+4 reduced DIV d16476488873943399191 trial=3 ms=17.1700 result=ba88fab439905021:f352b9e87b398088
+4 reduced X87 norm53 trial=4 ms=1.3404 result=402aea0000000000 sw=0000
+4 reduced X87 add64 trial=4 ms=0.5280 result=401d6a0000000000 sw=0000
+4 reduced X87 inexact53 trial=4 ms=0.5224 result=40c388a00000287d sw=0000
+4 reduced X87 tiny64 trial=4 ms=0.5207 result=3ff4000000000000 sw=0000
+4 reduced X87 round24 trial=4 ms=0.5401 result=3ff40c3500000000 sw=0000
+4 reduced X87 negative53 trial=4 ms=0.5230 result=3fdf2c0000000000 sw=0000
+4 reduced X87 directed64 trial=4 ms=1.3243 result=40c388a000004196 sw=0000
+4 reduced X87 wide53 trial=4 ms=0.5268 result=3ff4000000000000 sw=0000
+4 reduced X87 fallback64 trial=4 ms=1.3392 result=c0c3876000004191 sw=0000
+4 reduced X87 opposite64 trial=4 ms=1.3214 result=3ff18effffff63c0 sw=0000
+4 reduced X87 truncate53 trial=4 ms=1.3213 result=40c3889fffff903f sw=0000
+4 reduced X87 subnormal53 trial=4 ms=0.5269 result=3ff4000000000000 sw=0000
+4 reduced X87 subnormalUp53 trial=4 ms=1.3365 result=3ff4000000000000 sw=0000
+4 reduced X87 mixed64 trial=4 ms=1.3341 result=40c388a00000287d sw=0000
+4 reduced DIV d1000000007 trial=4 ms=21.0643 result=000000003a48b117:6d59004d26e1ea66
+4 reduced DIV d4294967297 trial=4 ms=21.2503 result=000000004da1afa4:d866dacfdbc3dc7d
+4 reduced DIV d16476488873943399191 trial=4 ms=17.4232 result=ba88fab439905021:f352b9e87b398088
+4 reduced X87 norm53 trial=5 ms=1.3371 result=402aea0000000000 sw=0000
+4 reduced X87 add64 trial=5 ms=0.5208 result=401d6a0000000000 sw=0000
+4 reduced X87 inexact53 trial=5 ms=0.5450 result=40c388a00000287d sw=0000
+4 reduced X87 tiny64 trial=5 ms=0.5238 result=3ff4000000000000 sw=0000
+4 reduced X87 round24 trial=5 ms=0.5282 result=3ff40c3500000000 sw=0000
+4 reduced X87 negative53 trial=5 ms=0.5204 result=3fdf2c0000000000 sw=0000
+4 reduced X87 directed64 trial=5 ms=1.3243 result=40c388a000004196 sw=0000
+4 reduced X87 wide53 trial=5 ms=0.5203 result=3ff4000000000000 sw=0000
+4 reduced X87 fallback64 trial=5 ms=1.3424 result=c0c3876000004191 sw=0000
+4 reduced X87 opposite64 trial=5 ms=1.3242 result=3ff18effffff63c0 sw=0000
+4 reduced X87 truncate53 trial=5 ms=1.3331 result=40c3889fffff903f sw=0000
+4 reduced X87 subnormal53 trial=5 ms=0.5268 result=3ff4000000000000 sw=0000
+4 reduced X87 subnormalUp53 trial=5 ms=1.3411 result=3ff4000000000000 sw=0000
+4 reduced X87 mixed64 trial=5 ms=1.3335 result=40c388a00000287d sw=0000
+4 reduced DIV d1000000007 trial=5 ms=21.1546 result=000000003a48b117:6d59004d26e1ea66
+4 reduced DIV d4294967297 trial=5 ms=21.2714 result=000000004da1afa4:d866dacfdbc3dc7d
+4 reduced DIV d16476488873943399191 trial=5 ms=17.2851 result=ba88fab439905021:f352b9e87b398088
+5 reduced X87 norm53 trial=0 ms=2.2891 result=402aea0000000000 sw=0000
+5 reduced X87 add64 trial=0 ms=0.9248 result=401d6a0000000000 sw=0000
+5 reduced X87 inexact53 trial=0 ms=0.9198 result=40c388a00000287d sw=0000
+5 reduced X87 tiny64 trial=0 ms=0.8088 result=3ff4000000000000 sw=0000
+5 reduced X87 round24 trial=0 ms=0.8057 result=3ff40c3500000000 sw=0000
+5 reduced X87 negative53 trial=0 ms=0.8765 result=3fdf2c0000000000 sw=0000
+5 reduced X87 directed64 trial=0 ms=2.4429 result=40c388a000004196 sw=0000
+5 reduced X87 wide53 trial=0 ms=0.8028 result=3ff4000000000000 sw=0000
+5 reduced X87 fallback64 trial=0 ms=2.2938 result=c0c3876000004191 sw=0000
+5 reduced X87 opposite64 trial=0 ms=2.3045 result=3ff18effffff63c0 sw=0000
+5 reduced X87 truncate53 trial=0 ms=2.7936 result=40c3889fffff903f sw=0000
+5 reduced X87 subnormal53 trial=0 ms=0.9023 result=3ff4000000000000 sw=0000
+5 reduced X87 subnormalUp53 trial=0 ms=2.6369 result=3ff4000000000000 sw=0000
+5 reduced X87 mixed64 trial=0 ms=2.5169 result=40c388a00000287d sw=0000
+5 reduced DIV d1000000007 trial=0 ms=33.8097 result=000000003a48b117:6d59004d26e1ea66
+5 reduced DIV d4294967297 trial=0 ms=27.7605 result=000000004da1afa4:d866dacfdbc3dc7d
+5 reduced DIV d16476488873943399191 trial=0 ms=21.0014 result=ba88fab439905021:f352b9e87b398088
+5 reduced X87 norm53 trial=1 ms=1.5526 result=402aea0000000000 sw=0000
+5 reduced X87 add64 trial=1 ms=0.5964 result=401d6a0000000000 sw=0000
+5 reduced X87 inexact53 trial=1 ms=0.6016 result=40c388a00000287d sw=0000
+5 reduced X87 tiny64 trial=1 ms=0.5926 result=3ff4000000000000 sw=0000
+5 reduced X87 round24 trial=1 ms=0.6224 result=3ff40c3500000000 sw=0000
+5 reduced X87 negative53 trial=1 ms=0.5927 result=3fdf2c0000000000 sw=0000
+5 reduced X87 directed64 trial=1 ms=1.5200 result=40c388a000004196 sw=0000
+5 reduced X87 wide53 trial=1 ms=0.6017 result=3ff4000000000000 sw=0000
+5 reduced X87 fallback64 trial=1 ms=1.5599 result=c0c3876000004191 sw=0000
+5 reduced X87 opposite64 trial=1 ms=1.5242 result=3ff18effffff63c0 sw=0000
+5 reduced X87 truncate53 trial=1 ms=1.5027 result=40c3889fffff903f sw=0000
+5 reduced X87 subnormal53 trial=1 ms=0.6239 result=3ff4000000000000 sw=0000
+5 reduced X87 subnormalUp53 trial=1 ms=1.5169 result=3ff4000000000000 sw=0000
+5 reduced X87 mixed64 trial=1 ms=1.5364 result=40c388a00000287d sw=0000
+5 reduced DIV d1000000007 trial=1 ms=22.7680 result=000000003a48b117:6d59004d26e1ea66
+5 reduced DIV d4294967297 trial=1 ms=21.7798 result=000000004da1afa4:d866dacfdbc3dc7d
+5 reduced DIV d16476488873943399191 trial=1 ms=17.7660 result=ba88fab439905021:f352b9e87b398088
+5 reduced X87 norm53 trial=2 ms=1.3736 result=402aea0000000000 sw=0000
+5 reduced X87 add64 trial=2 ms=0.5346 result=401d6a0000000000 sw=0000
+5 reduced X87 inexact53 trial=2 ms=0.5588 result=40c388a00000287d sw=0000
+5 reduced X87 tiny64 trial=2 ms=0.5301 result=3ff4000000000000 sw=0000
+5 reduced X87 round24 trial=2 ms=0.5382 result=3ff40c3500000000 sw=0000
+5 reduced X87 negative53 trial=2 ms=0.5301 result=3fdf2c0000000000 sw=0000
+5 reduced X87 directed64 trial=2 ms=1.3608 result=40c388a000004196 sw=0000
+5 reduced X87 wide53 trial=2 ms=0.5379 result=3ff4000000000000 sw=0000
+5 reduced X87 fallback64 trial=2 ms=1.3865 result=c0c3876000004191 sw=0000
+5 reduced X87 opposite64 trial=2 ms=1.3610 result=3ff18effffff63c0 sw=0000
+5 reduced X87 truncate53 trial=2 ms=1.3830 result=40c3889fffff903f sw=0000
+5 reduced X87 subnormal53 trial=2 ms=0.5580 result=3ff4000000000000 sw=0000
+5 reduced X87 subnormalUp53 trial=2 ms=1.3636 result=3ff4000000000000 sw=0000
+5 reduced X87 mixed64 trial=2 ms=1.3741 result=40c388a00000287d sw=0000
+5 reduced DIV d1000000007 trial=2 ms=21.5794 result=000000003a48b117:6d59004d26e1ea66
+5 reduced DIV d4294967297 trial=2 ms=21.3164 result=000000004da1afa4:d866dacfdbc3dc7d
+5 reduced DIV d16476488873943399191 trial=2 ms=17.1561 result=ba88fab439905021:f352b9e87b398088
+5 reduced X87 norm53 trial=3 ms=1.3691 result=402aea0000000000 sw=0000
+5 reduced X87 add64 trial=3 ms=0.5286 result=401d6a0000000000 sw=0000
+5 reduced X87 inexact53 trial=3 ms=0.5236 result=40c388a00000287d sw=0000
+5 reduced X87 tiny64 trial=3 ms=0.5210 result=3ff4000000000000 sw=0000
+5 reduced X87 round24 trial=3 ms=0.5210 result=3ff40c3500000000 sw=0000
+5 reduced X87 negative53 trial=3 ms=0.5212 result=3fdf2c0000000000 sw=0000
+5 reduced X87 directed64 trial=3 ms=1.3623 result=40c388a000004196 sw=0000
+5 reduced X87 wide53 trial=3 ms=0.5218 result=3ff4000000000000 sw=0000
+5 reduced X87 fallback64 trial=3 ms=1.3337 result=c0c3876000004191 sw=0000
+5 reduced X87 opposite64 trial=3 ms=1.3366 result=3ff18effffff63c0 sw=0000
+5 reduced X87 truncate53 trial=3 ms=1.3629 result=40c3889fffff903f sw=0000
+5 reduced X87 subnormal53 trial=3 ms=0.5286 result=3ff4000000000000 sw=0000
+5 reduced X87 subnormalUp53 trial=3 ms=1.3532 result=3ff4000000000000 sw=0000
+5 reduced X87 mixed64 trial=3 ms=1.3865 result=40c388a00000287d sw=0000
+5 reduced DIV d1000000007 trial=3 ms=21.0013 result=000000003a48b117:6d59004d26e1ea66
+5 reduced DIV d4294967297 trial=3 ms=20.7153 result=000000004da1afa4:d866dacfdbc3dc7d
+5 reduced DIV d16476488873943399191 trial=3 ms=17.1634 result=ba88fab439905021:f352b9e87b398088
+5 reduced X87 norm53 trial=4 ms=1.3648 result=402aea0000000000 sw=0000
+5 reduced X87 add64 trial=4 ms=0.5239 result=401d6a0000000000 sw=0000
+5 reduced X87 inexact53 trial=4 ms=0.5284 result=40c388a00000287d sw=0000
+5 reduced X87 tiny64 trial=4 ms=0.5283 result=3ff4000000000000 sw=0000
+5 reduced X87 round24 trial=4 ms=0.5284 result=3ff40c3500000000 sw=0000
+5 reduced X87 negative53 trial=4 ms=0.5245 result=3fdf2c0000000000 sw=0000
+5 reduced X87 directed64 trial=4 ms=1.3522 result=40c388a000004196 sw=0000
+5 reduced X87 wide53 trial=4 ms=0.5213 result=3ff4000000000000 sw=0000
+5 reduced X87 fallback64 trial=4 ms=1.3366 result=c0c3876000004191 sw=0000
+5 reduced X87 opposite64 trial=4 ms=1.3526 result=3ff18effffff63c0 sw=0000
+5 reduced X87 truncate53 trial=4 ms=1.3367 result=40c3889fffff903f sw=0000
+5 reduced X87 subnormal53 trial=4 ms=0.5284 result=3ff4000000000000 sw=0000
+5 reduced X87 subnormalUp53 trial=4 ms=1.3336 result=3ff4000000000000 sw=0000
+5 reduced X87 mixed64 trial=4 ms=1.3681 result=40c388a00000287d sw=0000
+5 reduced DIV d1000000007 trial=4 ms=21.0798 result=000000003a48b117:6d59004d26e1ea66
+5 reduced DIV d4294967297 trial=4 ms=20.6150 result=000000004da1afa4:d866dacfdbc3dc7d
+5 reduced DIV d16476488873943399191 trial=4 ms=17.2276 result=ba88fab439905021:f352b9e87b398088
+5 reduced X87 norm53 trial=5 ms=1.3652 result=402aea0000000000 sw=0000
+5 reduced X87 add64 trial=5 ms=0.5286 result=401d6a0000000000 sw=0000
+5 reduced X87 inexact53 trial=5 ms=0.5231 result=40c388a00000287d sw=0000
+5 reduced X87 tiny64 trial=5 ms=0.5233 result=3ff4000000000000 sw=0000
+5 reduced X87 round24 trial=5 ms=0.5210 result=3ff40c3500000000 sw=0000
+5 reduced X87 negative53 trial=5 ms=0.5212 result=3fdf2c0000000000 sw=0000
+5 reduced X87 directed64 trial=5 ms=1.3573 result=40c388a000004196 sw=0000
+5 reduced X87 wide53 trial=5 ms=0.5283 result=3ff4000000000000 sw=0000
+5 reduced X87 fallback64 trial=5 ms=1.3402 result=c0c3876000004191 sw=0000
+5 reduced X87 opposite64 trial=5 ms=1.3531 result=3ff18effffff63c0 sw=0000
+5 reduced X87 truncate53 trial=5 ms=1.3358 result=40c3889fffff903f sw=0000
+5 reduced X87 subnormal53 trial=5 ms=0.5284 result=3ff4000000000000 sw=0000
+5 reduced X87 subnormalUp53 trial=5 ms=1.3367 result=3ff4000000000000 sw=0000
+5 reduced X87 mixed64 trial=5 ms=1.3658 result=40c388a00000287d sw=0000
+5 reduced DIV d1000000007 trial=5 ms=20.7241 result=000000003a48b117:6d59004d26e1ea66
+5 reduced DIV d4294967297 trial=5 ms=20.6754 result=000000004da1afa4:d866dacfdbc3dc7d
+5 reduced DIV d16476488873943399191 trial=5 ms=17.5306 result=ba88fab439905021:f352b9e87b398088
+5 candidate X87 norm53 trial=0 ms=0.7364 result=402aea0000000000 sw=0000
+5 candidate X87 add64 trial=0 ms=0.7950 result=401d6a0000000000 sw=0000
+5 candidate X87 inexact53 trial=0 ms=0.7422 result=40c388a00000287d sw=0020
+5 candidate X87 tiny64 trial=0 ms=0.6403 result=3ff4000000000000 sw=0020
+5 candidate X87 round24 trial=0 ms=0.6396 result=3ff4000000000000 sw=0020
+5 candidate X87 negative53 trial=0 ms=0.7539 result=3fdf2c0000000000 sw=0000
+5 candidate X87 directed64 trial=0 ms=0.6954 result=40c3889fffff903f sw=0020
+5 candidate X87 wide53 trial=0 ms=0.6392 result=3ff4000000000000 sw=0020
+5 candidate X87 fallback64 trial=0 ms=0.6693 result=c0c3875fffff9053 sw=0020
+5 candidate X87 opposite64 trial=0 ms=0.6157 result=3ff18f000000ea60 sw=0220
+5 candidate X87 truncate53 trial=0 ms=0.7497 result=40c3889fffff903f sw=0020
+5 candidate X87 subnormal53 trial=0 ms=0.6998 result=3ff4000000000000 sw=0022
+5 candidate X87 subnormalUp53 trial=0 ms=0.5669 result=3ff40000000186a0 sw=0022
+5 candidate X87 mixed64 trial=0 ms=0.5838 result=40c388a00000287d sw=0220
+5 candidate DIV d1000000007 trial=0 ms=1.8829 result=000000003a48b117:6d59004d26e1ea66
+5 candidate DIV d4294967297 trial=0 ms=3.1964 result=000000004da1afa4:d866dacfdbc3dc7d
+5 candidate DIV d16476488873943399191 trial=0 ms=16.5839 result=ba88fab439905021:f352b9e87b398088
+5 candidate X87 norm53 trial=1 ms=0.6496 result=402aea0000000000 sw=0000
+5 candidate X87 add64 trial=1 ms=0.6062 result=401d6a0000000000 sw=0000
+5 candidate X87 inexact53 trial=1 ms=0.6107 result=40c388a00000287d sw=0020
+5 candidate X87 tiny64 trial=1 ms=0.6391 result=3ff4000000000000 sw=0020
+5 candidate X87 round24 trial=1 ms=0.6865 result=3ff4000000000000 sw=0020
+5 candidate X87 negative53 trial=1 ms=0.6098 result=3fdf2c0000000000 sw=0000
+5 candidate X87 directed64 trial=1 ms=0.6937 result=40c3889fffff903f sw=0020
+5 candidate X87 wide53 trial=1 ms=0.5863 result=3ff4000000000000 sw=0020
+5 candidate X87 fallback64 trial=1 ms=0.5689 result=c0c3875fffff9053 sw=0020
+5 candidate X87 opposite64 trial=1 ms=0.5998 result=3ff18f000000ea60 sw=0220
+5 candidate X87 truncate53 trial=1 ms=0.5722 result=40c3889fffff903f sw=0020
+5 candidate X87 subnormal53 trial=1 ms=0.5871 result=3ff4000000000000 sw=0022
+5 candidate X87 subnormalUp53 trial=1 ms=0.5840 result=3ff40000000186a0 sw=0022
+5 candidate X87 mixed64 trial=1 ms=0.5826 result=40c388a00000287d sw=0220
+5 candidate DIV d1000000007 trial=1 ms=1.7942 result=000000003a48b117:6d59004d26e1ea66
+5 candidate DIV d4294967297 trial=1 ms=2.6627 result=000000004da1afa4:d866dacfdbc3dc7d
+5 candidate DIV d16476488873943399191 trial=1 ms=13.1802 result=ba88fab439905021:f352b9e87b398088
+5 candidate X87 norm53 trial=2 ms=0.5446 result=402aea0000000000 sw=0000
+5 candidate X87 add64 trial=2 ms=0.5515 result=401d6a0000000000 sw=0000
+5 candidate X87 inexact53 trial=2 ms=0.5551 result=40c388a00000287d sw=0020
+5 candidate X87 tiny64 trial=2 ms=0.6013 result=3ff4000000000000 sw=0020
+5 candidate X87 round24 trial=2 ms=0.5328 result=3ff4000000000000 sw=0020
+5 candidate X87 negative53 trial=2 ms=0.5566 result=3fdf2c0000000000 sw=0000
+5 candidate X87 directed64 trial=2 ms=0.5388 result=40c3889fffff903f sw=0020
+5 candidate X87 wide53 trial=2 ms=0.5319 result=3ff4000000000000 sw=0020
+5 candidate X87 fallback64 trial=2 ms=0.5401 result=c0c3875fffff9053 sw=0020
+5 candidate X87 opposite64 trial=2 ms=0.5338 result=3ff18f000000ea60 sw=0220
+5 candidate X87 truncate53 trial=2 ms=0.5997 result=40c3889fffff903f sw=0020
+5 candidate X87 subnormal53 trial=2 ms=0.5492 result=3ff4000000000000 sw=0022
+5 candidate X87 subnormalUp53 trial=2 ms=0.5496 result=3ff40000000186a0 sw=0022
+5 candidate X87 mixed64 trial=2 ms=0.5486 result=40c388a00000287d sw=0220
+5 candidate DIV d1000000007 trial=2 ms=1.6395 result=000000003a48b117:6d59004d26e1ea66
+5 candidate DIV d4294967297 trial=2 ms=2.4311 result=000000004da1afa4:d866dacfdbc3dc7d
+5 candidate DIV d16476488873943399191 trial=2 ms=11.5696 result=ba88fab439905021:f352b9e87b398088
+5 candidate X87 norm53 trial=3 ms=0.5089 result=402aea0000000000 sw=0000
+5 candidate X87 add64 trial=3 ms=0.5197 result=401d6a0000000000 sw=0000
+5 candidate X87 inexact53 trial=3 ms=0.5068 result=40c388a00000287d sw=0020
+5 candidate X87 tiny64 trial=3 ms=0.4996 result=3ff4000000000000 sw=0020
+5 candidate X87 round24 trial=3 ms=0.5200 result=3ff4000000000000 sw=0020
+5 candidate X87 negative53 trial=3 ms=0.5026 result=3fdf2c0000000000 sw=0000
+5 candidate X87 directed64 trial=3 ms=0.5054 result=40c3889fffff903f sw=0020
+5 candidate X87 wide53 trial=3 ms=0.4996 result=3ff4000000000000 sw=0020
+5 candidate X87 fallback64 trial=3 ms=0.5075 result=c0c3875fffff9053 sw=0020
+5 candidate X87 opposite64 trial=3 ms=0.5013 result=3ff18f000000ea60 sw=0220
+5 candidate X87 truncate53 trial=3 ms=0.5052 result=40c3889fffff903f sw=0020
+5 candidate X87 subnormal53 trial=3 ms=0.4998 result=3ff4000000000000 sw=0022
+5 candidate X87 subnormalUp53 trial=3 ms=0.5269 result=3ff40000000186a0 sw=0022
+5 candidate X87 mixed64 trial=3 ms=0.5006 result=40c388a00000287d sw=0220
+5 candidate DIV d1000000007 trial=3 ms=1.4940 result=000000003a48b117:6d59004d26e1ea66
+5 candidate DIV d4294967297 trial=3 ms=2.2184 result=000000004da1afa4:d866dacfdbc3dc7d
+5 candidate DIV d16476488873943399191 trial=3 ms=10.5319 result=ba88fab439905021:f352b9e87b398088
+5 candidate X87 norm53 trial=4 ms=0.4742 result=402aea0000000000 sw=0000
+5 candidate X87 add64 trial=4 ms=0.5082 result=401d6a0000000000 sw=0000
+5 candidate X87 inexact53 trial=4 ms=0.4844 result=40c388a00000287d sw=0020
+5 candidate X87 tiny64 trial=4 ms=0.4796 result=3ff4000000000000 sw=0020
+5 candidate X87 round24 trial=4 ms=0.4783 result=3ff4000000000000 sw=0020
+5 candidate X87 negative53 trial=4 ms=0.4980 result=3fdf2c0000000000 sw=0000
+5 candidate X87 directed64 trial=4 ms=0.4841 result=40c3889fffff903f sw=0020
+5 candidate X87 wide53 trial=4 ms=0.4796 result=3ff4000000000000 sw=0020
+5 candidate X87 fallback64 trial=4 ms=0.4858 result=c0c3875fffff9053 sw=0020
+5 candidate X87 opposite64 trial=4 ms=0.5082 result=3ff18f000000ea60 sw=0220
+5 candidate X87 truncate53 trial=4 ms=0.4841 result=40c3889fffff903f sw=0020
+5 candidate X87 subnormal53 trial=4 ms=0.4780 result=3ff4000000000000 sw=0022
+5 candidate X87 subnormalUp53 trial=4 ms=0.4803 result=3ff40000000186a0 sw=0022
+5 candidate X87 mixed64 trial=4 ms=0.4783 result=40c388a00000287d sw=0220
+5 candidate DIV d1000000007 trial=4 ms=1.4305 result=000000003a48b117:6d59004d26e1ea66
+5 candidate DIV d4294967297 trial=4 ms=2.1875 result=000000004da1afa4:d866dacfdbc3dc7d
+5 candidate DIV d16476488873943399191 trial=4 ms=9.8640 result=ba88fab439905021:f352b9e87b398088
+5 candidate X87 norm53 trial=5 ms=0.4729 result=402aea0000000000 sw=0000
+5 candidate X87 add64 trial=5 ms=0.4587 result=401d6a0000000000 sw=0000
+5 candidate X87 inexact53 trial=5 ms=0.4614 result=40c388a00000287d sw=0020
+5 candidate X87 tiny64 trial=5 ms=0.4558 result=3ff4000000000000 sw=0020
+5 candidate X87 round24 trial=5 ms=0.4574 result=3ff4000000000000 sw=0020
+5 candidate X87 negative53 trial=5 ms=0.4587 result=3fdf2c0000000000 sw=0000
+5 candidate X87 directed64 trial=5 ms=0.4612 result=40c3889fffff903f sw=0020
+5 candidate X87 wide53 trial=5 ms=0.4574 result=3ff4000000000000 sw=0020
+5 candidate X87 fallback64 trial=5 ms=0.4632 result=c0c3875fffff9053 sw=0020
+5 candidate X87 opposite64 trial=5 ms=0.4772 result=3ff18f000000ea60 sw=0220
+5 candidate X87 truncate53 trial=5 ms=0.4611 result=40c3889fffff903f sw=0020
+5 candidate X87 subnormal53 trial=5 ms=0.4560 result=3ff4000000000000 sw=0022
+5 candidate X87 subnormalUp53 trial=5 ms=0.4575 result=3ff40000000186a0 sw=0022
+5 candidate X87 mixed64 trial=5 ms=0.4561 result=40c388a00000287d sw=0220
+5 candidate DIV d1000000007 trial=5 ms=1.3637 result=000000003a48b117:6d59004d26e1ea66
+5 candidate DIV d4294967297 trial=5 ms=2.0257 result=000000004da1afa4:d866dacfdbc3dc7d
+5 candidate DIV d16476488873943399191 trial=5 ms=9.7221 result=ba88fab439905021:f352b9e87b398088
+6 candidate X87 norm53 trial=0 ms=0.7861 result=402aea0000000000 sw=0000
+6 candidate X87 add64 trial=0 ms=0.7594 result=401d6a0000000000 sw=0000
+6 candidate X87 inexact53 trial=0 ms=0.7371 result=40c388a00000287d sw=0020
+6 candidate X87 tiny64 trial=0 ms=0.6413 result=3ff4000000000000 sw=0020
+6 candidate X87 round24 trial=0 ms=0.6393 result=3ff4000000000000 sw=0020
+6 candidate X87 negative53 trial=0 ms=0.6898 result=3fdf2c0000000000 sw=0000
+6 candidate X87 directed64 trial=0 ms=0.6553 result=40c3889fffff903f sw=0020
+6 candidate X87 wide53 trial=0 ms=0.5871 result=3ff4000000000000 sw=0020
+6 candidate X87 fallback64 trial=0 ms=0.5767 result=c0c3875fffff9053 sw=0020
+6 candidate X87 opposite64 trial=0 ms=0.5559 result=3ff18f000000ea60 sw=0220
+6 candidate X87 truncate53 trial=0 ms=0.6561 result=40c3889fffff903f sw=0020
+6 candidate X87 subnormal53 trial=0 ms=0.6180 result=3ff4000000000000 sw=0022
+6 candidate X87 subnormalUp53 trial=0 ms=0.5568 result=3ff40000000186a0 sw=0022
+6 candidate X87 mixed64 trial=0 ms=0.5832 result=40c388a00000287d sw=0220
+6 candidate DIV d1000000007 trial=0 ms=1.7942 result=000000003a48b117:6d59004d26e1ea66
+6 candidate DIV d4294967297 trial=0 ms=2.6426 result=000000004da1afa4:d866dacfdbc3dc7d
+6 candidate DIV d16476488873943399191 trial=0 ms=13.8088 result=ba88fab439905021:f352b9e87b398088
+6 candidate X87 norm53 trial=1 ms=0.6466 result=402aea0000000000 sw=0000
+6 candidate X87 add64 trial=1 ms=0.5562 result=401d6a0000000000 sw=0000
+6 candidate X87 inexact53 trial=1 ms=0.5657 result=40c388a00000287d sw=0020
+6 candidate X87 tiny64 trial=1 ms=0.5871 result=3ff4000000000000 sw=0020
+6 candidate X87 round24 trial=1 ms=0.5873 result=3ff4000000000000 sw=0020
+6 candidate X87 negative53 trial=1 ms=0.6001 result=3fdf2c0000000000 sw=0000
+6 candidate X87 directed64 trial=1 ms=0.6164 result=40c3889fffff903f sw=0020
+6 candidate X87 wide53 trial=1 ms=0.5874 result=3ff4000000000000 sw=0020
+6 candidate X87 fallback64 trial=1 ms=0.5644 result=c0c3875fffff9053 sw=0020
+6 candidate X87 opposite64 trial=1 ms=0.5995 result=3ff18f000000ea60 sw=0220
+6 candidate X87 truncate53 trial=1 ms=0.6032 result=40c3889fffff903f sw=0020
+6 candidate X87 subnormal53 trial=1 ms=0.5873 result=3ff4000000000000 sw=0022
+6 candidate X87 subnormalUp53 trial=1 ms=0.5551 result=3ff40000000186a0 sw=0022
+6 candidate X87 mixed64 trial=1 ms=1.7747 result=40c388a00000287d sw=0220
+6 candidate DIV d1000000007 trial=1 ms=1.7889 result=000000003a48b117:6d59004d26e1ea66
+6 candidate DIV d4294967297 trial=1 ms=2.5710 result=000000004da1afa4:d866dacfdbc3dc7d
+6 candidate DIV d16476488873943399191 trial=1 ms=12.2981 result=ba88fab439905021:f352b9e87b398088
+6 candidate X87 norm53 trial=2 ms=0.5808 result=402aea0000000000 sw=0000
+6 candidate X87 add64 trial=2 ms=0.5890 result=401d6a0000000000 sw=0000
+6 candidate X87 inexact53 trial=2 ms=0.6203 result=40c388a00000287d sw=0020
+6 candidate X87 tiny64 trial=2 ms=0.6066 result=3ff4000000000000 sw=0020
+6 candidate X87 round24 trial=2 ms=0.5497 result=3ff4000000000000 sw=0020
+6 candidate X87 negative53 trial=2 ms=0.5706 result=3fdf2c0000000000 sw=0000
+6 candidate X87 directed64 trial=2 ms=0.5544 result=40c3889fffff903f sw=0020
+6 candidate X87 wide53 trial=2 ms=0.5480 result=3ff4000000000000 sw=0020
+6 candidate X87 fallback64 trial=2 ms=0.5567 result=c0c3875fffff9053 sw=0020
+6 candidate X87 opposite64 trial=2 ms=0.5740 result=3ff18f000000ea60 sw=0220
+6 candidate X87 truncate53 trial=2 ms=0.5543 result=40c3889fffff903f sw=0020
+6 candidate X87 subnormal53 trial=2 ms=0.5482 result=3ff4000000000000 sw=0022
+6 candidate X87 subnormalUp53 trial=2 ms=0.5503 result=3ff40000000186a0 sw=0022
+6 candidate X87 mixed64 trial=2 ms=0.5485 result=40c388a00000287d sw=0220
+6 candidate DIV d1000000007 trial=2 ms=1.6395 result=000000003a48b117:6d59004d26e1ea66
+6 candidate DIV d4294967297 trial=2 ms=2.4324 result=000000004da1afa4:d866dacfdbc3dc7d
+6 candidate DIV d16476488873943399191 trial=2 ms=11.5814 result=ba88fab439905021:f352b9e87b398088
+6 candidate X87 norm53 trial=3 ms=0.4944 result=402aea0000000000 sw=0000
+6 candidate X87 add64 trial=3 ms=0.5199 result=401d6a0000000000 sw=0000
+6 candidate X87 inexact53 trial=3 ms=0.5058 result=40c388a00000287d sw=0020
+6 candidate X87 tiny64 trial=3 ms=0.4997 result=3ff4000000000000 sw=0020
+6 candidate X87 round24 trial=3 ms=0.5214 result=3ff4000000000000 sw=0020
+6 candidate X87 negative53 trial=3 ms=0.5035 result=3fdf2c0000000000 sw=0000
+6 candidate X87 directed64 trial=3 ms=0.5052 result=40c3889fffff903f sw=0020
+6 candidate X87 wide53 trial=3 ms=0.5002 result=3ff4000000000000 sw=0020
+6 candidate X87 fallback64 trial=3 ms=0.5077 result=c0c3875fffff9053 sw=0020
+6 candidate X87 opposite64 trial=3 ms=0.5016 result=3ff18f000000ea60 sw=0220
+6 candidate X87 truncate53 trial=3 ms=0.5053 result=40c3889fffff903f sw=0020
+6 candidate X87 subnormal53 trial=3 ms=0.4995 result=3ff4000000000000 sw=0022
+6 candidate X87 subnormalUp53 trial=3 ms=0.5027 result=3ff40000000186a0 sw=0022
+6 candidate X87 mixed64 trial=3 ms=0.5008 result=40c388a00000287d sw=0220
+6 candidate DIV d1000000007 trial=3 ms=1.4940 result=000000003a48b117:6d59004d26e1ea66
+6 candidate DIV d4294967297 trial=3 ms=2.2222 result=000000004da1afa4:d866dacfdbc3dc7d
+6 candidate DIV d16476488873943399191 trial=3 ms=10.5199 result=ba88fab439905021:f352b9e87b398088
+6 candidate X87 norm53 trial=4 ms=0.4736 result=402aea0000000000 sw=0000
+6 candidate X87 add64 trial=4 ms=0.5031 result=401d6a0000000000 sw=0000
+6 candidate X87 inexact53 trial=4 ms=0.5005 result=40c388a00000287d sw=0020
+6 candidate X87 tiny64 trial=4 ms=0.4786 result=3ff4000000000000 sw=0020
+6 candidate X87 round24 trial=4 ms=0.4790 result=3ff4000000000000 sw=0020
+6 candidate X87 negative53 trial=4 ms=0.4981 result=3fdf2c0000000000 sw=0000
+6 candidate X87 directed64 trial=4 ms=0.4846 result=40c3889fffff903f sw=0020
+6 candidate X87 wide53 trial=4 ms=0.4793 result=3ff4000000000000 sw=0020
+6 candidate X87 fallback64 trial=4 ms=0.4918 result=c0c3875fffff9053 sw=0020
+6 candidate X87 opposite64 trial=4 ms=0.4995 result=3ff18f000000ea60 sw=0220
+6 candidate X87 truncate53 trial=4 ms=0.4839 result=40c3889fffff903f sw=0020
+6 candidate X87 subnormal53 trial=4 ms=0.4790 result=3ff4000000000000 sw=0022
+6 candidate X87 subnormalUp53 trial=4 ms=0.4966 result=3ff40000000186a0 sw=0022
+6 candidate X87 mixed64 trial=4 ms=0.4784 result=40c388a00000287d sw=0220
+6 candidate DIV d1000000007 trial=4 ms=1.4305 result=000000003a48b117:6d59004d26e1ea66
+6 candidate DIV d4294967297 trial=4 ms=2.0982 result=000000004da1afa4:d866dacfdbc3dc7d
+6 candidate DIV d16476488873943399191 trial=4 ms=9.8466 result=ba88fab439905021:f352b9e87b398088
+6 candidate X87 norm53 trial=5 ms=0.4742 result=402aea0000000000 sw=0000
+6 candidate X87 add64 trial=5 ms=0.4745 result=401d6a0000000000 sw=0000
+6 candidate X87 inexact53 trial=5 ms=0.4615 result=40c388a00000287d sw=0020
+6 candidate X87 tiny64 trial=5 ms=0.4561 result=3ff4000000000000 sw=0020
+6 candidate X87 round24 trial=5 ms=0.4566 result=3ff4000000000000 sw=0020
+6 candidate X87 negative53 trial=5 ms=0.4590 result=3fdf2c0000000000 sw=0000
+6 candidate X87 directed64 trial=5 ms=0.4610 result=40c3889fffff903f sw=0020
+6 candidate X87 wide53 trial=5 ms=0.4559 result=3ff4000000000000 sw=0020
+6 candidate X87 fallback64 trial=5 ms=0.4630 result=c0c3875fffff9053 sw=0020
+6 candidate X87 opposite64 trial=5 ms=0.4855 result=3ff18f000000ea60 sw=0220
+6 candidate X87 truncate53 trial=5 ms=0.4609 result=40c3889fffff903f sw=0020
+6 candidate X87 subnormal53 trial=5 ms=0.4569 result=3ff4000000000000 sw=0022
+6 candidate X87 subnormalUp53 trial=5 ms=0.4579 result=3ff40000000186a0 sw=0022
+6 candidate X87 mixed64 trial=5 ms=0.4565 result=40c388a00000287d sw=0220
+6 candidate DIV d1000000007 trial=5 ms=1.3637 result=000000003a48b117:6d59004d26e1ea66
+6 candidate DIV d4294967297 trial=5 ms=2.0314 result=000000004da1afa4:d866dacfdbc3dc7d
+6 candidate DIV d16476488873943399191 trial=5 ms=9.7274 result=ba88fab439905021:f352b9e87b398088
+6 reduced X87 norm53 trial=0 ms=1.7387 result=402aea0000000000 sw=0000
+6 reduced X87 add64 trial=0 ms=0.7580 result=401d6a0000000000 sw=0000
+6 reduced X87 inexact53 trial=0 ms=0.6656 result=40c388a00000287d sw=0000
+6 reduced X87 tiny64 trial=0 ms=0.6183 result=3ff4000000000000 sw=0000
+6 reduced X87 round24 trial=0 ms=0.6268 result=3ff40c3500000000 sw=0000
+6 reduced X87 negative53 trial=0 ms=0.6271 result=3fdf2c0000000000 sw=0000
+6 reduced X87 directed64 trial=0 ms=1.6587 result=40c388a000004196 sw=0000
+6 reduced X87 wide53 trial=0 ms=0.6221 result=3ff4000000000000 sw=0000
+6 reduced X87 fallback64 trial=0 ms=1.5695 result=c0c3876000004191 sw=0000
+6 reduced X87 opposite64 trial=0 ms=1.6795 result=3ff18effffff63c0 sw=0000
+6 reduced X87 truncate53 trial=0 ms=1.6378 result=40c3889fffff903f sw=0000
+6 reduced X87 subnormal53 trial=0 ms=0.6181 result=3ff4000000000000 sw=0000
+6 reduced X87 subnormalUp53 trial=0 ms=1.7578 result=3ff4000000000000 sw=0000
+6 reduced X87 mixed64 trial=0 ms=1.8927 result=40c388a00000287d sw=0000
+6 reduced DIV d1000000007 trial=0 ms=27.2464 result=000000003a48b117:6d59004d26e1ea66
+6 reduced DIV d4294967297 trial=0 ms=24.6266 result=000000004da1afa4:d866dacfdbc3dc7d
+6 reduced DIV d16476488873943399191 trial=0 ms=19.4496 result=ba88fab439905021:f352b9e87b398088
+6 reduced X87 norm53 trial=1 ms=1.4593 result=402aea0000000000 sw=0000
+6 reduced X87 add64 trial=1 ms=0.5979 result=401d6a0000000000 sw=0000
+6 reduced X87 inexact53 trial=1 ms=0.5741 result=40c388a00000287d sw=0000
+6 reduced X87 tiny64 trial=1 ms=0.5729 result=3ff4000000000000 sw=0000
+6 reduced X87 round24 trial=1 ms=0.5634 result=3ff40c3500000000 sw=0000
+6 reduced X87 negative53 trial=1 ms=0.5712 result=3fdf2c0000000000 sw=0000
+6 reduced X87 directed64 trial=1 ms=1.4942 result=40c388a000004196 sw=0000
+6 reduced X87 wide53 trial=1 ms=0.5555 result=3ff4000000000000 sw=0000
+6 reduced X87 fallback64 trial=1 ms=1.3935 result=c0c3876000004191 sw=0000
+6 reduced X87 opposite64 trial=1 ms=1.3934 result=3ff18effffff63c0 sw=0000
+6 reduced X87 truncate53 trial=1 ms=1.4123 result=40c3889fffff903f sw=0000
+6 reduced X87 subnormal53 trial=1 ms=0.5542 result=3ff4000000000000 sw=0000
+6 reduced X87 subnormalUp53 trial=1 ms=1.3935 result=3ff4000000000000 sw=0000
+6 reduced X87 mixed64 trial=1 ms=1.4353 result=40c388a00000287d sw=0000
+6 reduced DIV d1000000007 trial=1 ms=22.3574 result=000000003a48b117:6d59004d26e1ea66
+6 reduced DIV d4294967297 trial=1 ms=21.6795 result=000000004da1afa4:d866dacfdbc3dc7d
+6 reduced DIV d16476488873943399191 trial=1 ms=17.9376 result=ba88fab439905021:f352b9e87b398088
+6 reduced X87 norm53 trial=2 ms=1.3688 result=402aea0000000000 sw=0000
+6 reduced X87 add64 trial=2 ms=0.5510 result=401d6a0000000000 sw=0000
+6 reduced X87 inexact53 trial=2 ms=0.5361 result=40c388a00000287d sw=0000
+6 reduced X87 tiny64 trial=2 ms=0.5332 result=3ff4000000000000 sw=0000
+6 reduced X87 round24 trial=2 ms=0.5321 result=3ff40c3500000000 sw=0000
+6 reduced X87 negative53 trial=2 ms=0.5356 result=3fdf2c0000000000 sw=0000
+6 reduced X87 directed64 trial=2 ms=1.3446 result=40c388a000004196 sw=0000
+6 reduced X87 wide53 trial=2 ms=0.5950 result=3ff4000000000000 sw=0000
+6 reduced X87 fallback64 trial=2 ms=1.3243 result=c0c3876000004191 sw=0000
+6 reduced X87 opposite64 trial=2 ms=1.3214 result=3ff18effffff63c0 sw=0000
+6 reduced X87 truncate53 trial=2 ms=1.3413 result=40c3889fffff903f sw=0000
+6 reduced X87 subnormal53 trial=2 ms=0.5253 result=3ff4000000000000 sw=0000
+6 reduced X87 subnormalUp53 trial=2 ms=1.3243 result=3ff4000000000000 sw=0000
+6 reduced X87 mixed64 trial=2 ms=1.3382 result=40c388a00000287d sw=0000
+6 reduced DIV d1000000007 trial=2 ms=21.2392 result=000000003a48b117:6d59004d26e1ea66
+6 reduced DIV d4294967297 trial=2 ms=21.0098 result=000000004da1afa4:d866dacfdbc3dc7d
+6 reduced DIV d16476488873943399191 trial=2 ms=17.3465 result=ba88fab439905021:f352b9e87b398088
+6 reduced X87 norm53 trial=3 ms=1.3714 result=402aea0000000000 sw=0000
+6 reduced X87 add64 trial=3 ms=0.5221 result=401d6a0000000000 sw=0000
+6 reduced X87 inexact53 trial=3 ms=0.5269 result=40c388a00000287d sw=0000
+6 reduced X87 tiny64 trial=3 ms=0.5270 result=3ff4000000000000 sw=0000
+6 reduced X87 round24 trial=3 ms=0.5273 result=3ff40c3500000000 sw=0000
+6 reduced X87 negative53 trial=3 ms=0.5266 result=3fdf2c0000000000 sw=0000
+6 reduced X87 directed64 trial=3 ms=1.3494 result=40c388a000004196 sw=0000
+6 reduced X87 wide53 trial=3 ms=0.5270 result=3ff4000000000000 sw=0000
+6 reduced X87 fallback64 trial=3 ms=1.3243 result=c0c3876000004191 sw=0000
+6 reduced X87 opposite64 trial=3 ms=1.3213 result=3ff18effffff63c0 sw=0000
+6 reduced X87 truncate53 trial=3 ms=1.3468 result=40c3889fffff903f sw=0000
+6 reduced X87 subnormal53 trial=3 ms=0.5270 result=3ff4000000000000 sw=0000
+6 reduced X87 subnormalUp53 trial=3 ms=1.3217 result=3ff4000000000000 sw=0000
+6 reduced X87 mixed64 trial=3 ms=1.3797 result=40c388a00000287d sw=0000
+6 reduced DIV d1000000007 trial=3 ms=21.4289 result=000000003a48b117:6d59004d26e1ea66
+6 reduced DIV d4294967297 trial=3 ms=21.0619 result=000000004da1afa4:d866dacfdbc3dc7d
+6 reduced DIV d16476488873943399191 trial=3 ms=17.1760 result=ba88fab439905021:f352b9e87b398088
+6 reduced X87 norm53 trial=4 ms=1.3543 result=402aea0000000000 sw=0000
+6 reduced X87 add64 trial=4 ms=0.5239 result=401d6a0000000000 sw=0000
+6 reduced X87 inexact53 trial=4 ms=0.5255 result=40c388a00000287d sw=0000
+6 reduced X87 tiny64 trial=4 ms=0.5268 result=3ff4000000000000 sw=0000
+6 reduced X87 round24 trial=4 ms=0.5230 result=3ff40c3500000000 sw=0000
+6 reduced X87 negative53 trial=4 ms=0.5407 result=3fdf2c0000000000 sw=0000
+6 reduced X87 directed64 trial=4 ms=1.3214 result=40c388a000004196 sw=0000
+6 reduced X87 wide53 trial=4 ms=0.5269 result=3ff4000000000000 sw=0000
+6 reduced X87 fallback64 trial=4 ms=1.3214 result=c0c3876000004191 sw=0000
+6 reduced X87 opposite64 trial=4 ms=1.3411 result=3ff18effffff63c0 sw=0000
+6 reduced X87 truncate53 trial=4 ms=1.3214 result=40c3889fffff903f sw=0000
+6 reduced X87 subnormal53 trial=4 ms=0.5268 result=3ff4000000000000 sw=0000
+6 reduced X87 subnormalUp53 trial=4 ms=1.3243 result=3ff4000000000000 sw=0000
+6 reduced X87 mixed64 trial=4 ms=1.3703 result=40c388a00000287d sw=0000
+6 reduced DIV d1000000007 trial=4 ms=21.2562 result=000000003a48b117:6d59004d26e1ea66
+6 reduced DIV d4294967297 trial=4 ms=21.5146 result=000000004da1afa4:d866dacfdbc3dc7d
+6 reduced DIV d16476488873943399191 trial=4 ms=17.4035 result=ba88fab439905021:f352b9e87b398088
+6 reduced X87 norm53 trial=5 ms=1.3542 result=402aea0000000000 sw=0000
+6 reduced X87 add64 trial=5 ms=0.5218 result=401d6a0000000000 sw=0000
+6 reduced X87 inexact53 trial=5 ms=0.5222 result=40c388a00000287d sw=0000
+6 reduced X87 tiny64 trial=5 ms=0.5467 result=3ff4000000000000 sw=0000
+6 reduced X87 round24 trial=5 ms=0.5201 result=3ff40c3500000000 sw=0000
+6 reduced X87 negative53 trial=5 ms=0.5223 result=3fdf2c0000000000 sw=0000
+6 reduced X87 directed64 trial=5 ms=1.3243 result=40c388a000004196 sw=0000
+6 reduced X87 wide53 trial=5 ms=0.5222 result=3ff4000000000000 sw=0000
+6 reduced X87 fallback64 trial=5 ms=1.3483 result=c0c3876000004191 sw=0000
+6 reduced X87 opposite64 trial=5 ms=1.3214 result=3ff18effffff63c0 sw=0000
+6 reduced X87 truncate53 trial=5 ms=1.3213 result=40c3889fffff903f sw=0000
+6 reduced X87 subnormal53 trial=5 ms=0.5224 result=3ff4000000000000 sw=0000
+6 reduced X87 subnormalUp53 trial=5 ms=1.3507 result=3ff4000000000000 sw=0000
+6 reduced X87 mixed64 trial=5 ms=1.3383 result=40c388a00000287d sw=0000
+6 reduced DIV d1000000007 trial=5 ms=20.9699 result=000000003a48b117:6d59004d26e1ea66
+6 reduced DIV d4294967297 trial=5 ms=21.2904 result=000000004da1afa4:d866dacfdbc3dc7d
+6 reduced DIV d16476488873943399191 trial=5 ms=17.4302 result=ba88fab439905021:f352b9e87b398088
+7 reduced X87 norm53 trial=0 ms=1.8000 result=402aea0000000000 sw=0000
+7 reduced X87 add64 trial=0 ms=0.6870 result=401d6a0000000000 sw=0000
+7 reduced X87 inexact53 trial=0 ms=0.7262 result=40c388a00000287d sw=0000
+7 reduced X87 tiny64 trial=0 ms=0.6576 result=3ff4000000000000 sw=0000
+7 reduced X87 round24 trial=0 ms=0.6666 result=3ff40c3500000000 sw=0000
+7 reduced X87 negative53 trial=0 ms=0.6664 result=3fdf2c0000000000 sw=0000
+7 reduced X87 directed64 trial=0 ms=1.7215 result=40c388a000004196 sw=0000
+7 reduced X87 wide53 trial=0 ms=0.6223 result=3ff4000000000000 sw=0000
+7 reduced X87 fallback64 trial=0 ms=1.5729 result=c0c3876000004191 sw=0000
+7 reduced X87 opposite64 trial=0 ms=1.6162 result=3ff18effffff63c0 sw=0000
+7 reduced X87 truncate53 trial=0 ms=1.6340 result=40c3889fffff903f sw=0000
+7 reduced X87 subnormal53 trial=0 ms=0.6258 result=3ff4000000000000 sw=0000
+7 reduced X87 subnormalUp53 trial=0 ms=1.8768 result=3ff4000000000000 sw=0000
+7 reduced X87 mixed64 trial=0 ms=1.8601 result=40c388a00000287d sw=0000
+7 reduced DIV d1000000007 trial=0 ms=26.9141 result=000000003a48b117:6d59004d26e1ea66
+7 reduced DIV d4294967297 trial=0 ms=24.1633 result=000000004da1afa4:d866dacfdbc3dc7d
+7 reduced DIV d16476488873943399191 trial=0 ms=19.0874 result=ba88fab439905021:f352b9e87b398088
+7 reduced X87 norm53 trial=1 ms=1.4548 result=402aea0000000000 sw=0000
+7 reduced X87 add64 trial=1 ms=0.5871 result=401d6a0000000000 sw=0000
+7 reduced X87 inexact53 trial=1 ms=0.5712 result=40c388a00000287d sw=0000
+7 reduced X87 tiny64 trial=1 ms=0.5719 result=3ff4000000000000 sw=0000
+7 reduced X87 round24 trial=1 ms=0.5659 result=3ff40c3500000000 sw=0000
+7 reduced X87 negative53 trial=1 ms=0.5708 result=3fdf2c0000000000 sw=0000
+7 reduced X87 directed64 trial=1 ms=1.4542 result=40c388a000004196 sw=0000
+7 reduced X87 wide53 trial=1 ms=0.6026 result=3ff4000000000000 sw=0000
+7 reduced X87 fallback64 trial=1 ms=1.3935 result=c0c3876000004191 sw=0000
+7 reduced X87 opposite64 trial=1 ms=1.3965 result=3ff18effffff63c0 sw=0000
+7 reduced X87 truncate53 trial=1 ms=1.4111 result=40c3889fffff903f sw=0000
+7 reduced X87 subnormal53 trial=1 ms=0.5491 result=3ff4000000000000 sw=0000
+7 reduced X87 subnormalUp53 trial=1 ms=1.3935 result=3ff4000000000000 sw=0000
+7 reduced X87 mixed64 trial=1 ms=1.4370 result=40c388a00000287d sw=0000
+7 reduced DIV d1000000007 trial=1 ms=21.9872 result=000000003a48b117:6d59004d26e1ea66
+7 reduced DIV d4294967297 trial=1 ms=21.2806 result=000000004da1afa4:d866dacfdbc3dc7d
+7 reduced DIV d16476488873943399191 trial=1 ms=17.6010 result=ba88fab439905021:f352b9e87b398088
+7 reduced X87 norm53 trial=2 ms=1.3585 result=402aea0000000000 sw=0000
+7 reduced X87 add64 trial=2 ms=0.5361 result=401d6a0000000000 sw=0000
+7 reduced X87 inexact53 trial=2 ms=0.5360 result=40c388a00000287d sw=0000
+7 reduced X87 tiny64 trial=2 ms=0.5512 result=3ff4000000000000 sw=0000
+7 reduced X87 round24 trial=2 ms=0.5327 result=3ff40c3500000000 sw=0000
+7 reduced X87 negative53 trial=2 ms=0.5345 result=3fdf2c0000000000 sw=0000
+7 reduced X87 directed64 trial=2 ms=1.3476 result=40c388a000004196 sw=0000
+7 reduced X87 wide53 trial=2 ms=0.5331 result=3ff4000000000000 sw=0000
+7 reduced X87 fallback64 trial=2 ms=1.4065 result=c0c3876000004191 sw=0000
+7 reduced X87 opposite64 trial=2 ms=1.3243 result=3ff18effffff63c0 sw=0000
+7 reduced X87 truncate53 trial=2 ms=1.3243 result=40c3889fffff903f sw=0000
+7 reduced X87 subnormal53 trial=2 ms=0.5269 result=3ff4000000000000 sw=0000
+7 reduced X87 subnormalUp53 trial=2 ms=1.3428 result=3ff4000000000000 sw=0000
+7 reduced X87 mixed64 trial=2 ms=1.3382 result=40c388a00000287d sw=0000
+7 reduced DIV d1000000007 trial=2 ms=21.2949 result=000000003a48b117:6d59004d26e1ea66
+7 reduced DIV d4294967297 trial=2 ms=21.3508 result=000000004da1afa4:d866dacfdbc3dc7d
+7 reduced DIV d16476488873943399191 trial=2 ms=17.2469 result=ba88fab439905021:f352b9e87b398088
+7 reduced X87 norm53 trial=3 ms=1.3339 result=402aea0000000000 sw=0000
+7 reduced X87 add64 trial=3 ms=0.5493 result=401d6a0000000000 sw=0000
+7 reduced X87 inexact53 trial=3 ms=0.5200 result=40c388a00000287d sw=0000
+7 reduced X87 tiny64 trial=3 ms=0.5246 result=3ff4000000000000 sw=0000
+7 reduced X87 round24 trial=3 ms=0.5231 result=3ff40c3500000000 sw=0000
+7 reduced X87 negative53 trial=3 ms=0.5264 result=3fdf2c0000000000 sw=0000
+7 reduced X87 directed64 trial=3 ms=1.3213 result=40c388a000004196 sw=0000
+7 reduced X87 wide53 trial=3 ms=0.5499 result=3ff4000000000000 sw=0000
+7 reduced X87 fallback64 trial=3 ms=1.3214 result=c0c3876000004191 sw=0000
+7 reduced X87 opposite64 trial=3 ms=1.3214 result=3ff18effffff63c0 sw=0000
+7 reduced X87 truncate53 trial=3 ms=1.3443 result=40c3889fffff903f sw=0000
+7 reduced X87 subnormal53 trial=3 ms=0.5271 result=3ff4000000000000 sw=0000
+7 reduced X87 subnormalUp53 trial=3 ms=1.3225 result=3ff4000000000000 sw=0000
+7 reduced X87 mixed64 trial=3 ms=1.3511 result=40c388a00000287d sw=0000
+7 reduced DIV d1000000007 trial=3 ms=21.0124 result=000000003a48b117:6d59004d26e1ea66
+7 reduced DIV d4294967297 trial=3 ms=21.6853 result=000000004da1afa4:d866dacfdbc3dc7d
+7 reduced DIV d16476488873943399191 trial=3 ms=17.7312 result=ba88fab439905021:f352b9e87b398088
+7 reduced X87 norm53 trial=4 ms=1.3396 result=402aea0000000000 sw=0000
+7 reduced X87 add64 trial=4 ms=0.5238 result=401d6a0000000000 sw=0000
+7 reduced X87 inexact53 trial=4 ms=0.5281 result=40c388a00000287d sw=0000
+7 reduced X87 tiny64 trial=4 ms=0.5264 result=3ff4000000000000 sw=0000
+7 reduced X87 round24 trial=4 ms=0.5269 result=3ff40c3500000000 sw=0000
+7 reduced X87 negative53 trial=4 ms=0.5514 result=3fdf2c0000000000 sw=0000
+7 reduced X87 directed64 trial=4 ms=1.3215 result=40c388a000004196 sw=0000
+7 reduced X87 wide53 trial=4 ms=0.5268 result=3ff4000000000000 sw=0000
+7 reduced X87 fallback64 trial=4 ms=1.3214 result=c0c3876000004191 sw=0000
+7 reduced X87 opposite64 trial=4 ms=1.3499 result=3ff18effffff63c0 sw=0000
+7 reduced X87 truncate53 trial=4 ms=1.3214 result=40c3889fffff903f sw=0000
+7 reduced X87 subnormal53 trial=4 ms=0.5205 result=3ff4000000000000 sw=0000
+7 reduced X87 subnormalUp53 trial=4 ms=1.3214 result=3ff4000000000000 sw=0000
+7 reduced X87 mixed64 trial=4 ms=1.3689 result=40c388a00000287d sw=0000
+7 reduced DIV d1000000007 trial=4 ms=21.2747 result=000000003a48b117:6d59004d26e1ea66
+7 reduced DIV d4294967297 trial=4 ms=21.0371 result=000000004da1afa4:d866dacfdbc3dc7d
+7 reduced DIV d16476488873943399191 trial=4 ms=17.2196 result=ba88fab439905021:f352b9e87b398088
+7 reduced X87 norm53 trial=5 ms=1.3341 result=402aea0000000000 sw=0000
+7 reduced X87 add64 trial=5 ms=0.5265 result=401d6a0000000000 sw=0000
+7 reduced X87 inexact53 trial=5 ms=0.5270 result=40c388a00000287d sw=0000
+7 reduced X87 tiny64 trial=5 ms=0.5266 result=3ff4000000000000 sw=0000
+7 reduced X87 round24 trial=5 ms=0.5518 result=3ff40c3500000000 sw=0000
+7 reduced X87 negative53 trial=5 ms=0.5281 result=3fdf2c0000000000 sw=0000
+7 reduced X87 directed64 trial=5 ms=1.3214 result=40c388a000004196 sw=0000
+7 reduced X87 wide53 trial=5 ms=0.5222 result=3ff4000000000000 sw=0000
+7 reduced X87 fallback64 trial=5 ms=1.3243 result=c0c3876000004191 sw=0000
+7 reduced X87 opposite64 trial=5 ms=1.3497 result=3ff18effffff63c0 sw=0000
+7 reduced X87 truncate53 trial=5 ms=1.3214 result=40c3889fffff903f sw=0000
+7 reduced X87 subnormal53 trial=5 ms=0.5268 result=3ff4000000000000 sw=0000
+7 reduced X87 subnormalUp53 trial=5 ms=1.3501 result=3ff4000000000000 sw=0000
+7 reduced X87 mixed64 trial=5 ms=1.3358 result=40c388a00000287d sw=0000
+7 reduced DIV d1000000007 trial=5 ms=21.4058 result=000000003a48b117:6d59004d26e1ea66
+7 reduced DIV d4294967297 trial=5 ms=20.8257 result=000000004da1afa4:d866dacfdbc3dc7d
+7 reduced DIV d16476488873943399191 trial=5 ms=17.1399 result=ba88fab439905021:f352b9e87b398088
+7 candidate X87 norm53 trial=0 ms=0.6409 result=402aea0000000000 sw=0000
+7 candidate X87 add64 trial=0 ms=0.5923 result=401d6a0000000000 sw=0000
+7 candidate X87 inexact53 trial=0 ms=0.6220 result=40c388a00000287d sw=0020
+7 candidate X87 tiny64 trial=0 ms=0.5326 result=3ff4000000000000 sw=0020
+7 candidate X87 round24 trial=0 ms=0.5324 result=3ff4000000000000 sw=0020
+7 candidate X87 negative53 trial=0 ms=0.5353 result=3fdf2c0000000000 sw=0000
+7 candidate X87 directed64 trial=0 ms=0.6493 result=40c3889fffff903f sw=0020
+7 candidate X87 wide53 trial=0 ms=0.4998 result=3ff4000000000000 sw=0020
+7 candidate X87 fallback64 trial=0 ms=0.5078 result=c0c3875fffff9053 sw=0020
+7 candidate X87 opposite64 trial=0 ms=0.5013 result=3ff18f000000ea60 sw=0220
+7 candidate X87 truncate53 trial=0 ms=0.5617 result=40c3889fffff903f sw=0020
+7 candidate X87 subnormal53 trial=0 ms=0.4996 result=3ff4000000000000 sw=0022
+7 candidate X87 subnormalUp53 trial=0 ms=0.5015 result=3ff40000000186a0 sw=0022
+7 candidate X87 mixed64 trial=0 ms=0.5431 result=40c388a00000287d sw=0220
+7 candidate DIV d1000000007 trial=0 ms=1.4940 result=000000003a48b117:6d59004d26e1ea66
+7 candidate DIV d4294967297 trial=0 ms=2.3445 result=000000004da1afa4:d866dacfdbc3dc7d
+7 candidate DIV d16476488873943399191 trial=0 ms=12.4332 result=ba88fab439905021:f352b9e87b398088
+7 candidate X87 norm53 trial=1 ms=0.5460 result=402aea0000000000 sw=0000
+7 candidate X87 add64 trial=1 ms=0.5525 result=401d6a0000000000 sw=0000
+7 candidate X87 inexact53 trial=1 ms=0.5538 result=40c388a00000287d sw=0020
+7 candidate X87 tiny64 trial=1 ms=0.5486 result=3ff4000000000000 sw=0020
+7 candidate X87 round24 trial=1 ms=0.5489 result=3ff4000000000000 sw=0020
+7 candidate X87 negative53 trial=1 ms=0.5912 result=3fdf2c0000000000 sw=0000
+7 candidate X87 directed64 trial=1 ms=0.5544 result=40c3889fffff903f sw=0020
+7 candidate X87 wide53 trial=1 ms=0.5496 result=3ff4000000000000 sw=0020
+7 candidate X87 fallback64 trial=1 ms=0.5562 result=c0c3875fffff9053 sw=0020
+7 candidate X87 opposite64 trial=1 ms=0.5608 result=3ff18f000000ea60 sw=0220
+7 candidate X87 truncate53 trial=1 ms=0.5537 result=40c3889fffff903f sw=0020
+7 candidate X87 subnormal53 trial=1 ms=0.5488 result=3ff4000000000000 sw=0022
+7 candidate X87 subnormalUp53 trial=1 ms=0.5729 result=3ff40000000186a0 sw=0022
+7 candidate X87 mixed64 trial=1 ms=0.5663 result=40c388a00000287d sw=0220
+7 candidate DIV d1000000007 trial=1 ms=1.5918 result=000000003a48b117:6d59004d26e1ea66
+7 candidate DIV d4294967297 trial=1 ms=2.3576 result=000000004da1afa4:d866dacfdbc3dc7d
+7 candidate DIV d16476488873943399191 trial=1 ms=11.0668 result=ba88fab439905021:f352b9e87b398088
+7 candidate X87 norm53 trial=2 ms=0.5240 result=402aea0000000000 sw=0000
+7 candidate X87 add64 trial=2 ms=0.5040 result=401d6a0000000000 sw=0000
+7 candidate X87 inexact53 trial=2 ms=0.5050 result=40c388a00000287d sw=0020
+7 candidate X87 tiny64 trial=2 ms=0.4995 result=3ff4000000000000 sw=0020
+7 candidate X87 round24 trial=2 ms=0.4998 result=3ff4000000000000 sw=0020
+7 candidate X87 negative53 trial=2 ms=0.5026 result=3fdf2c0000000000 sw=0000
+7 candidate X87 directed64 trial=2 ms=0.5050 result=40c3889fffff903f sw=0020
+7 candidate X87 wide53 trial=2 ms=0.5003 result=3ff4000000000000 sw=0020
+7 candidate X87 fallback64 trial=2 ms=0.5244 result=c0c3875fffff9053 sw=0020
+7 candidate X87 opposite64 trial=2 ms=0.5012 result=3ff18f000000ea60 sw=0220
+7 candidate X87 truncate53 trial=2 ms=0.5046 result=40c3889fffff903f sw=0020
+7 candidate X87 subnormal53 trial=2 ms=0.4994 result=3ff4000000000000 sw=0022
+7 candidate X87 subnormalUp53 trial=2 ms=0.5020 result=3ff40000000186a0 sw=0022
+7 candidate X87 mixed64 trial=2 ms=0.5005 result=40c388a00000287d sw=0220
+7 candidate DIV d1000000007 trial=2 ms=1.5129 result=000000003a48b117:6d59004d26e1ea66
+7 candidate DIV d4294967297 trial=2 ms=2.1374 result=000000004da1afa4:d866dacfdbc3dc7d
+7 candidate DIV d16476488873943399191 trial=2 ms=10.3690 result=ba88fab439905021:f352b9e87b398088
+7 candidate X87 norm53 trial=3 ms=0.4732 result=402aea0000000000 sw=0000
+7 candidate X87 add64 trial=3 ms=0.4805 result=401d6a0000000000 sw=0000
+7 candidate X87 inexact53 trial=3 ms=0.4836 result=40c388a00000287d sw=0020
+7 candidate X87 tiny64 trial=3 ms=0.4782 result=3ff4000000000000 sw=0020
+7 candidate X87 round24 trial=3 ms=0.4781 result=3ff4000000000000 sw=0020
+7 candidate X87 negative53 trial=3 ms=0.4814 result=3fdf2c0000000000 sw=0000
+7 candidate X87 directed64 trial=3 ms=0.5235 result=40c3889fffff903f sw=0020
+7 candidate X87 wide53 trial=3 ms=0.4731 result=3ff4000000000000 sw=0020
+7 candidate X87 fallback64 trial=3 ms=0.4627 result=c0c3875fffff9053 sw=0020
+7 candidate X87 opposite64 trial=3 ms=0.4576 result=3ff18f000000ea60 sw=0220
+7 candidate X87 truncate53 trial=3 ms=0.4610 result=40c3889fffff903f sw=0020
+7 candidate X87 subnormal53 trial=3 ms=0.4567 result=3ff4000000000000 sw=0022
+7 candidate X87 subnormalUp53 trial=3 ms=0.4588 result=3ff40000000186a0 sw=0022
+7 candidate X87 mixed64 trial=3 ms=0.4553 result=40c388a00000287d sw=0220
+7 candidate DIV d1000000007 trial=3 ms=1.3831 result=000000003a48b117:6d59004d26e1ea66
+7 candidate DIV d4294967297 trial=3 ms=2.0055 result=000000004da1afa4:d866dacfdbc3dc7d
+7 candidate DIV d16476488873943399191 trial=3 ms=9.8725 result=ba88fab439905021:f352b9e87b398088
+7 candidate X87 norm53 trial=4 ms=0.4647 result=402aea0000000000 sw=0000
+7 candidate X87 add64 trial=4 ms=0.4741 result=401d6a0000000000 sw=0000
+7 candidate X87 inexact53 trial=4 ms=0.4604 result=40c388a00000287d sw=0020
+7 candidate X87 tiny64 trial=4 ms=0.4563 result=3ff4000000000000 sw=0020
+7 candidate X87 round24 trial=4 ms=0.4562 result=3ff4000000000000 sw=0020
+7 candidate X87 negative53 trial=4 ms=0.4581 result=3fdf2c0000000000 sw=0000
+7 candidate X87 directed64 trial=4 ms=0.4744 result=40c3889fffff903f sw=0020
+7 candidate X87 wide53 trial=4 ms=0.4559 result=3ff4000000000000 sw=0020
+7 candidate X87 fallback64 trial=4 ms=0.4631 result=c0c3875fffff9053 sw=0020
+7 candidate X87 opposite64 trial=4 ms=0.4579 result=3ff18f000000ea60 sw=0220
+7 candidate X87 truncate53 trial=4 ms=0.4606 result=40c3889fffff903f sw=0020
+7 candidate X87 subnormal53 trial=4 ms=0.4562 result=3ff4000000000000 sw=0022
+7 candidate X87 subnormalUp53 trial=4 ms=0.4759 result=3ff40000000186a0 sw=0022
+7 candidate X87 mixed64 trial=4 ms=0.4563 result=40c388a00000287d sw=0220
+7 candidate DIV d1000000007 trial=4 ms=1.4300 result=000000003a48b117:6d59004d26e1ea66
+7 candidate DIV d4294967297 trial=4 ms=1.9507 result=000000004da1afa4:d866dacfdbc3dc7d
+7 candidate DIV d16476488873943399191 trial=4 ms=9.5862 result=ba88fab439905021:f352b9e87b398088
+7 candidate X87 norm53 trial=5 ms=0.4375 result=402aea0000000000 sw=0000
+7 candidate X87 add64 trial=5 ms=0.4605 result=401d6a0000000000 sw=0000
+7 candidate X87 inexact53 trial=5 ms=0.4481 result=40c388a00000287d sw=0020
+7 candidate X87 tiny64 trial=5 ms=0.4445 result=3ff4000000000000 sw=0020
+7 candidate X87 round24 trial=5 ms=0.4437 result=3ff4000000000000 sw=0020
+7 candidate X87 negative53 trial=5 ms=0.4455 result=3fdf2c0000000000 sw=0000
+7 candidate X87 directed64 trial=5 ms=0.4476 result=40c3889fffff903f sw=0020
+7 candidate X87 wide53 trial=5 ms=0.4562 result=3ff4000000000000 sw=0020
+7 candidate X87 fallback64 trial=5 ms=0.4496 result=c0c3875fffff9053 sw=0020
+7 candidate X87 opposite64 trial=5 ms=0.4453 result=3ff18f000000ea60 sw=0220
+7 candidate X87 truncate53 trial=5 ms=0.4478 result=40c3889fffff903f sw=0020
+7 candidate X87 subnormal53 trial=5 ms=0.4431 result=3ff4000000000000 sw=0022
+7 candidate X87 subnormalUp53 trial=5 ms=0.4445 result=3ff40000000186a0 sw=0022
+7 candidate X87 mixed64 trial=5 ms=0.4437 result=40c388a00000287d sw=0220
+7 candidate DIV d1000000007 trial=5 ms=1.3586 result=000000003a48b117:6d59004d26e1ea66
+7 candidate DIV d4294967297 trial=5 ms=1.9360 result=000000004da1afa4:d866dacfdbc3dc7d
+7 candidate DIV d16476488873943399191 trial=5 ms=9.2538 result=ba88fab439905021:f352b9e87b398088
+8 candidate X87 norm53 trial=0 ms=0.7400 result=402aea0000000000 sw=0000
+8 candidate X87 add64 trial=0 ms=0.7038 result=401d6a0000000000 sw=0000
+8 candidate X87 inexact53 trial=0 ms=0.6833 result=40c388a00000287d sw=0020
+8 candidate X87 tiny64 trial=0 ms=0.5877 result=3ff4000000000000 sw=0020
+8 candidate X87 round24 trial=0 ms=0.5875 result=3ff4000000000000 sw=0020
+8 candidate X87 negative53 trial=0 ms=0.5639 result=3fdf2c0000000000 sw=0000
+8 candidate X87 directed64 trial=0 ms=0.6952 result=40c3889fffff903f sw=0020
+8 candidate X87 wide53 trial=0 ms=0.5869 result=3ff4000000000000 sw=0020
+8 candidate X87 fallback64 trial=0 ms=0.5687 result=c0c3875fffff9053 sw=0020
+8 candidate X87 opposite64 trial=0 ms=0.5553 result=3ff18f000000ea60 sw=0220
+8 candidate X87 truncate53 trial=0 ms=0.6566 result=40c3889fffff903f sw=0020
+8 candidate X87 subnormal53 trial=0 ms=0.5865 result=3ff4000000000000 sw=0022
+8 candidate X87 subnormalUp53 trial=0 ms=0.6749 result=3ff40000000186a0 sw=0022
+8 candidate X87 mixed64 trial=0 ms=0.7018 result=40c388a00000287d sw=0220
+8 candidate DIV d1000000007 trial=0 ms=2.1570 result=000000003a48b117:6d59004d26e1ea66
+8 candidate DIV d4294967297 trial=0 ms=3.0097 result=000000004da1afa4:d866dacfdbc3dc7d
+8 candidate DIV d16476488873943399191 trial=0 ms=13.7918 result=ba88fab439905021:f352b9e87b398088
+8 candidate X87 norm53 trial=1 ms=0.5776 result=402aea0000000000 sw=0000
+8 candidate X87 add64 trial=1 ms=0.5574 result=401d6a0000000000 sw=0000
+8 candidate X87 inexact53 trial=1 ms=0.5646 result=40c388a00000287d sw=0020
+8 candidate X87 tiny64 trial=1 ms=0.5854 result=3ff4000000000000 sw=0020
+8 candidate X87 round24 trial=1 ms=0.5869 result=3ff4000000000000 sw=0020
+8 candidate X87 negative53 trial=1 ms=0.6519 result=3fdf2c0000000000 sw=0000
+8 candidate X87 directed64 trial=1 ms=0.5721 result=40c3889fffff903f sw=0020
+8 candidate X87 wide53 trial=1 ms=0.5864 result=3ff4000000000000 sw=0020
+8 candidate X87 fallback64 trial=1 ms=0.5677 result=c0c3875fffff9053 sw=0020
+8 candidate X87 opposite64 trial=1 ms=0.5622 result=3ff18f000000ea60 sw=0220
+8 candidate X87 truncate53 trial=1 ms=0.5737 result=40c3889fffff903f sw=0020
+8 candidate X87 subnormal53 trial=1 ms=0.5867 result=3ff4000000000000 sw=0022
+8 candidate X87 subnormalUp53 trial=1 ms=0.6246 result=3ff40000000186a0 sw=0022
+8 candidate X87 mixed64 trial=1 ms=0.5861 result=40c388a00000287d sw=0220
+8 candidate DIV d1000000007 trial=1 ms=1.6838 result=000000003a48b117:6d59004d26e1ea66
+8 candidate DIV d4294967297 trial=1 ms=5.8622 result=000000004da1afa4:d866dacfdbc3dc7d
+8 candidate DIV d16476488873943399191 trial=1 ms=13.5275 result=ba88fab439905021:f352b9e87b398088
+8 candidate X87 norm53 trial=2 ms=0.5829 result=402aea0000000000 sw=0000
+8 candidate X87 add64 trial=2 ms=0.5891 result=401d6a0000000000 sw=0000
+8 candidate X87 inexact53 trial=2 ms=0.5929 result=40c388a00000287d sw=0020
+8 candidate X87 tiny64 trial=2 ms=0.6227 result=3ff4000000000000 sw=0020
+8 candidate X87 round24 trial=2 ms=0.5661 result=3ff4000000000000 sw=0020
+8 candidate X87 negative53 trial=2 ms=0.5519 result=3fdf2c0000000000 sw=0000
+8 candidate X87 directed64 trial=2 ms=0.5560 result=40c3889fffff903f sw=0020
+8 candidate X87 wide53 trial=2 ms=0.5482 result=3ff4000000000000 sw=0020
+8 candidate X87 fallback64 trial=2 ms=0.5568 result=c0c3875fffff9053 sw=0020
+8 candidate X87 opposite64 trial=2 ms=0.5508 result=3ff18f000000ea60 sw=0220
+8 candidate X87 truncate53 trial=2 ms=0.5743 result=40c3889fffff903f sw=0020
+8 candidate X87 subnormal53 trial=2 ms=0.5485 result=3ff4000000000000 sw=0022
+8 candidate X87 subnormalUp53 trial=2 ms=0.5523 result=3ff40000000186a0 sw=0022
+8 candidate X87 mixed64 trial=2 ms=0.5488 result=40c388a00000287d sw=0220
+8 candidate DIV d1000000007 trial=2 ms=1.6395 result=000000003a48b117:6d59004d26e1ea66
+8 candidate DIV d4294967297 trial=2 ms=2.4293 result=000000004da1afa4:d866dacfdbc3dc7d
+8 candidate DIV d16476488873943399191 trial=2 ms=11.5741 result=ba88fab439905021:f352b9e87b398088
+8 candidate X87 norm53 trial=3 ms=0.4941 result=402aea0000000000 sw=0000
+8 candidate X87 add64 trial=3 ms=0.5021 result=401d6a0000000000 sw=0000
+8 candidate X87 inexact53 trial=3 ms=0.5053 result=40c388a00000287d sw=0020
+8 candidate X87 tiny64 trial=3 ms=0.4999 result=3ff4000000000000 sw=0020
+8 candidate X87 round24 trial=3 ms=0.5153 result=3ff4000000000000 sw=0020
+8 candidate X87 negative53 trial=3 ms=0.5028 result=3fdf2c0000000000 sw=0000
+8 candidate X87 directed64 trial=3 ms=0.5056 result=40c3889fffff903f sw=0020
+8 candidate X87 wide53 trial=3 ms=0.5014 result=3ff4000000000000 sw=0020
+8 candidate X87 fallback64 trial=3 ms=0.5075 result=c0c3875fffff9053 sw=0020
+8 candidate X87 opposite64 trial=3 ms=0.5012 result=3ff18f000000ea60 sw=0220
+8 candidate X87 truncate53 trial=3 ms=0.5053 result=40c3889fffff903f sw=0020
+8 candidate X87 subnormal53 trial=3 ms=0.4998 result=3ff4000000000000 sw=0022
+8 candidate X87 subnormalUp53 trial=3 ms=0.5258 result=3ff40000000186a0 sw=0022
+8 candidate X87 mixed64 trial=3 ms=0.5037 result=40c388a00000287d sw=0220
+8 candidate DIV d1000000007 trial=3 ms=1.4940 result=000000003a48b117:6d59004d26e1ea66
+8 candidate DIV d4294967297 trial=3 ms=2.2213 result=000000004da1afa4:d866dacfdbc3dc7d
+8 candidate DIV d16476488873943399191 trial=3 ms=10.5552 result=ba88fab439905021:f352b9e87b398088
+8 candidate X87 norm53 trial=4 ms=0.4740 result=402aea0000000000 sw=0000
+8 candidate X87 add64 trial=4 ms=0.5011 result=401d6a0000000000 sw=0000
+8 candidate X87 inexact53 trial=4 ms=0.4993 result=40c388a00000287d sw=0020
+8 candidate X87 tiny64 trial=4 ms=0.4796 result=3ff4000000000000 sw=0020
+8 candidate X87 round24 trial=4 ms=0.4798 result=3ff4000000000000 sw=0020
+8 candidate X87 negative53 trial=4 ms=0.4979 result=3fdf2c0000000000 sw=0000
+8 candidate X87 directed64 trial=4 ms=0.4848 result=40c3889fffff903f sw=0020
+8 candidate X87 wide53 trial=4 ms=0.4782 result=3ff4000000000000 sw=0020
+8 candidate X87 fallback64 trial=4 ms=0.4855 result=c0c3875fffff9053 sw=0020
+8 candidate X87 opposite64 trial=4 ms=0.5009 result=3ff18f000000ea60 sw=0220
+8 candidate X87 truncate53 trial=4 ms=0.4840 result=40c3889fffff903f sw=0020
+8 candidate X87 subnormal53 trial=4 ms=0.4794 result=3ff4000000000000 sw=0022
+8 candidate X87 subnormalUp53 trial=4 ms=0.4805 result=3ff40000000186a0 sw=0022
+8 candidate X87 mixed64 trial=4 ms=0.4789 result=40c388a00000287d sw=0220
+8 candidate DIV d1000000007 trial=4 ms=1.4305 result=000000003a48b117:6d59004d26e1ea66
+8 candidate DIV d4294967297 trial=4 ms=2.1158 result=000000004da1afa4:d866dacfdbc3dc7d
+8 candidate DIV d16476488873943399191 trial=4 ms=9.8581 result=ba88fab439905021:f352b9e87b398088
+8 candidate X87 norm53 trial=5 ms=0.4515 result=402aea0000000000 sw=0000
+8 candidate X87 add64 trial=5 ms=0.4894 result=401d6a0000000000 sw=0000
+8 candidate X87 inexact53 trial=5 ms=0.4611 result=40c388a00000287d sw=0020
+8 candidate X87 tiny64 trial=5 ms=0.4569 result=3ff4000000000000 sw=0020
+8 candidate X87 round24 trial=5 ms=0.4567 result=3ff4000000000000 sw=0020
+8 candidate X87 negative53 trial=5 ms=0.4592 result=3fdf2c0000000000 sw=0000
+8 candidate X87 directed64 trial=5 ms=0.4616 result=40c3889fffff903f sw=0020
+8 candidate X87 wide53 trial=5 ms=0.4558 result=3ff4000000000000 sw=0020
+8 candidate X87 fallback64 trial=5 ms=0.4630 result=c0c3875fffff9053 sw=0020
+8 candidate X87 opposite64 trial=5 ms=0.4787 result=3ff18f000000ea60 sw=0220
+8 candidate X87 truncate53 trial=5 ms=0.4611 result=40c3889fffff903f sw=0020
+8 candidate X87 subnormal53 trial=5 ms=0.4560 result=3ff4000000000000 sw=0022
+8 candidate X87 subnormalUp53 trial=5 ms=0.4575 result=3ff40000000186a0 sw=0022
+8 candidate X87 mixed64 trial=5 ms=0.4562 result=40c388a00000287d sw=0220
+8 candidate DIV d1000000007 trial=5 ms=1.3637 result=000000003a48b117:6d59004d26e1ea66
+8 candidate DIV d4294967297 trial=5 ms=2.0487 result=000000004da1afa4:d866dacfdbc3dc7d
+8 candidate DIV d16476488873943399191 trial=5 ms=9.5938 result=ba88fab439905021:f352b9e87b398088
+8 reduced X87 norm53 trial=0 ms=1.8501 result=402aea0000000000 sw=0000
+8 reduced X87 add64 trial=0 ms=0.6881 result=401d6a0000000000 sw=0000
+8 reduced X87 inexact53 trial=0 ms=0.7234 result=40c388a00000287d sw=0000
+8 reduced X87 tiny64 trial=0 ms=0.6633 result=3ff4000000000000 sw=0000
+8 reduced X87 round24 trial=0 ms=0.6669 result=3ff40c3500000000 sw=0000
+8 reduced X87 negative53 trial=0 ms=0.6672 result=3fdf2c0000000000 sw=0000
+8 reduced X87 directed64 trial=0 ms=1.7315 result=40c388a000004196 sw=0000
+8 reduced X87 wide53 trial=0 ms=0.6577 result=3ff4000000000000 sw=0000
+8 reduced X87 fallback64 trial=0 ms=1.7121 result=c0c3876000004191 sw=0000
+8 reduced X87 opposite64 trial=0 ms=1.5729 result=3ff18effffff63c0 sw=0000
+8 reduced X87 truncate53 trial=0 ms=1.8163 result=40c3889fffff903f sw=0000
+8 reduced X87 subnormal53 trial=0 ms=0.7334 result=3ff4000000000000 sw=0000
+8 reduced X87 subnormalUp53 trial=0 ms=1.8435 result=3ff4000000000000 sw=0000
+8 reduced X87 mixed64 trial=0 ms=1.9031 result=40c388a00000287d sw=0000
+8 reduced DIV d1000000007 trial=0 ms=27.1121 result=000000003a48b117:6d59004d26e1ea66
+8 reduced DIV d4294967297 trial=0 ms=24.6474 result=000000004da1afa4:d866dacfdbc3dc7d
+8 reduced DIV d16476488873943399191 trial=0 ms=19.0971 result=ba88fab439905021:f352b9e87b398088
+8 reduced X87 norm53 trial=1 ms=1.4584 result=402aea0000000000 sw=0000
+8 reduced X87 add64 trial=1 ms=0.5687 result=401d6a0000000000 sw=0000
+8 reduced X87 inexact53 trial=1 ms=0.5666 result=40c388a00000287d sw=0000
+8 reduced X87 tiny64 trial=1 ms=0.5704 result=3ff4000000000000 sw=0000
+8 reduced X87 round24 trial=1 ms=0.5882 result=3ff40c3500000000 sw=0000
+8 reduced X87 negative53 trial=1 ms=0.5648 result=3fdf2c0000000000 sw=0000
+8 reduced X87 directed64 trial=1 ms=1.4325 result=40c388a000004196 sw=0000
+8 reduced X87 wide53 trial=1 ms=0.5690 result=3ff4000000000000 sw=0000
+8 reduced X87 fallback64 trial=1 ms=1.4896 result=c0c3876000004191 sw=0000
+8 reduced X87 opposite64 trial=1 ms=1.3984 result=3ff18effffff63c0 sw=0000
+8 reduced X87 truncate53 trial=1 ms=1.3966 result=40c3889fffff903f sw=0000
+8 reduced X87 subnormal53 trial=1 ms=0.5515 result=3ff4000000000000 sw=0000
+8 reduced X87 subnormalUp53 trial=1 ms=1.4114 result=3ff4000000000000 sw=0000
+8 reduced X87 mixed64 trial=1 ms=1.4206 result=40c388a00000287d sw=0000
+8 reduced DIV d1000000007 trial=1 ms=21.8349 result=000000003a48b117:6d59004d26e1ea66
+8 reduced DIV d4294967297 trial=1 ms=21.3800 result=000000004da1afa4:d866dacfdbc3dc7d
+8 reduced DIV d16476488873943399191 trial=1 ms=17.8344 result=ba88fab439905021:f352b9e87b398088
+8 reduced X87 norm53 trial=2 ms=1.3973 result=402aea0000000000 sw=0000
+8 reduced X87 add64 trial=2 ms=0.5347 result=401d6a0000000000 sw=0000
+8 reduced X87 inexact53 trial=2 ms=0.5358 result=40c388a00000287d sw=0000
+8 reduced X87 tiny64 trial=2 ms=0.5360 result=3ff4000000000000 sw=0000
+8 reduced X87 round24 trial=2 ms=0.5325 result=3ff40c3500000000 sw=0000
+8 reduced X87 negative53 trial=2 ms=0.5326 result=3fdf2c0000000000 sw=0000
+8 reduced X87 directed64 trial=2 ms=1.3674 result=40c388a000004196 sw=0000
+8 reduced X87 wide53 trial=2 ms=0.5362 result=3ff4000000000000 sw=0000
+8 reduced X87 fallback64 trial=2 ms=1.3475 result=c0c3876000004191 sw=0000
+8 reduced X87 opposite64 trial=2 ms=1.4050 result=3ff18effffff63c0 sw=0000
+8 reduced X87 truncate53 trial=2 ms=1.3243 result=40c3889fffff903f sw=0000
+8 reduced X87 subnormal53 trial=2 ms=0.5267 result=3ff4000000000000 sw=0000
+8 reduced X87 subnormalUp53 trial=2 ms=1.3214 result=3ff4000000000000 sw=0000
+8 reduced X87 mixed64 trial=2 ms=1.3747 result=40c388a00000287d sw=0000
+8 reduced DIV d1000000007 trial=2 ms=21.0121 result=000000003a48b117:6d59004d26e1ea66
+8 reduced DIV d4294967297 trial=2 ms=20.7775 result=000000004da1afa4:d866dacfdbc3dc7d
+8 reduced DIV d16476488873943399191 trial=2 ms=17.5800 result=ba88fab439905021:f352b9e87b398088
+8 reduced X87 norm53 trial=3 ms=1.3446 result=402aea0000000000 sw=0000
+8 reduced X87 add64 trial=3 ms=0.5203 result=401d6a0000000000 sw=0000
+8 reduced X87 inexact53 trial=3 ms=0.5239 result=40c388a00000287d sw=0000
+8 reduced X87 tiny64 trial=3 ms=0.5267 result=3ff4000000000000 sw=0000
+8 reduced X87 round24 trial=3 ms=0.5229 result=3ff40c3500000000 sw=0000
+8 reduced X87 negative53 trial=3 ms=0.5485 result=3fdf2c0000000000 sw=0000
+8 reduced X87 directed64 trial=3 ms=1.3213 result=40c388a000004196 sw=0000
+8 reduced X87 wide53 trial=3 ms=0.5269 result=3ff4000000000000 sw=0000
+8 reduced X87 fallback64 trial=3 ms=1.3213 result=c0c3876000004191 sw=0000
+8 reduced X87 opposite64 trial=3 ms=1.3467 result=3ff18effffff63c0 sw=0000
+8 reduced X87 truncate53 trial=3 ms=1.3243 result=40c3889fffff903f sw=0000
+8 reduced X87 subnormal53 trial=3 ms=0.5269 result=3ff4000000000000 sw=0000
+8 reduced X87 subnormalUp53 trial=3 ms=1.3551 result=3ff4000000000000 sw=0000
+8 reduced X87 mixed64 trial=3 ms=1.3467 result=40c388a00000287d sw=0000
+8 reduced DIV d1000000007 trial=3 ms=20.9486 result=000000003a48b117:6d59004d26e1ea66
+8 reduced DIV d4294967297 trial=3 ms=21.2570 result=000000004da1afa4:d866dacfdbc3dc7d
+8 reduced DIV d16476488873943399191 trial=3 ms=17.2167 result=ba88fab439905021:f352b9e87b398088
+8 reduced X87 norm53 trial=4 ms=1.3365 result=402aea0000000000 sw=0000
+8 reduced X87 add64 trial=4 ms=0.5271 result=401d6a0000000000 sw=0000
+8 reduced X87 inexact53 trial=4 ms=0.5277 result=40c388a00000287d sw=0000
+8 reduced X87 tiny64 trial=4 ms=0.5533 result=3ff4000000000000 sw=0000
+8 reduced X87 round24 trial=4 ms=0.5241 result=3ff40c3500000000 sw=0000
+8 reduced X87 negative53 trial=4 ms=0.5262 result=3fdf2c0000000000 sw=0000
+8 reduced X87 directed64 trial=4 ms=1.3214 result=40c388a000004196 sw=0000
+8 reduced X87 wide53 trial=4 ms=0.5206 result=3ff4000000000000 sw=0000
+8 reduced X87 fallback64 trial=4 ms=1.3485 result=c0c3876000004191 sw=0000
+8 reduced X87 opposite64 trial=4 ms=1.3214 result=3ff18effffff63c0 sw=0000
+8 reduced X87 truncate53 trial=4 ms=1.3243 result=40c3889fffff903f sw=0000
+8 reduced X87 subnormal53 trial=4 ms=0.5232 result=3ff4000000000000 sw=0000
+8 reduced X87 subnormalUp53 trial=4 ms=1.3508 result=3ff4000000000000 sw=0000
+8 reduced X87 mixed64 trial=4 ms=1.3373 result=40c388a00000287d sw=0000
+8 reduced DIV d1000000007 trial=4 ms=21.0025 result=000000003a48b117:6d59004d26e1ea66
+8 reduced DIV d4294967297 trial=4 ms=21.0331 result=000000004da1afa4:d866dacfdbc3dc7d
+8 reduced DIV d16476488873943399191 trial=4 ms=17.4798 result=ba88fab439905021:f352b9e87b398088
+8 reduced X87 norm53 trial=5 ms=1.3367 result=402aea0000000000 sw=0000
+8 reduced X87 add64 trial=5 ms=0.5232 result=401d6a0000000000 sw=0000
+8 reduced X87 inexact53 trial=5 ms=0.5506 result=40c388a00000287d sw=0000
+8 reduced X87 tiny64 trial=5 ms=0.5227 result=3ff4000000000000 sw=0000
+8 reduced X87 round24 trial=5 ms=0.5237 result=3ff40c3500000000 sw=0000
+8 reduced X87 negative53 trial=5 ms=0.5274 result=3fdf2c0000000000 sw=0000
+8 reduced X87 directed64 trial=5 ms=1.3243 result=40c388a000004196 sw=0000
+8 reduced X87 wide53 trial=5 ms=0.5272 result=3ff4000000000000 sw=0000
+8 reduced X87 fallback64 trial=5 ms=1.3470 result=c0c3876000004191 sw=0000
+8 reduced X87 opposite64 trial=5 ms=1.3214 result=3ff18effffff63c0 sw=0000
+8 reduced X87 truncate53 trial=5 ms=1.3214 result=40c3889fffff903f sw=0000
+8 reduced X87 subnormal53 trial=5 ms=0.5540 result=3ff4000000000000 sw=0000
+8 reduced X87 subnormalUp53 trial=5 ms=1.3213 result=3ff4000000000000 sw=0000
+8 reduced X87 mixed64 trial=5 ms=1.3365 result=40c388a00000287d sw=0000
+8 reduced DIV d1000000007 trial=5 ms=21.3614 result=000000003a48b117:6d59004d26e1ea66
+8 reduced DIV d4294967297 trial=5 ms=21.2754 result=000000004da1afa4:d866dacfdbc3dc7d
+8 reduced DIV d16476488873943399191 trial=5 ms=17.2597 result=ba88fab439905021:f352b9e87b398088

@@ -1,0 +1,17 @@
+kernel,launch,n_per_engine,reduced_ms,candidate_ms,reduced_over_candidate
+addSingle,1,5,0.43370,0.32810,1.322
+addSingle,2,5,0.29110,0.29100,1.000
+addSingle,3,5,0.39310,0.30790,1.277
+addSingle,4,5,0.39680,0.29100,1.364
+subSingle,1,5,0.47310,0.32830,1.441
+subSingle,2,5,0.34920,0.29110,1.200
+subSingle,3,5,0.42880,0.32840,1.306
+subSingle,4,5,0.45090,0.29110,1.549
+addDouble,1,5,0.47310,0.30810,1.536
+addDouble,2,5,0.34920,0.27320,1.278
+addDouble,3,5,0.42810,0.30820,1.389
+addDouble,4,5,0.45090,0.29100,1.549
+subDouble,1,5,0.47310,0.30790,1.537
+subDouble,2,5,0.34920,0.27320,1.278
+subDouble,3,5,0.42870,0.30790,1.392
+subDouble,4,5,0.49500,0.29110,1.700

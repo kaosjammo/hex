@@ -1,0 +1,8 @@
+1 reduced helper
+1 candidate hardware
+2 candidate hardware
+2 reduced helper
+3 reduced helper
+3 candidate hardware
+4 candidate hardware
+4 reduced helper

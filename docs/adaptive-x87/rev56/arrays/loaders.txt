@@ -1,0 +1,8 @@
+0144:trace:loaddll:build_module Loaded L"C:\\windows\\system32\\h784b-r.dll" at 0000001593950000: native
+0100:trace:loaddll:build_module Loaded L"C:\\windows\\system32\\h784b-c.dll" at 0000000FE7DF0000: native
+00f4:trace:loaddll:build_module Loaded L"C:\\windows\\system32\\h784b-c.dll" at 0000001998990000: native
+00f4:trace:loaddll:build_module Loaded L"C:\\windows\\system32\\h784b-r.dll" at 0000000337240000: native
+00fc:trace:loaddll:build_module Loaded L"C:\\windows\\system32\\h784b-r.dll" at 0000000E604C0000: native
+00fc:trace:loaddll:build_module Loaded L"C:\\windows\\system32\\h784b-c.dll" at 0000001DAD4D0000: native
+00fc:trace:loaddll:build_module Loaded L"C:\\windows\\system32\\h784b-c.dll" at 0000000353E70000: native
+00fc:trace:loaddll:build_module Loaded L"C:\\windows\\system32\\h784b-r.dll" at 0000000732D50000: native

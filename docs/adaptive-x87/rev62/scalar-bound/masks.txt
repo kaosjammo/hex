@@ -1,0 +1,12 @@
+0 1 reduced 1803000 127 127
+0 1 candidate 1803000 18 18
+0 2 candidate 1803000 20 20
+0 2 reduced 1803000 18 18
+4 1 reduced 2348000 9 9
+4 1 candidate 2348000 9 9
+4 2 candidate 2348000 9 9
+4 2 reduced 2348000 9 9
+6 1 reduced 2850000 7 7
+6 1 candidate 2850000 7 7
+6 2 candidate 2850000 7 7
+6 2 reduced 2850000 8 8

@@ -1,0 +1,5 @@
+0140:trace:loaddll:build_module Loaded L"C:\\windows\\system32\\hd889-r.dll" at 0000001E25790000: native
+00fc:trace:loaddll:build_module Loaded L"C:\\windows\\system32\\hd889-c.dll" at 0000000FD9D70000: native
+00fc:trace:loaddll:build_module Loaded L"C:\\windows\\system32\\hd889-c.dll" at 00000003A0FA0000: native
+00fc:trace:loaddll:build_module Loaded L"C:\\windows\\system32\\hd889-c.dll" at 000000054DE30000: native
+00fc:trace:loaddll:build_module Loaded L"C:\\windows\\system32\\hd889-c.dll" at 000000152A1B0000: native

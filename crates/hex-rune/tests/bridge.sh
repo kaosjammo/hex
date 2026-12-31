@@ -27,6 +27,61 @@ if [[ $engine == v2 ]]; then
     printf 'hello\r\n' | cmp - "$out/xadd.out"
     test "$(grep -Fc '[HEX] BeginSimulation' "$out/xadd.log")" -eq 12
     echo 'PASS: 12 read-only XADD faults preserved every pre-store register and flag'
+    x86_64-w64-mingw32-clang -nostdlib -Wl,-e,start crates/hex-rune/tests/x87-fault.S \
+        -lkernel32 -o "$out/x87-fault.exe"
+    WINEDEBUG=-all timeout -k 5 90 scripts/run-hex-wine.sh "$out/x87-fault.exe" \
+        >"$out/x87-fault.out" 2>"$out/x87-fault.log"
+    test "$(grep -Fc '[HEX] BeginSimulation' "$out/x87-fault.log")" -eq 12
+    echo 'PASS: 12 x87 load, store, pending exception and state image faults through NtContinue'
+    HEX_V2_INLINE_IBC=0 WINEDEBUG=-all timeout -k 5 90 scripts/run-hex-wine.sh "$out/x87-fault.exe" \
+        >"$out/x87-uncached.out" 2>"$out/x87-uncached.log"
+    grep -Eq 'engine=2 chain=[01] ibc=0 ' "$out/x87-uncached.log"
+    test "$(grep -Fc '[HEX] BeginSimulation' "$out/x87-uncached.log")" -eq 12
+    echo 'PASS: 12 x87 fault resumes with the inline branch cache disabled'
+    # Keep MinGW's own formatter here. It calls strlen and then uses
+    # image-relative guest addresses after an inline return.
+    gcc -O2 crates/hex-rune/tests/x87-callbacks.c -o "$out/callbacks-native"
+    "$out/callbacks-native" >"$out/callbacks-native.out"
+    x86_64-w64-mingw32-clang -O2 crates/hex-rune/tests/x87-callbacks.c -o "$out/callbacks.exe"
+    HEX_CRT_INTRINSICS=1 WINEDEBUG=-all timeout -k 5 90 scripts/run-hex-wine.sh "$out/callbacks.exe" \
+        >"$out/callbacks.out" 2>"$out/callbacks.log"
+    test "$(grep -Fc '[HEX] BeginSimulation' "$out/callbacks.log")" -eq 3072
+    tr -d '\r' <"$out/callbacks.out" | sed 's/ms=[^ ]* //' |
+        cmp - <(sed 's/ms=[^ ]* //' "$out/callbacks-native.out")
+    echo 'PASS: 3072 x87 callbacks with MinGW formatting and inline CRT calls'
+    # The USB fixture resolves NtContinue dynamically. Also exercise the
+    # normal PE import path, including a rejected call before a valid resume.
+    gcc -O2 crates/hex-rune/tests/x87-edit.c -o "$out/edit-native"
+    "$out/edit-native" >"$out/edit-native.out"
+    x86_64-w64-mingw32-clang -O2 -DSTATIC_CONTINUE -D__USE_MINGW_ANSI_STDIO=0 \
+        crates/hex-rune/tests/x87-edit.c -lntdll -o "$out/edit-import.exe"
+    WINEDEBUG=-all timeout -k 5 180 scripts/run-hex-wine.sh "$out/edit-import.exe" \
+        >"$out/edit-import.out" 2>"$out/edit-import.log"
+    test "$(grep -Fc '[HEX] BeginSimulation' "$out/edit-import.log")" -eq 23936
+    scripts/summarise-x87-edits.py "$out/edit-native.out" "$out/edit-import.out" >"$out/edit-import.csv"
+    echo 'PASS: 23936 edited x87 images with statically imported NtContinue'
+    if grep -Fq '[HEX] extended continuation ' "$out/edit-import.log"; then
+        x86_64-w64-mingw32-clang -O2 -DSTATIC_CONTINUE -DEXTENDED_CONTINUE -DSTRUCTURED_CONTINUE \
+            -DREMOTE_APC -D__USE_MINGW_ANSI_STDIO=0 crates/hex-rune/tests/x87-edit.c \
+            -lntdll -o "$out/edit-ex.exe"
+        WINEDEBUG=-all timeout -k 5 180 scripts/run-hex-wine.sh "$out/edit-ex.exe" \
+            >"$out/edit-ex.out" 2>"$out/edit-ex.log"
+        test "$(grep -Fc '[HEX] BeginSimulation' "$out/edit-ex.log")" -eq 23936
+        grep -q 'max_live_threads=2$' "$out/edit-ex.log"
+        scripts/summarise-x87-edits.py "$out/edit-native.out" "$out/edit-ex.out" >"$out/edit-ex.csv"
+        echo 'PASS: 23936 edited images using imported NtContinueEx and cross-thread APCs'
+    else
+        echo 'UNRUN: NtContinueEx was not resolved on this Wine build'
+    fi
+    gcc -O2 crates/hex-rune/tests/x87-pending.c -o "$out/x87-native"
+    "$out/x87-native" >"$out/x87-native.out"
+    x86_64-w64-mingw32-clang -O2 -D__USE_MINGW_ANSI_STDIO=0 crates/hex-rune/tests/x87-pending.c \
+        -o "$out/x87-pending.exe"
+    WINEDEBUG=-all timeout -k 5 90 scripts/run-hex-wine.sh "$out/x87-pending.exe" \
+        >"$out/x87-pending.out" 2>"$out/x87-pending.log"
+    tr -d '\r' <"$out/x87-pending.out" | cmp - "$out/x87-native.out"
+    test "$(grep -Fc '[HEX] BeginSimulation' "$out/x87-pending.log")" -eq 27
+    echo 'PASS: 27 delayed x87 exceptions with exact instruction and data addresses match native x86-64'
     HEX_V2_TRACE=0 WINEDEBUG=-all timeout -k 5 90 scripts/run-hex-wine.sh "$out/bridge.exe" >"$out/smc.out" 2>"$out/smc.log"
     printf 'hello\r\n' | cmp - "$out/smc.out"
     grep -E 'engine=2 chain=1 ibc=1 .*trace=0' "$out/smc.log"
@@ -56,11 +111,23 @@ assert "fex.dll" not in log.lower() and "starting fex" not in log.lower()
 assert log.index('hex.dll" at') < log.index('[HEX] ProcessInit')
 calls = [line for line in log.splitlines() if line.startswith("[HEX]")]
 assert calls[0] == "[HEX] ProcessInit"
-diag = os.getenv("HEX_ENGINE", "v2") in ("", "v2") and os.getenv("HEX_V2_DIAG_UNSAFE_NO_BARRIERS") == "1"
+v2 = os.getenv("HEX_ENGINE", "v2") in ("", "v2")
+diag = v2 and os.getenv("HEX_V2_DIAG_UNSAFE_NO_BARRIERS") == "1"
 warning = "[HEX] WARNING: HEX_V2_DIAG_UNSAFE_NO_BARRIERS=1 (diagnostic only, not TSO-safe)"
 assert calls.count(warning) == int(diag)
 if diag:
     assert calls.pop(1) == warning
+if v2:
+    # Both imported continuations must resolve before the first CPU probe.
+    if calls[2].startswith("[HEX] extended continuation "):
+        assert re.fullmatch(r"\[HEX\] extended continuation 0x[1-9a-f][0-9a-f]* -> 0x[1-9a-f][0-9a-f]*", calls.pop(2))
+    entries = [re.fullmatch(r"\[HEX\] continuation (0x[0-9a-f]+) -> (0x[0-9a-f]+)", calls.pop(1))
+               for _ in range(2)]
+    assert all(entries)
+    for field in (1, 2):
+        addresses = {int(entry[field], 16) for entry in entries}
+        assert len(addresses) == 2 and 0 not in addresses
+    print("PASS: resolved distinct NtContinue and RtlRestoreContext entries")
 assert f"diag_no_barriers={int(diag)} host_arm64_features=" in log
 for i in range(64):
     assert calls[i+1].startswith(f"[HEX] BTCpu64IsProcessorFeaturePresent({i}) = ")

@@ -1,0 +1,8 @@
+claim,checks,result
+input exponent and sign,1,proved
+input multiple of 2^-12,26,proved
+accumulator exponent and sign,1,proved
+accumulator multiple of 2^-24,52,proved
+exact conversion to double,52,proved
+exact term and addition,3,proved
+next accumulator limit,1,proved

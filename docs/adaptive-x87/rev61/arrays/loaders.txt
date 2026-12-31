@@ -1,0 +1,8 @@
+0144:trace:loaddll:build_module Loaded L"C:\\windows\\system32\\ha389-r.dll" at 00000019DD460000: native
+00fc:trace:loaddll:build_module Loaded L"C:\\windows\\system32\\ha389-c.dll" at 00000003A60C0000: native
+00fc:trace:loaddll:build_module Loaded L"C:\\windows\\system32\\ha389-c.dll" at 0000001365990000: native
+00fc:trace:loaddll:build_module Loaded L"C:\\windows\\system32\\ha389-r.dll" at 0000000019CE0000: native
+00f4:trace:loaddll:build_module Loaded L"C:\\windows\\system32\\ha389-r.dll" at 00000008A13B0000: native
+00fc:trace:loaddll:build_module Loaded L"C:\\windows\\system32\\ha389-c.dll" at 0000000C60280000: native
+0100:trace:loaddll:build_module Loaded L"C:\\windows\\system32\\ha389-c.dll" at 0000001AC8B90000: native
+0100:trace:loaddll:build_module Loaded L"C:\\windows\\system32\\ha389-r.dll" at 0000001C17E70000: native

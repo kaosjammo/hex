@@ -40,11 +40,12 @@ HEX is organised as a Rust workspace of eight crates plus ARM64EC assembly tramp
 ## Current capabilities
 
 - **ARM64EC ABI & Windows runtime**: Validated PE32+ AMD64 disk header, CHPE v2 metadata, 18 redirects, 20 exports, zero forbidden ARM64EC registers (`x13`, `x14`, `x23`, `x24`, `v16`–`v31`), only `ntdll.dll` imported. Supports SEH fault recovery (`ResetToConsistentState` restoring all GPRs, 128-bit XMMs, and precise EFLAGS), C++ exception unwinding, multithreaded atomic execution, and single-byte SMC invalidation.
-- **x86-64 ISA coverage**: Baseline x86-64 integer/bit/shift/string/`LOCK` atomics, x87, MMX, SSE/SSE2, plus direct RUNE v2 lowering for BMI1/BMI2, SSSE3, SSE4.1/4.2 (including hardware `CRC32C`), and AVX/AVX2/FMA3. OMEN covers 408 decoded mnemonics.
+- **x86-64 ISA coverage** includes baseline x86-64 integer/bit/shift/string/`LOCK` atomics, x87, MMX, SSE/SSE2, plus direct RUNE v2 lowering for BMI1/BMI2, SSSE3, SSE4.1/4.2 (including hardware `CRC32C`), and AVX/AVX2/FMA3. The [OMEN run](docs/adaptive-x87/rev87/host-checks.txt) covered 557 decoded mnemonics.
 - **Hardware x86-TSO**: Full x86-TSO ordering is enabled by default using `LDAPR`/`STLR` (and `LDAPUR`/`STLUR` on `FEAT_LRCPC2` silicon) plus VEH unaligned-access self-healing on non-LSE2 CPUs.
 
 ## Current limitations
 
+- **Experimental x87 in RUNE v2**. The translator retains binary80 register values and checks the control word before using hardware shortcuts. [Native comparisons and Pixel measurements](docs/adaptive-x87.md) identify the tested processor profile, performance limits and remaining compatibility gaps.
 - **Conservative `CPUID` / Windows feature mask**: Even though RUNE v2 directly lowers SSE4.1/4.2, BMI1/2, and AVX/AVX2/FMA3 instructions, [`crates/hex-rune/src/cpu.rs`](crates/hex-rune/src/cpu.rs) intentionally advertises only baseline x86-64 + SSE2 + CX16 + RDTSCP (`AVX` and `XSAVE` bits remain off). Advertising AVX safely requires plumbing extended YMM high-half state through Wine's ARM64EC `CONTEXT` and exception paths. Binaries that dispatch at runtime via `CPUID` will currently execute their SSE2 code paths.
 - **64-bit x86-64 only**: No 32-bit x86 / WOW64 translation support.
 - **Limited application qualification**: End-to-end Windows testing currently covers the 7-test Win64 bridge suite, synthetic micro/CPU benchmarks, and OpenTTD 16.0 (headless deterministic simulation and Win32 GDI frame capture). Complex 3D Windows games (Direct3D/DXVK/VKD3D, anti-cheat, heavy lock contention, exotic NT/Wine edge cases) have not yet been tested.

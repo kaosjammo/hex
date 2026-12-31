@@ -1,0 +1,94 @@
+Selected output from the local research build
+Base commit before local changes 7f425177f765a893d496b670466634d2b894b66b
+6863ddf19112ddd51267adab8f45b8fe54aff012de92ccd27a961473b629f69e  candidate.dll
+0e2ae9001f09671a42bb76733cf5880e8eb97ed312bb1b00149ae6bff6283826  trace.dll
+
+Workspace tests
+107 passed, 0 failed, 0 ignored
+test v2::x87::tests::angle_coefficients ... ok
+test v2::x87::tests::logarithm_coefficients ... ok
+test v2::x87::tests::live_add_entry ... ok
+test v2::x87::tests::control_change_keeps_replay_available ... ok
+test v2::x87::tests::memory_window_fault_recipes ... ok
+test v2::x87::tests::mmx_conversion_guards ... ok
+test v2::x87::tests::indexed_reduction_entry ... ok
+test v2::x87::tests::grid_loop_entry ... ok
+test v2::x87::tests::scalar_nan_replay_edge ... ok
+test v2::x87::tests::repeat_add_entry ... ok
+test v2::x87::tests::split_access_probes ... ok
+test v2::x87::tests::scalar_guard_branches ... ok
+test v2::x87::tests::mmx_transition ... ok
+test v2::x87::tests::differential ... ok
+test v2::x87::tests::window_fault_recipes ... ok
+test v2::x87::number::transcendental::multiply_matches_full_product ... ok
+test v2::x87::tests::remainder_scale_extract ... ok
+test v2::x87::tests::register_holes ... ok
+test v2::x87::number::transcendental::quotient_digits_match_bitwise_division ... ok
+test v2::x87::tests::narrowing_masks ... ok
+test v2::x87::tests::tiny_exp_holdout ... ok
+test v2::x87::tests::repeat_add_translation ... ok
+test v2::x87::tests::tangent_holdout ... ok
+test v2::x87::tests::polynomial_exp_holdout ... ok
+test v2::x87::tests::repeat_square_translation ... ok
+test v2::x87::tests::memory_arithmetic_masks ... ok
+test v2::x87::tests::single_block_escape_opcodes ... ok
+test v2::x87::tests::escape_opcodes ... ok
+test v2::x87::tests::sincos_holdout ... ok
+test v2::x87::tests::transcendental_edges ... ok
+test v2::x87::tests::logarithm_reduction ... ok
+test v2::x87::tests::angle_holdout ... ok
+test v2::x87::tests::angle_boundaries ... ok
+test v2::x87::tests::reduction_masks ... ok
+test v2::x87::tests::arithmetic_masks ... ok
+test v2::x87::tests::logarithm_boundaries ... ok
+test context::tests::handler_edits_supersede_replay_but_not_explicit_resume ... ok
+test context::tests::callback_frames_preserve_outer_restore ... ok
+test context::tests::restore_requires_matching_control_and_missing_header ... ok
+test context::tests::unwind_discards_abandoned_restores ... ok
+test continuation::tests::continuation_rejects_invalid_metadata ... ok
+test continuation::tests::continuation_requires_exact_export_address ... ok
+test continuation::tests::ordinary_exception_records_preserve_destination ... ok
+test context::tests::handler_restores_reserved_bits_and_pending_summary ... ok
+repeated addition square=false hits [0, 18789, 46544, 4331, 0]
+repeated addition square=true hits [0, 4378, 6284, 3486, 2763]
+
+Native x86-64 and AArch64 worker under QEMU
+Native vs SPELL: 6785 cases, 0 mismatches
+Native vs CHARM: 6785 cases, 0 mismatches
+Native vs RUNE v2: 6785 cases, 0 mismatches
+Persistent boundaries: 7 cases, 0 mismatches
+RUNE v2 ISA extensions (BMI1/2, SSSE3, SSE4.1/4.2, AVX/AVX2/FMA3): 47076 cases, 0 mismatches (total mnemonics: 554)
+v2 TRACE off, DEADFLAGS and IBC false: 52423 cases, 0 mismatches, 32 contracts
+v2 TRACE off, DEADFLAGS and IBC true: 52423 cases, 0 mismatches, 32 contracts
+PASS: 58091029 generated instructions, no forbidden registers or unknown encodings
+test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.44s
+
+DLL verification
+PASS: 81 ARM64EC COFF objects (0xa641), no forbidden registers, 20 exports
+
+Wine bridge under QEMU, v2
+PASS: 12 v2 faults checked all GPRs, all 128-bit XMMs and EFLAGS
+PASS: 12 read-only XADD faults preserved every pre-store register and flag
+PASS: 12 x87 load, store, pending exception and state image faults through NtContinue
+PASS: 12 x87 fault resumes with the inline branch cache disabled
+PASS: 3072 x87 callbacks with MinGW formatting and inline CRT calls
+PASS: 23936 edited x87 images with statically imported NtContinue
+PASS: 27 delayed x87 exceptions with exact instruction and data addresses match native x86-64
+PASS: direct and indirect entry after a one-byte flush
+PASS: 12 consecutive translated faults, guest handler and BeginSimulation resumes
+PASS: resolved distinct NtContinue and RtlRestoreContext entries
+PASS: ProcessInit, probes 0..63, ThreadInit, ExitToX64, Hello from HEX, exit 0
+PASS: synthetic EC adjustor forwarded to guest and EC destinations
+PASS: four guest threads, stack probes, 20000 atomic increments and exit codes
+PASS: 16 C++ throws, destructor clean-up, catches and 32 guest context restores
+
+Wine bridge under QEMU, stage3a
+PASS: all 12 faults recovered pinned RBX
+PASS: 12 consecutive translated faults, guest handler and BeginSimulation resumes
+PASS: ProcessInit, probes 0..63, ThreadInit, ExitToX64, Hello from HEX, exit 0
+PASS: synthetic EC adjustor forwarded to guest and EC destinations
+PASS: four guest threads, stack probes, 20000 atomic increments and exit codes
+PASS: 16 C++ throws, destructor clean-up, catches and 32 guest context restores
+
+Cache stress
+[HEX] ward_live_bytes=1861312 guest_bytes=6295380 host_bytes=20721460 chains_patched=145 grimoire_hits=0 ward_reclaimed_slabs=18 curse_reclaimed_blocks=955783

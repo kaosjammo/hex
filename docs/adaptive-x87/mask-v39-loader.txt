@@ -1,0 +1,1 @@
+0024:trace:loaddll:build_module Loaded L"C:\\windows\\system32\\hex.dll" at 00006FBD38D30000: native

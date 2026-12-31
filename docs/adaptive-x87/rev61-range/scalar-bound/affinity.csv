@@ -1,0 +1,13 @@
+cpu,kernel,n_per_engine,reduced_ms,candidate_ms,reduced_over_candidate
+0,addSingle,10,1.46960,1.49545,0.983
+0,subSingle,10,1.49500,1.45810,1.025
+0,addDouble,10,1.47965,1.45850,1.015
+0,subDouble,10,1.48860,1.48545,1.002
+4,addSingle,10,0.30735,0.33530,0.917
+4,subSingle,10,0.33520,0.33525,1.000
+4,addDouble,10,0.33520,0.33530,1.000
+4,subDouble,10,0.33520,0.33520,1.000
+6,addSingle,10,0.27320,0.27320,1.000
+6,subSingle,10,0.32780,0.27325,1.200
+6,addDouble,10,0.32780,0.27330,1.199
+6,subDouble,10,0.32780,0.27330,1.199

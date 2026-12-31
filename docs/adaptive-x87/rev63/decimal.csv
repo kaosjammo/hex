@@ -1,0 +1,8 @@
+input,outcome,records,differences
+packed,exact,136096,0
+packed,indefinite,109664,0
+extended,exact,1024,0
+extended,rounded,7312,0
+extended,indefinite,8560,0
+extended,suppressed,8560,0
+extended,pending_precision,7312,0

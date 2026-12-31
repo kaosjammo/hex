@@ -1,0 +1,8 @@
+013c:trace:loaddll:build_module Loaded L"C:\\windows\\system32\\hcdfa-r.dll" at 0000000E5FAF0000: native
+00fc:trace:loaddll:build_module Loaded L"C:\\windows\\system32\\hcdfa-c.dll" at 00000018ED820000: native
+00f8:trace:loaddll:build_module Loaded L"C:\\windows\\system32\\hcdfa-c.dll" at 0000000657D80000: native
+00f4:trace:loaddll:build_module Loaded L"C:\\windows\\system32\\hcdfa-r.dll" at 000000186EE30000: native
+00fc:trace:loaddll:build_module Loaded L"C:\\windows\\system32\\hcdfa-r.dll" at 000000104E3E0000: native
+00f8:trace:loaddll:build_module Loaded L"C:\\windows\\system32\\hcdfa-c.dll" at 0000001BD0430000: native
+00fc:trace:loaddll:build_module Loaded L"C:\\windows\\system32\\hcdfa-c.dll" at 000000083A610000: native
+00f8:trace:loaddll:build_module Loaded L"C:\\windows\\system32\\hcdfa-r.dll" at 0000001809F70000: native

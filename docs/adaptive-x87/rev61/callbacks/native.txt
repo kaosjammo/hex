@@ -1,0 +1,12 @@
+X87 handlerReturn trial=0 ms=0.5187 result=f000001010000000 sw=3800
+X87 restoreContext trial=0 ms=0.5123 result=f000001010000000 sw=3800
+X87 restoreContext trial=1 ms=0.5151 result=f000001010000000 sw=3800
+X87 handlerReturn trial=1 ms=0.5104 result=f000001010000000 sw=3800
+X87 handlerReturn trial=2 ms=0.5146 result=f000001010000000 sw=3800
+X87 restoreContext trial=2 ms=0.5121 result=f000001010000000 sw=3800
+X87 restoreContext trial=3 ms=0.5180 result=f000001010000000 sw=3800
+X87 handlerReturn trial=3 ms=0.5133 result=f000001010000000 sw=3800
+X87 handlerReturn trial=4 ms=0.5167 result=f000001010000000 sw=3800
+X87 restoreContext trial=4 ms=0.5139 result=f000001010000000 sw=3800
+X87 restoreContext trial=5 ms=0.5218 result=f000001010000000 sw=3800
+X87 handlerReturn trial=5 ms=0.5157 result=f000001010000000 sw=3800

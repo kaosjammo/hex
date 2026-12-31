@@ -1,0 +1,8 @@
+operation,records,pending,precision_flag,differences
+add,65536,32768,65536,0
+multiply,65536,32768,65536,0
+divide,65536,32768,65536,0
+root,65536,32768,65536,0
+sticky,65536,53872,32768,0
+clean_window,65536,0,65532,0
+sticky_window,65536,0,65536,0

@@ -1,0 +1,8 @@
+0140:trace:loaddll:build_module Loaded L"C:\\windows\\system32\\h9a5d-r.dll" at 0000001D345E0000: native
+00fc:trace:loaddll:build_module Loaded L"C:\\windows\\system32\\h9a5d-r.dll" at 00000014F9F40000: native
+00f8:trace:loaddll:build_module Loaded L"C:\\windows\\system32\\h9a5d-r.dll" at 00000015C60E0000: native
+00f4:trace:loaddll:build_module Loaded L"C:\\windows\\system32\\h9a5d-r.dll" at 0000000A131C0000: native
+00f4:trace:loaddll:build_module Loaded L"C:\\windows\\system32\\h9a5d-c.dll" at 000000120F190000: native
+00f8:trace:loaddll:build_module Loaded L"C:\\windows\\system32\\h9a5d-c.dll" at 0000001410E90000: native
+00f0:trace:loaddll:build_module Loaded L"C:\\windows\\system32\\h9a5d-c.dll" at 0000000D22D00000: native
+00f0:trace:loaddll:build_module Loaded L"C:\\windows\\system32\\h9a5d-c.dll" at 0000000C2E100000: native

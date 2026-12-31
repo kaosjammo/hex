@@ -1,0 +1,1 @@
+0140:trace:loaddll:build_module Loaded L"C:\\windows\\system32\\h2478-c.dll" at 000000063E8F0000: native

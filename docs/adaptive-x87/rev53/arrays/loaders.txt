@@ -1,0 +1,8 @@
+013c:trace:loaddll:build_module Loaded L"C:\\windows\\system32\\hd85a-r.dll" at 0000001E0E300000: native
+00f8:trace:loaddll:build_module Loaded L"C:\\windows\\system32\\hd85a-c.dll" at 0000000FA5BE0000: native
+00fc:trace:loaddll:build_module Loaded L"C:\\windows\\system32\\hd85a-c.dll" at 000000072BB10000: native
+00f8:trace:loaddll:build_module Loaded L"C:\\windows\\system32\\hd85a-r.dll" at 0000001FA86B0000: native
+00f8:trace:loaddll:build_module Loaded L"C:\\windows\\system32\\hd85a-r.dll" at 0000000D043F0000: native
+00f8:trace:loaddll:build_module Loaded L"C:\\windows\\system32\\hd85a-c.dll" at 00000011251F0000: native
+00f4:trace:loaddll:build_module Loaded L"C:\\windows\\system32\\hd85a-c.dll" at 0000001148190000: native
+00f0:trace:loaddll:build_module Loaded L"C:\\windows\\system32\\hd85a-r.dll" at 0000000899E90000: native

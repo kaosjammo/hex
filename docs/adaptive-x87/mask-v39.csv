@@ -1,0 +1,6 @@
+band,instruction,vectors,differing_vectors,cw,sw,tags,st0,st1
+0,fpatan,200704,0,0,0,0,0,0
+1,fyl2x,200704,0,0,0,0,0,0
+2,fyl2xp1,200704,16,0,16,0,16,0
+3,negative_cut,262144,8127,0,3293,0,6412,0
+4,positive_cut,262144,3840,0,1521,0,3065,0

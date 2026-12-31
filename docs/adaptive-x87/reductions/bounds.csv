@@ -1,0 +1,17 @@
+condition,checks,result
+lane 0,3,proved
+lane 1,3,proved
+register budget,14,proved
+finite product,1,proved
+carry 1,1,proved
+carry 2,1,proved
+carry 3,1,proved
+carry 4,1,proved
+carry 5,1,proved
+carry 6,1,proved
+carry 7,1,proved
+carry 8,1,proved
+carry 9,1,proved
+carry 10,1,proved
+carry 11,1,proved
+carry 12,1,proved

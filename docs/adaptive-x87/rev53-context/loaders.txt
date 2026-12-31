@@ -1,0 +1,5 @@
+013c:trace:loaddll:build_module Loaded L"C:\\windows\\system32\\h8886-r.dll" at 0000001E52C80000: native
+00fc:trace:loaddll:build_module Loaded L"C:\\windows\\system32\\h8886-c.dll" at 00000007ECA90000: native
+0100:trace:loaddll:build_module Loaded L"C:\\windows\\system32\\h8886-c.dll" at 000000057A9F0000: native
+00fc:trace:loaddll:build_module Loaded L"C:\\windows\\system32\\h8886-c.dll" at 0000001C845D0000: native
+00f8:trace:loaddll:build_module Loaded L"C:\\windows\\system32\\h8886-c.dll" at 0000000F2DB60000: native

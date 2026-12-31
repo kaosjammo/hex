@@ -1,0 +1,12 @@
+sums matched native, Pixel and QEMU 3a1ff13d730e457020ff8c791e883891f1667a7d67321a4324b0700484b304bc
+[HEX] hot=0 engine=2 chain=1 ibc=1 regpin=1 deadflags=1 trace=1 cache_mb=64 profile=0 diag_no_barriers=0 host_arm64_features=lse,lrcpc,crc32,dp,crypto,jscvt,sve,sve2,lse2 mt=0
+006c:trace:loaddll:build_module Loaded L"C:\\windows\\system32\\hex.dll" at 00006F5CE0840000: native
+one-sums matched native, Pixel and QEMU 3a1ff13d730e457020ff8c791e883891f1667a7d67321a4324b0700484b304bc
+[HEX] hot=0 engine=2 chain=1 ibc=1 regpin=1 deadflags=1 trace=0 cache_mb=64 profile=0 diag_no_barriers=0 host_arm64_features=lse,lrcpc,crc32,dp,crypto,jscvt,sve,sve2,lse2 mt=0
+00a4:trace:loaddll:build_module Loaded L"C:\\windows\\system32\\hex.dll" at 00006F5CE0930000: native
+sumfault matched native, Pixel and QEMU 76d51b18382902b73e27572b8bd415d31cde965f74d7cb683ff3589c8ac57a63
+[HEX] hot=0 engine=2 chain=1 ibc=1 regpin=1 deadflags=1 trace=1 cache_mb=64 profile=0 diag_no_barriers=0 host_arm64_features=lse,lrcpc,crc32,dp,crypto,jscvt,sve,sve2,lse2 mt=0
+00b4:trace:loaddll:build_module Loaded L"C:\\windows\\system32\\hex.dll" at 00006F5CE0930000: native
+one-sumfault matched native, Pixel and QEMU 76d51b18382902b73e27572b8bd415d31cde965f74d7cb683ff3589c8ac57a63
+[HEX] hot=0 engine=2 chain=1 ibc=1 regpin=1 deadflags=1 trace=0 cache_mb=64 profile=0 diag_no_barriers=0 host_arm64_features=lse,lrcpc,crc32,dp,crypto,jscvt,sve,sve2,lse2 mt=0
+00c4:trace:loaddll:build_module Loaded L"C:\\windows\\system32\\hex.dll" at 00006F5CE0930000: native

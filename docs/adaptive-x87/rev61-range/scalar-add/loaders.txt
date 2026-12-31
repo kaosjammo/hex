@@ -1,0 +1,8 @@
+0140:trace:loaddll:build_module Loaded L"C:\\windows\\system32\\h884e-r.dll" at 00000007F6950000: native
+00fc:trace:loaddll:build_module Loaded L"C:\\windows\\system32\\h884e-c.dll" at 0000001EEF280000: native
+00f8:trace:loaddll:build_module Loaded L"C:\\windows\\system32\\h884e-c.dll" at 0000000A29A30000: native
+00f4:trace:loaddll:build_module Loaded L"C:\\windows\\system32\\h884e-r.dll" at 0000001239DD0000: native
+00f8:trace:loaddll:build_module Loaded L"C:\\windows\\system32\\h884e-r.dll" at 0000000B3E0B0000: native
+00f8:trace:loaddll:build_module Loaded L"C:\\windows\\system32\\h884e-c.dll" at 000000131F3C0000: native
+00f8:trace:loaddll:build_module Loaded L"C:\\windows\\system32\\h884e-c.dll" at 0000000287280000: native
+00f8:trace:loaddll:build_module Loaded L"C:\\windows\\system32\\h884e-r.dll" at 000000119C0F0000: native

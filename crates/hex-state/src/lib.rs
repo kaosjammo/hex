@@ -4,6 +4,10 @@
 //! shared across RUNE (ARM64EC ABI), SPELL (Tier 0 JIT), CHARM (Tier 1),
 //! MAGIC (Tier 2 AOT), CURSE (SEH/Unwind), WARD (Code Cache), and OMEN (Oracle).
 
+/// Stored x87 instruction and data addresses on the Ryzen guest profile.
+/// This width applies to wide FX images, not to guest address generation.
+pub const X87_POINTER_BITS: u32 = 48;
+
 pub const RAX: usize = 0;
 pub const RCX: usize = 1;
 pub const RDX: usize = 2;
@@ -96,14 +100,25 @@ pub struct GuestState {
     pub fpu_sw: u16, // +0x0b2
     /// x87 FPU tag word.
     pub fpu_tw: u16, // +0x0b4
-    pub _pad0: u16, // +0x0b6
+    /// Pending x87 operation for fault reconstruction, zero outside a window.
+    pub x87_replay: u16, // +0x0b6
     pub _pad1: u64, // +0x0b8
     /// 16 × 128-bit XMM registers (low 64, high 64).
     pub xmm: [[u64; 2]; 16], // +0x0c0 .. +0x1c0
     /// Upper 128-bit halves for YMM0..YMM15 (AVX).
     pub ymm_hi: [[u64; 2]; 16], // +0x1c0 .. +0x2c0
-    /// 8 × x87 stack registers (IEEE-754 f64 bit patterns for deterministic comparison).
+    /// Physical x87 significands (also the MMX register file) in RUNE v2.
     pub x87_st: [u64; 8], // +0x2c0 .. +0x300
+    pub x87_se: [u16; 8],
+    /// Staged stores across the call shim, or guarded inputs for fault recovery.
+    /// Zero outside the instruction or fused window.
+    pub x87_result: [u64; 2],
+    pub x87_ip: u64,
+    pub x87_dp: u64,
+    /// FOP, FCS and FDS in successive 16-bit fields.
+    pub x87_info: u64,
+    /// Prior instruction length, opcode and stack displacement during a guarded access.
+    pub x87_fault: u64,
 }
 
 impl Default for GuestState {
@@ -120,11 +135,17 @@ impl Default for GuestState {
             fpu_cw: 0x027f,
             fpu_sw: 0,
             fpu_tw: 0xffff,
-            _pad0: 0,
+            x87_replay: 0,
             _pad1: 0,
             xmm: [[0; 2]; 16],
             ymm_hi: [[0; 2]; 16],
             x87_st: [0; 8],
+            x87_se: [0; 8],
+            x87_result: [0; 2],
+            x87_ip: 0,
+            x87_dp: 0,
+            x87_info: 0,
+            x87_fault: 0,
         }
     }
 }
@@ -148,6 +169,12 @@ pub mod offsets {
     pub const XMM: usize = offset_of!(GuestState, xmm);
     pub const YMM_HI: usize = offset_of!(GuestState, ymm_hi);
     pub const X87_ST: usize = offset_of!(GuestState, x87_st);
+    pub const X87_REPLAY: usize = offset_of!(GuestState, x87_replay);
+    pub const X87_IP: usize = offset_of!(GuestState, x87_ip);
+    pub const X87_DP: usize = offset_of!(GuestState, x87_dp);
+    pub const X87_INFO: usize = offset_of!(GuestState, x87_info);
+    pub const X87_FAULT: usize = offset_of!(GuestState, x87_fault);
+    pub const X87_RESULT: usize = offset_of!(GuestState, x87_result);
 
     pub const fn gpr(index: usize) -> usize {
         GPR + index * 8
@@ -173,7 +200,9 @@ pub mod offsets {
         assert!(XMM == 0x0c0);
         assert!(YMM_HI == 0x1c0);
         assert!(X87_ST == 0x2c0);
-        assert!(core::mem::size_of::<GuestState>() == 0x300);
+        assert!(offset_of!(GuestState, x87_se) == 0x300);
+        assert!(offset_of!(GuestState, x87_result) == 0x310);
+        assert!(core::mem::size_of::<GuestState>() == 0x340);
     };
 }
 

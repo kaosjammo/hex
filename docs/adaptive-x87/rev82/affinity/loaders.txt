@@ -1,0 +1,12 @@
+0144:trace:loaddll:build_module Loaded L"C:\\windows\\system32\\hf765-r.dll" at 00000012F52C0000: native
+0104:trace:loaddll:build_module Loaded L"C:\\windows\\system32\\hf765-c.dll" at 00000009D4750000: native
+0104:trace:loaddll:build_module Loaded L"C:\\windows\\system32\\hf765-c.dll" at 0000001237A90000: native
+0104:trace:loaddll:build_module Loaded L"C:\\windows\\system32\\hf765-r.dll" at 0000000141020000: native
+0104:trace:loaddll:build_module Loaded L"C:\\windows\\system32\\hf765-r.dll" at 0000001544FF0000: native
+0104:trace:loaddll:build_module Loaded L"C:\\windows\\system32\\hf765-c.dll" at 0000001941340000: native
+0104:trace:loaddll:build_module Loaded L"C:\\windows\\system32\\hf765-c.dll" at 00000006349C0000: native
+0104:trace:loaddll:build_module Loaded L"C:\\windows\\system32\\hf765-r.dll" at 0000000164BC0000: native
+0104:trace:loaddll:build_module Loaded L"C:\\windows\\system32\\hf765-r.dll" at 0000001613030000: native
+0104:trace:loaddll:build_module Loaded L"C:\\windows\\system32\\hf765-c.dll" at 0000000429E10000: native
+0104:trace:loaddll:build_module Loaded L"C:\\windows\\system32\\hf765-c.dll" at 000000042E320000: native
+0104:trace:loaddll:build_module Loaded L"C:\\windows\\system32\\hf765-r.dll" at 00000014FDC40000: native

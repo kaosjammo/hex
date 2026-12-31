@@ -1,0 +1,24 @@
+stack 66 1 0070:trace:loaddll:build_module Loaded L"C:\\windows\\system32\\hex.dll" at 00006FE5F0D50000: native
+[HEX] hot=0 engine=2 chain=1 ibc=1 regpin=1 deadflags=1 trace=1 cache_mb=64 profile=0 diag_no_barriers=0 host_arm64_features=lse,lrcpc,crc32,dp,crypto,jscvt,sve,sve2,lse2 mt=0
+stack 66 0 0078:trace:loaddll:build_module Loaded L"C:\\windows\\system32\\hex.dll" at 00006FE5F0D50000: native
+[HEX] hot=0 engine=2 chain=1 ibc=1 regpin=1 deadflags=1 trace=0 cache_mb=64 profile=0 diag_no_barriers=0 host_arm64_features=lse,lrcpc,crc32,dp,crypto,jscvt,sve,sve2,lse2 mt=0
+stack 77 1 0094:trace:loaddll:build_module Loaded L"C:\\windows\\system32\\hex.dll" at 00006F088DF30000: native
+[HEX] hot=0 engine=2 chain=1 ibc=1 regpin=1 deadflags=1 trace=1 cache_mb=64 profile=0 diag_no_barriers=0 host_arm64_features=lse,lrcpc,crc32,dp,crypto,jscvt,sve,sve2,lse2 mt=0
+stack 77 0 00a4:trace:loaddll:build_module Loaded L"C:\\windows\\system32\\hex.dll" at 00006F088DF30000: native
+[HEX] hot=0 engine=2 chain=1 ibc=1 regpin=1 deadflags=1 trace=0 cache_mb=64 profile=0 diag_no_barriers=0 host_arm64_features=lse,lrcpc,crc32,dp,crypto,jscvt,sve,sve2,lse2 mt=0
+compare 66 1 0080:trace:loaddll:build_module Loaded L"C:\\windows\\system32\\hex.dll" at 00006FE5F0D50000: native
+[HEX] hot=0 engine=2 chain=1 ibc=1 regpin=1 deadflags=1 trace=1 cache_mb=64 profile=0 diag_no_barriers=0 host_arm64_features=lse,lrcpc,crc32,dp,crypto,jscvt,sve,sve2,lse2 mt=0
+compare 66 0 0088:trace:loaddll:build_module Loaded L"C:\\windows\\system32\\hex.dll" at 00006FE5F0D50000: native
+[HEX] hot=0 engine=2 chain=1 ibc=1 regpin=1 deadflags=1 trace=0 cache_mb=64 profile=0 diag_no_barriers=0 host_arm64_features=lse,lrcpc,crc32,dp,crypto,jscvt,sve,sve2,lse2 mt=0
+compare 77 1 00ac:trace:loaddll:build_module Loaded L"C:\\windows\\system32\\hex.dll" at 00006F088DF30000: native
+[HEX] hot=0 engine=2 chain=1 ibc=1 regpin=1 deadflags=1 trace=1 cache_mb=64 profile=0 diag_no_barriers=0 host_arm64_features=lse,lrcpc,crc32,dp,crypto,jscvt,sve,sve2,lse2 mt=0
+compare 77 0 00b4:trace:loaddll:build_module Loaded L"C:\\windows\\system32\\hex.dll" at 00006F088DF30000: native
+[HEX] hot=0 engine=2 chain=1 ibc=1 regpin=1 deadflags=1 trace=0 cache_mb=64 profile=0 diag_no_barriers=0 host_arm64_features=lse,lrcpc,crc32,dp,crypto,jscvt,sve,sve2,lse2 mt=0
+chains 66 1 0090:trace:loaddll:build_module Loaded L"C:\\windows\\system32\\hex.dll" at 00006FE5F0D50000: native
+[HEX] hot=0 engine=2 chain=1 ibc=1 regpin=1 deadflags=1 trace=1 cache_mb=64 profile=0 diag_no_barriers=0 host_arm64_features=lse,lrcpc,crc32,dp,crypto,jscvt,sve,sve2,lse2 mt=0
+chains 66 0 0098:trace:loaddll:build_module Loaded L"C:\\windows\\system32\\hex.dll" at 00006FE5F0D50000: native
+[HEX] hot=0 engine=2 chain=1 ibc=1 regpin=1 deadflags=1 trace=0 cache_mb=64 profile=0 diag_no_barriers=0 host_arm64_features=lse,lrcpc,crc32,dp,crypto,jscvt,sve,sve2,lse2 mt=0
+chains 77 1 0024:trace:loaddll:build_module Loaded L"C:\\windows\\system32\\hex.dll" at 00006FE5F0D50000: native
+[HEX] hot=0 engine=2 chain=1 ibc=1 regpin=1 deadflags=1 trace=1 cache_mb=64 profile=0 diag_no_barriers=0 host_arm64_features=lse,lrcpc,crc32,dp,crypto,jscvt,sve,sve2,lse2 mt=0
+chains 77 0 0068:trace:loaddll:build_module Loaded L"C:\\windows\\system32\\hex.dll" at 00006FE5F0D50000: native
+[HEX] hot=0 engine=2 chain=1 ibc=1 regpin=1 deadflags=1 trace=0 cache_mb=64 profile=0 diag_no_barriers=0 host_arm64_features=lse,lrcpc,crc32,dp,crypto,jscvt,sve,sve2,lse2 mt=0

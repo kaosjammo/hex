@@ -1,0 +1,38 @@
+1df7ab9d25cbe2a2e207c3a9706e328a867f54fd5976eaf76903da369c03a248 rev64.dll
+6863ddf19112ddd51267adab8f45b8fe54aff012de92ccd27a961473b629f69e candidate.dll
+581547455891eb7ac8b632dfe7cfbaee416e09e46e4c4e2b9c72d04947ee1304 priority.exe
+611afe1bdfecd689913ec00a60c9be70c5b91d8a57577975cac97b61ef64637d priority-native
+1a3f13b4273db4686beb83c6ae2841aeb06cc1982f1690d857a309dffab17d49 priority-native.txt
+49b7f37114109a050494b7ea784ceaa3541cb35002e963a02cd345fdf571aef4 previous-priority.txt
+08a17e290c8ca4a69a99c44cab016714a58f088e1499f0bd46f17c5f33a946f5 qemu-max-1.txt
+QEMU max revision 64 55206 faults
+0024:trace:loaddll:build_module Loaded L"C:\\windows\\system32\\hex.dll" at 00006F5710FD0000: native
+[HEX] hot=0 engine=2 chain=1 ibc=1 regpin=1 deadflags=1 trace=1 cache_mb=64 profile=0 diag_no_barriers=0 host_arm64_features=lse,lrcpc,crc32,dp,crypto,jscvt,sve,sve2,lse2 mt=0
+qemu-max-1 60242 faults
+0024:trace:loaddll:build_module Loaded L"C:\\windows\\system32\\hex.dll" at 00006F58FB220000: native
+[HEX] hot=0 engine=2 chain=1 ibc=1 regpin=1 deadflags=1 trace=1 cache_mb=64 profile=0 diag_no_barriers=0 host_arm64_features=lse,lrcpc,crc32,dp,crypto,jscvt,sve,sve2,lse2 mt=0
+qemu-cortex-a53-1 60242 faults
+0094:trace:loaddll:build_module Loaded L"C:\\windows\\system32\\hex.dll" at 00006FF610940000: native
+[HEX] hot=0 engine=2 chain=1 ibc=1 regpin=1 deadflags=1 trace=1 cache_mb=64 profile=0 diag_no_barriers=0 host_arm64_features=crc32,crypto mt=0
+qemu-max-0 60242 faults
+0068:trace:loaddll:build_module Loaded L"C:\\windows\\system32\\hex.dll" at 00006F58FB220000: native
+[HEX] hot=0 engine=2 chain=1 ibc=1 regpin=1 deadflags=1 trace=0 cache_mb=64 profile=0 diag_no_barriers=0 host_arm64_features=lse,lrcpc,crc32,dp,crypto,jscvt,sve,sve2,lse2 mt=0
+qemu-cortex-a53-0 60242 faults
+00a4:trace:loaddll:build_module Loaded L"C:\\windows\\system32\\hex.dll" at 00006FF610940000: native
+[HEX] hot=0 engine=2 chain=1 ibc=1 regpin=1 deadflags=1 trace=0 cache_mb=64 profile=0 diag_no_barriers=0 host_arm64_features=crc32,crypto mt=0
+Pixel 1 60242 faults
+013c:trace:loaddll:build_module Loaded L"C:\\windows\\system32\\h8326-c.dll" at 0000000C83A50000: native
+[HEX] hot=0 engine=2 chain=1 ibc=1 regpin=1 deadflags=1 trace=1 cache_mb=64 profile=0 diag_no_barriers=0 host_arm64_features=lse,lrcpc,crc32,dp,crypto mt=0
+Repeated from Pixel executable c1427f14cafed6bc39a085c6483fab5ea65ed79ad3359d3c0b8ac4ac728a983b 60242 faults
+006c:trace:loaddll:build_module Loaded L"C:\\windows\\system32\\hex.dll" at 00006FAEA6470000: native
+[HEX] hot=0 engine=2 chain=1 ibc=1 regpin=1 deadflags=1 trace=1 cache_mb=64 profile=0 diag_no_barriers=0 host_arm64_features=lse,lrcpc,crc32,dp,crypto,jscvt,sve,sve2,lse2 mt=0
+Pixel 0 60242 faults
+0140:trace:loaddll:build_module Loaded L"C:\\windows\\system32\\h84d5-c.dll" at 0000001AB5CD0000: native
+[HEX] hot=0 engine=2 chain=1 ibc=1 regpin=1 deadflags=1 trace=0 cache_mb=64 profile=0 diag_no_barriers=0 host_arm64_features=lse,lrcpc,crc32,dp,crypto mt=0
+Repeated from Pixel executable 3b90a505c10990173eed942cf79825610c5cbf0a1181dca67c2b12f09d4f589e 60242 faults
+00a4:trace:loaddll:build_module Loaded L"C:\\windows\\system32\\hex.dll" at 00006FAEA6470000: native
+[HEX] hot=0 engine=2 chain=1 ibc=1 regpin=1 deadflags=1 trace=0 cache_mb=64 profile=0 diag_no_barriers=0 host_arm64_features=lse,lrcpc,crc32,dp,crypto,jscvt,sve,sve2,lse2 mt=0
+Pixel revision 64, 55206 faults, same records as QEMU max
+[HEX] hot=0 engine=2 chain=1 ibc=1 regpin=1 deadflags=1 trace=1 cache_mb=64 profile=0 diag_no_barriers=0 host_arm64_features=lse,lrcpc,crc32,dp,crypto mt=0
+0140:trace:loaddll:build_module Loaded L"C:\\windows\\system32\\h7914-c.dll" at 00000011F2980000: native
+Line 14081, case (0, 7, 0, 512) guest expected PRIORITY 0 7 0 512 1 00000001 03403f0000, got PRIORITY 0 7 0 512 0 00000000 0000000000 0340bdc100 a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5

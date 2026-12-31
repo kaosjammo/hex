@@ -1,0 +1,12 @@
+0144:trace:loaddll:build_module Loaded L"C:\\windows\\system32\\ha72d-r.dll" at 0000000AAF280000: native
+0104:trace:loaddll:build_module Loaded L"C:\\windows\\system32\\ha72d-c.dll" at 00000005E95F0000: native
+0104:trace:loaddll:build_module Loaded L"C:\\windows\\system32\\ha72d-c.dll" at 0000000E421B0000: native
+0104:trace:loaddll:build_module Loaded L"C:\\windows\\system32\\ha72d-r.dll" at 0000001E0D170000: native
+0104:trace:loaddll:build_module Loaded L"C:\\windows\\system32\\ha72d-r.dll" at 0000001F2C5A0000: native
+0104:trace:loaddll:build_module Loaded L"C:\\windows\\system32\\ha72d-c.dll" at 0000000AD2D60000: native
+0104:trace:loaddll:build_module Loaded L"C:\\windows\\system32\\ha72d-c.dll" at 00000019E9DF0000: native
+0104:trace:loaddll:build_module Loaded L"C:\\windows\\system32\\ha72d-r.dll" at 0000000CABAD0000: native
+0104:trace:loaddll:build_module Loaded L"C:\\windows\\system32\\ha72d-r.dll" at 0000000B3BE10000: native
+0104:trace:loaddll:build_module Loaded L"C:\\windows\\system32\\ha72d-c.dll" at 0000001E81170000: native
+0104:trace:loaddll:build_module Loaded L"C:\\windows\\system32\\ha72d-c.dll" at 00000019A0A70000: native
+0104:trace:loaddll:build_module Loaded L"C:\\windows\\system32\\ha72d-r.dll" at 00000010B11F0000: native

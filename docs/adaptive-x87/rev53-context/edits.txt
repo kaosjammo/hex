@@ -1,0 +1,36 @@
+SHA-256
+7aa721b4f7d029239dff57553b2cef3b80fc9377acd0362dd1522f3171143769 candidate.dll
+bfcc513e8c3e29927e3245aba186001311b981c05f94e0c181562ddd12d97b80 rev53.dll
+4e29c2538da42b56fec716c110290e19cde36beca66554b2914aa15375d4f2a7 edit.exe
+ba4ad294f49e2e65b9f00cfeb8f37881942562136280cfba40d3ad36643bb219 edit/edit.exe
+519c6b96d51110e7e42f14075e221ebbf6f63499c74661692918116e459011ea edit/edit-native
+1688bb03f2e805d0811a4276b596a4fb331ec7d2a8f8cbaaaa36251ce1a59d51 edit-native.txt
+1688bb03f2e805d0811a4276b596a4fb331ec7d2a8f8cbaaaa36251ce1a59d51 edit/edit-native.txt
+1688bb03f2e805d0811a4276b596a4fb331ec7d2a8f8cbaaaa36251ce1a59d51 edit/edit-device.txt
+1688bb03f2e805d0811a4276b596a4fb331ec7d2a8f8cbaaaa36251ce1a59d51 confirmed/edit.stream
+79223b5eea99e75ccb0b1c6cb9c6dab39ae5f1429d17d682712ba984c6729bf6 old-edit.txt
+
+QEMU comparison using edit.exe and the original revision 53 DLL
+0024:trace:loaddll:build_module Loaded L"C:\\windows\\system32\\hex.dll" at 00006FF0F2730000: native
+Fault deliveries 636
+Original records 384 differences 0
+Direct records 96 differences 96
+Copy records 96 differences 96
+Nested copy run incomplete. Wine reported a nested exception on the signal stack.
+
+QEMU comparison using edit.exe and the new release DLL
+0094:trace:loaddll:build_module Loaded L"C:\\windows\\system32\\hex.dll" at 00006FD346740000: native
+[HEX] hot=0 engine=2 chain=1 ibc=1 regpin=1 deadflags=1 trace=1 cache_mb=64 profile=0 diag_no_barriers=0 host_arm64_features=lse,lrcpc,crc32,dp,crypto,jscvt,sve,sve2,lse2 mt=0
+1688bb03f2e805d0811a4276b596a4fb331ec7d2a8f8cbaaaa36251ce1a59d51 test-edit.txt fault deliveries 9344
+00a4:trace:loaddll:build_module Loaded L"C:\\windows\\system32\\hex.dll" at 00006FD346830000: native
+[HEX] hot=0 engine=2 chain=1 ibc=1 regpin=1 deadflags=1 trace=1 cache_mb=64 profile=1 diag_no_barriers=0 host_arm64_features=lse,lrcpc,crc32,dp,crypto,jscvt,sve,sve2,lse2 mt=0
+1688bb03f2e805d0811a4276b596a4fb331ec7d2a8f8cbaaaa36251ce1a59d51 test-profile.txt fault deliveries 9344
+00ac:trace:loaddll:build_module Loaded L"C:\\windows\\system32\\hex.dll" at 00006FD346830000: native
+[HEX] hot=0 engine=2 chain=1 ibc=0 regpin=1 deadflags=1 trace=1 cache_mb=64 profile=0 diag_no_barriers=0 host_arm64_features=lse,lrcpc,crc32,dp,crypto,jscvt,sve,sve2,lse2 mt=0
+1688bb03f2e805d0811a4276b596a4fb331ec7d2a8f8cbaaaa36251ce1a59d51 test-nocache.txt fault deliveries 9344
+
+Physical run and QEMU replay using edit/edit.exe and the new release DLL
+edit/edit.log fault deliveries 9344
+confirmed/edit.log fault deliveries 9344
+0138:trace:loaddll:build_module Loaded L"C:\\windows\\system32\\h6879-c.dll" at 0000001F82360000: native
+01b4:trace:loaddll:build_module Loaded L"C:\\windows\\system32\\hex.dll" at 00006FA9B7160000: native

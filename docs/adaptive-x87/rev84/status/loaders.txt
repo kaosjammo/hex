@@ -1,0 +1,16 @@
+0140:trace:loaddll:build_module Loaded L"C:\\windows\\system32\\h03fa-r.dll" at 0000000122750000: native
+00f8:trace:loaddll:build_module Loaded L"C:\\windows\\system32\\h03fa-c.dll" at 00000009F41B0000: native
+0100:trace:loaddll:build_module Loaded L"C:\\windows\\system32\\h03fa-c.dll" at 00000009CB1A0000: native
+0100:trace:loaddll:build_module Loaded L"C:\\windows\\system32\\h03fa-r.dll" at 000000038CF90000: native
+00f8:trace:loaddll:build_module Loaded L"C:\\windows\\system32\\h03fa-r.dll" at 0000001F572E0000: native
+00fc:trace:loaddll:build_module Loaded L"C:\\windows\\system32\\h03fa-c.dll" at 0000001D3FD10000: native
+0100:trace:loaddll:build_module Loaded L"C:\\windows\\system32\\h03fa-c.dll" at 00000016019A0000: native
+00fc:trace:loaddll:build_module Loaded L"C:\\windows\\system32\\h03fa-r.dll" at 0000001902FD0000: native
+00f8:trace:loaddll:build_module Loaded L"C:\\windows\\system32\\h03fa-r.dll" at 00000015FB820000: native
+00fc:trace:loaddll:build_module Loaded L"C:\\windows\\system32\\h03fa-c.dll" at 0000000BBDDF0000: native
+00f8:trace:loaddll:build_module Loaded L"C:\\windows\\system32\\h03fa-c.dll" at 0000000DA7760000: native
+00f8:trace:loaddll:build_module Loaded L"C:\\windows\\system32\\h03fa-r.dll" at 0000000515FB0000: native
+0100:trace:loaddll:build_module Loaded L"C:\\windows\\system32\\h03fa-r.dll" at 00000019FF620000: native
+00f0:trace:loaddll:build_module Loaded L"C:\\windows\\system32\\h03fa-c.dll" at 0000000AD6180000: native
+00f8:trace:loaddll:build_module Loaded L"C:\\windows\\system32\\h03fa-c.dll" at 00000009290F0000: native
+00f8:trace:loaddll:build_module Loaded L"C:\\windows\\system32\\h03fa-r.dll" at 000000189F8B0000: native

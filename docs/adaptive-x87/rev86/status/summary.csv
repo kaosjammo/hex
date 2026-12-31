@@ -1,0 +1,5 @@
+kernel,n_per_engine,reduced_ms,candidate_ms,reduced_over_candidate,reduced_matches_native
+statusAX,40,2.01465,0.87760,2.296,no
+statusMemory,40,1.67145,1.56705,1.067,no
+clearStatus,40,0.70295,0.41935,1.676,no
+compareCarry,40,3.65770,3.04785,1.200,no

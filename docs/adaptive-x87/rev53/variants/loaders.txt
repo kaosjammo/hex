@@ -1,0 +1,8 @@
+0140:trace:loaddll:build_module Loaded L"C:\\windows\\system32\\heb82-r.dll" at 00000001E5E20000: native
+00fc:trace:loaddll:build_module Loaded L"C:\\windows\\system32\\heb82-c.dll" at 0000000ECE110000: native
+00f4:trace:loaddll:build_module Loaded L"C:\\windows\\system32\\heb82-c.dll" at 0000000D9E9D0000: native
+00f4:trace:loaddll:build_module Loaded L"C:\\windows\\system32\\heb82-r.dll" at 00000018FE770000: native
+00f8:trace:loaddll:build_module Loaded L"C:\\windows\\system32\\heb82-r.dll" at 0000001D286D0000: native
+00fc:trace:loaddll:build_module Loaded L"C:\\windows\\system32\\heb82-c.dll" at 00000006F24D0000: native
+00f8:trace:loaddll:build_module Loaded L"C:\\windows\\system32\\heb82-c.dll" at 0000000383920000: native
+00fc:trace:loaddll:build_module Loaded L"C:\\windows\\system32\\heb82-r.dll" at 00000017E3470000: native

@@ -1,0 +1,16 @@
+a068d4a3081a3790a1b08a9560d23c163ddaa8f789f925de47215f7f444c411f x87-tiny.c
+911529eace2cc22ba4edae6604ddee96f64f6380c59268a89a1aa71b463bcc4b tiny.exe
+e4d057155d0aaa8cd4b8384ceeda685858efc40760d2008892dab121aa2ddf6e tiny-native
+5db25f55f33cb5a93a0491288a56f0775513b2c4a68215bc7ceb4e57b9b90bb7 tiny-native.txt
+9a52639ea715647ed8b1c5cb417bf7642891cc5986d31972e5607aff7b5671b4 rev60.dll
+b9ff498c5785d94950ed90bacc071d64c5c268712fdfa5262ac432c7be753757 base-tiny.txt
+b8ce62e7b77d5a5537b984c31bf0f4b93d2a8d980e60704a53766ab79d4a7b53 candidate.dll
+5db25f55f33cb5a93a0491288a56f0775513b2c4a68215bc7ceb4e57b9b90bb7 old-tiny.txt
+Revision 60
+0094:trace:loaddll:build_module Loaded L"C:\\windows\\system32\\hex.dll" at 00006FC0C2890000: native
+[HEX] hot=0 engine=2 chain=1 ibc=1 regpin=1 deadflags=1 trace=1 cache_mb=64 profile=0 diag_no_barriers=0 host_arm64_features=lse,lrcpc,crc32,dp,crypto,jscvt,sve,sve2,lse2 mt=0
+Case 18437 TINY 18437 00000000000000001234567880000000 9f94 1
+Revision 61
+00b4:trace:loaddll:build_module Loaded L"C:\\windows\\system32\\hex.dll" at 00006FE628410000: native
+[HEX] hot=0 engine=2 chain=1 ibc=1 regpin=1 deadflags=1 trace=1 cache_mb=64 profile=0 diag_no_barriers=0 host_arm64_features=lse,lrcpc,crc32,dp,crypto,jscvt,sve,sve2,lse2 mt=0
+Case 18437 TINY 18437 00000000000000001234567880000000 9fb4 1

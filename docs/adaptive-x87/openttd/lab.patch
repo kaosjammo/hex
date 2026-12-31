@@ -1,0 +1,75 @@
+--- a/src/android.rs
++++ b/src/android.rs
+@@ -15 +15 @@
+-const ROOT: &str = "/data/local/tmp/triwizard";
++const ROOT: &str = "/data/local/tmp/triwizard-hex49-1798629265";
+@@ -22,3 +22,3 @@
+-[ ! -L triwizard ] || exit 71
+-if [ -e triwizard ]; then
+-    [ -d triwizard ] && [ ! -L triwizard/.owner ] && [ "$(cat triwizard/.owner)" = triwizard-lab-v1 ] || exit 72
++[ ! -L triwizard-hex49-1798629265 ] || exit 71
++if [ -e triwizard-hex49-1798629265 ]; then
++    [ -d triwizard-hex49-1798629265 ] && [ ! -L triwizard-hex49-1798629265/.owner ] && [ "$(cat triwizard-hex49-1798629265/.owner)" = triwizard-lab-v1 ] || exit 72
+@@ -217 +217 @@
+-                "{GUARD}\n[ ! -e triwizard/.lock ] || exit 73\nrm -rf /data/local/tmp/triwizard\n[ ! -e triwizard ] && [ ! -L triwizard ]"
++                "{GUARD}\n[ ! -e triwizard-hex49-1798629265/.lock ] || exit 73\nrm -rf /data/local/tmp/triwizard-hex49-1798629265\n[ ! -e triwizard-hex49-1798629265 ] && [ ! -L triwizard-hex49-1798629265 ]"
+@@ -347,0 +348 @@
++        b.add(engine_path("hex-reduced"), ".cache/reduced.dll")?;
+@@ -414,2 +415,2 @@
+-if [ ! -d triwizard ]; then mkdir triwizard; echo triwizard-lab-v1 > triwizard/.owner; fi
+-cd triwizard
++if [ ! -d triwizard-hex49-1798629265 ]; then mkdir triwizard-hex49-1798629265; echo triwizard-lab-v1 > triwizard-hex49-1798629265/.owner; fi
++cd triwizard-hex49-1798629265
+@@ -459 +460 @@
+-cd triwizard
++cd triwizard-hex49-1798629265
+@@ -510,0 +512 @@
++        "hex-reduced" => "engines/reduced/hex.dll",
+@@ -563 +565 @@
+-cd triwizard
++cd triwizard-hex49-1798629265
+@@ -591 +593 @@
+-            &format!("{GUARD}\ncd triwizard\nsh bin/triwizard-device-run.sh run {request}"),
++            &format!("{GUARD}\ncd triwizard-hex49-1798629265\nsh bin/triwizard-device-run.sh run {request}"),
+@@ -748 +750 @@
+-        if e == "hex-v2" {
++        if matches!(e, "hex-v2" | "hex-reduced") {
+@@ -872,8 +874 @@
+-        [
+-            "native",
+-            "hex-stage3a",
+-            "hex-v2",
+-            "fex",
+-            "fex-tso0",
+-            "box64ec",
+-        ]
++        ["native", "hex-reduced", "hex-v2"]
+@@ -904 +899 @@
+-                "{GUARD}\ncd triwizard\nsh bin/triwizard-device-run.sh perf-probe {events} stalled-cycles-frontend stalled-cycles-backend"
++                "{GUARD}\ncd triwizard-hex49-1798629265\nsh bin/triwizard-device-run.sh perf-probe {events} stalled-cycles-frontend stalled-cycles-backend"
+@@ -922 +917 @@
+-    shell(&b.device.serial, &format!("{GUARD}\nrmdir triwizard/.lock"))?;
++    shell(&b.device.serial, &format!("{GUARD}\nrmdir triwizard-hex49-1798629265/.lock"))?;
+--- a/scripts/android-wineserver.sh
++++ b/scripts/android-wineserver.sh
+@@ -3 +3 @@
+-root=/data/local/tmp/triwizard
++root=/data/local/tmp/triwizard-hex49-1798629265
+--- a/scripts/android-device-runner.sh
++++ b/scripts/android-device-runner.sh
+@@ -6 +6 @@
+-root=/data/local/tmp/triwizard
++root=/data/local/tmp/triwizard-hex49-1798629265
+@@ -160 +160 @@
+-    hex|hex-v2|hex-v2-diag-nobarrier|hex-v2-profile|hex-v2-hot)
++    hex|hex-reduced|hex-v2|hex-v2-diag-nobarrier|hex-v2-profile|hex-v2-hot)
+@@ -163,0 +164 @@
++            hex-reduced) source=reduced/hex.dll ;;
+@@ -232 +233 @@
+-    profile) [ "$engine" = hex-v2 ] || exit 64; export HEX_PROFILE=1 ;;
++    profile) [ "$engine" = hex-v2 ] || [ "$engine" = hex-reduced ] || exit 64; export HEX_PROFILE=1 ;;
+--- a/workloads/android_direct_shim.c
++++ b/workloads/android_direct_shim.c
+@@ -23 +23 @@
+-#define ROOT "/data/local/tmp/triwizard"
++#define ROOT "/data/local/tmp/triwizard-hex49-1798629265"

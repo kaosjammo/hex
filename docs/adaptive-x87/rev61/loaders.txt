@@ -1,0 +1,5 @@
+0138:trace:loaddll:build_module Loaded L"C:\\windows\\system32\\hae67-r.dll" at 0000001DA2AC0000: native
+00fc:trace:loaddll:build_module Loaded L"C:\\windows\\system32\\hae67-c.dll" at 000000184BE50000: native
+00fc:trace:loaddll:build_module Loaded L"C:\\windows\\system32\\hae67-c.dll" at 0000001D5A390000: native
+00f8:trace:loaddll:build_module Loaded L"C:\\windows\\system32\\hae67-c.dll" at 0000001F6F020000: native
+00f8:trace:loaddll:build_module Loaded L"C:\\windows\\system32\\hae67-c.dll" at 000000084B9F0000: native

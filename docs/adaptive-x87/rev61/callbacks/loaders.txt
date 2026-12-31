@@ -1,0 +1,8 @@
+013c:trace:loaddll:build_module Loaded L"C:\\windows\\system32\\hcb3a-r.dll" at 00000019FC1C0000: native
+00fc:trace:loaddll:build_module Loaded L"C:\\windows\\system32\\hcb3a-c.dll" at 0000001CEB3C0000: native
+00f8:trace:loaddll:build_module Loaded L"C:\\windows\\system32\\hcb3a-c.dll" at 0000001CD6BE0000: native
+00fc:trace:loaddll:build_module Loaded L"C:\\windows\\system32\\hcb3a-r.dll" at 000000068A250000: native
+00f8:trace:loaddll:build_module Loaded L"C:\\windows\\system32\\hcb3a-r.dll" at 00000016CC7E0000: native
+00f4:trace:loaddll:build_module Loaded L"C:\\windows\\system32\\hcb3a-c.dll" at 00000008B5080000: native
+00f8:trace:loaddll:build_module Loaded L"C:\\windows\\system32\\hcb3a-c.dll" at 0000000C25970000: native
+00f8:trace:loaddll:build_module Loaded L"C:\\windows\\system32\\hcb3a-r.dll" at 0000000EAA400000: native

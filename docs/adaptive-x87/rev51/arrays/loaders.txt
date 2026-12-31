@@ -1,0 +1,8 @@
+0138:trace:loaddll:build_module Loaded L"C:\\windows\\system32\\h95cf-r.dll" at 00000018100C0000: native
+0100:trace:loaddll:build_module Loaded L"C:\\windows\\system32\\h95cf-c.dll" at 0000001F805C0000: native
+00fc:trace:loaddll:build_module Loaded L"C:\\windows\\system32\\h95cf-c.dll" at 00000016AD2F0000: native
+00f8:trace:loaddll:build_module Loaded L"C:\\windows\\system32\\h95cf-r.dll" at 0000000496050000: native
+00f0:trace:loaddll:build_module Loaded L"C:\\windows\\system32\\h95cf-r.dll" at 0000000F64AE0000: native
+00f8:trace:loaddll:build_module Loaded L"C:\\windows\\system32\\h95cf-c.dll" at 00000002C1A70000: native
+00fc:trace:loaddll:build_module Loaded L"C:\\windows\\system32\\h95cf-c.dll" at 00000015FF9C0000: native
+00fc:trace:loaddll:build_module Loaded L"C:\\windows\\system32\\h95cf-r.dll" at 00000018E5690000: native

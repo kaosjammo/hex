@@ -1,0 +1,48 @@
+SHA-256
+0a5442d7e37970d8fdf2d205a40099e5d1bf65edb02cdce8933b835109d5a8c5 candidate.dll
+7aa721b4f7d029239dff57553b2cef3b80fc9377acd0362dd1522f3171143769 previous.dll
+29c49d2405bbc0857ff12effc035c8e04f62ac13ab179338170fe6912b05c380 edit.exe
+7d11d57b90e67ba4c05436b9ed79e6eb80edde59c88fd8960a200c7b7f4d702d edit/edit.exe
+87a26007f45d5829eebf05eb0fff3f7d86a073c273da8685c5971369d29702ef edit/edit-native
+92a9ddc7d6b82c0524bf9e71034ef05271a6e3577ba2a00535c2b3c138e66c7d edit-native.txt
+92a9ddc7d6b82c0524bf9e71034ef05271a6e3577ba2a00535c2b3c138e66c7d edit/edit-native.txt
+92a9ddc7d6b82c0524bf9e71034ef05271a6e3577ba2a00535c2b3c138e66c7d edit/edit-device.txt
+92a9ddc7d6b82c0524bf9e71034ef05271a6e3577ba2a00535c2b3c138e66c7d confirmed/edit.stream
+619867f2fa18c97bcb09bec116d9e0f1b4ddd2833ae16f0d4fb78cd3f53a06f9 old-edit.txt
+
+QEMU comparison using edit.exe and the revision 53 context recovery DLL
+0094:trace:loaddll:build_module Loaded L"C:\\windows\\system32\\hex.dll" at 00006F3484DB0000: native
+Fault deliveries 9345
+Prior build stopped at INT 2Eh at the first direct NtContinue after 9344 successful continuations.
+Last complete records compared 9329
+
+QEMU comparison using edit.exe and the new release DLL
+0094:trace:loaddll:build_module Loaded L"C:\\windows\\system32\\hex.dll" at 00006FFA10AB0000: native
+[HEX] hot=0 engine=2 chain=1 ibc=1 regpin=1 deadflags=1 trace=1 cache_mb=64 profile=0 diag_no_barriers=0 host_arm64_features=lse,lrcpc,crc32,dp,crypto,jscvt,sve,sve2,lse2 mt=0
+92a9ddc7d6b82c0524bf9e71034ef05271a6e3577ba2a00535c2b3c138e66c7d test-edit.txt fault deliveries 14112
+00a4:trace:loaddll:build_module Loaded L"C:\\windows\\system32\\hex.dll" at 00006FFA10AB0000: native
+[HEX] hot=0 engine=2 chain=1 ibc=1 regpin=1 deadflags=1 trace=1 cache_mb=64 profile=1 diag_no_barriers=0 host_arm64_features=lse,lrcpc,crc32,dp,crypto,jscvt,sve,sve2,lse2 mt=0
+92a9ddc7d6b82c0524bf9e71034ef05271a6e3577ba2a00535c2b3c138e66c7d test-profile.txt fault deliveries 14112
+00ac:trace:loaddll:build_module Loaded L"C:\\windows\\system32\\hex.dll" at 00006FFA10AB0000: native
+[HEX] hot=0 engine=2 chain=1 ibc=0 regpin=1 deadflags=1 trace=1 cache_mb=64 profile=0 diag_no_barriers=0 host_arm64_features=lse,lrcpc,crc32,dp,crypto,jscvt,sve,sve2,lse2 mt=0
+92a9ddc7d6b82c0524bf9e71034ef05271a6e3577ba2a00535c2b3c138e66c7d test-nocache.txt fault deliveries 14112
+
+Physical run and QEMU replay using edit/edit.exe and the new release DLL
+edit/edit.log fault deliveries 14112
+confirmed/edit.log fault deliveries 14112
+0140:trace:loaddll:build_module Loaded L"C:\\windows\\system32\\h4028-c.dll" at 0000001311210000: native
+01c4:trace:loaddll:build_module Loaded L"C:\\windows\\system32\\hex.dll" at 00006FF29ABC0000: native
+
+Release test with static import in QEMU
+07c857ed65715a44049f87a13bf1bdc5375e163a22e3d82ea2f9b02813e644ff import.exe
+92a9ddc7d6b82c0524bf9e71034ef05271a6e3577ba2a00535c2b3c138e66c7d cb-import.txt fault deliveries 14112
+0024:trace:loaddll:build_module Loaded L"C:\\windows\\system32\\hex.dll" at 00006F34B6920000: native
+
+Original MinGW formatting reproducer in QEMU
+39ba8cc484881d48b9ec054ba999e8177bc891a49e7a803a6895aea20f95e04d callback.exe
+7aa721b4f7d029239dff57553b2cef3b80fc9377acd0362dd1522f3171143769 previous.dll fault deliveries 256
+0024:trace:loaddll:build_module Loaded L"C:\\windows\\system32\\hex.dll" at 00006F0164F20000: native
+[HEX] unreadable guest code rip=0xffffffffff603027 bytes=[]
+0a5442d7e37970d8fdf2d205a40099e5d1bf65edb02cdce8933b835109d5a8c5 candidate.dll fault deliveries 3072
+0068:trace:loaddll:build_module Loaded L"C:\\windows\\system32\\hex.dll" at 00006F0164F20000: native
+All 12 results and status words agree with the native run.

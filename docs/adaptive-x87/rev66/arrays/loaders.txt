@@ -1,0 +1,8 @@
+0140:trace:loaddll:build_module Loaded L"C:\\windows\\system32\\hbd95-r.dll" at 000000094A140000: native
+00f8:trace:loaddll:build_module Loaded L"C:\\windows\\system32\\hbd95-c.dll" at 0000000791470000: native
+00f4:trace:loaddll:build_module Loaded L"C:\\windows\\system32\\hbd95-c.dll" at 0000000638550000: native
+00f8:trace:loaddll:build_module Loaded L"C:\\windows\\system32\\hbd95-r.dll" at 0000000AF0310000: native
+00f8:trace:loaddll:build_module Loaded L"C:\\windows\\system32\\hbd95-r.dll" at 0000000735BF0000: native
+00f4:trace:loaddll:build_module Loaded L"C:\\windows\\system32\\hbd95-c.dll" at 0000000373400000: native
+0100:trace:loaddll:build_module Loaded L"C:\\windows\\system32\\hbd95-c.dll" at 00000004B88B0000: native
+00fc:trace:loaddll:build_module Loaded L"C:\\windows\\system32\\hbd95-r.dll" at 0000000E62050000: native

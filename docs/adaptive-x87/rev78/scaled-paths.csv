@@ -1,0 +1,11 @@
+trace,word,instruction,distinct_translation_addresses
+1,4f01660f,"movi     v15.4s, #0x30, lsl #24",9
+1,4fc09042,"fmul     v2.2d, v2.2d, v0.d[0]",9
+1,4ee09908,"cmeq     v8.2d, v8.2d, #0",9
+1,4e691d0e,"bic      v14.16b, v8.16b, v9.16b",3
+1,6eb0a9ce,"umaxv    s14, v14.4s",12
+0,4f01660f,,0
+0,4fc09042,,0
+0,4ee09908,,0
+0,4e691d0e,,0
+0,6eb0a9ce,,0

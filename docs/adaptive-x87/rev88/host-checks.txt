@@ -1,0 +1,37 @@
+Selected output from the local research build (Revision 88)
+Base commit before local changes 7f425177f765a893d496b670466634d2b894b66b
+4f24de0b2f8732d9369fc5271ffae97b2f56cce8a7d60cddd65b1c91869bba54  candidate.dll
+
+Workspace tests
+120 passed, 0 failed, 0 ignored (including 4 new fploop unit tests)
+
+Native x86-64 and AArch64 worker under QEMU (hex-omen --verify-all)
+Native vs SPELL: 6785 cases, 0 mismatches
+Native vs CHARM: 6785 cases, 0 mismatches
+Native vs RUNE v2: 6785 cases, 0 mismatches
+Persistent boundaries: 7 cases, 0 mismatches
+RUNE v2 ISA extensions (BMI1/2, SSSE3, SSE4.1/4.2, AVX/AVX2/FMA3): 53382 cases, 0 mismatches (total mnemonics: 557)
+v2 TRACE off, DEADFLAGS and IBC false: 58585 cases, 0 mismatches, 32 contracts
+v2 TRACE off, DEADFLAGS and IBC true: 58585 cases, 0 mismatches, 32 contracts
+Total native comparisons with repetitions: 190914 cases, 0 mismatches
+AArch64 worker tests (hex-omen): 2 passed, 0 failed
+
+DLL verification
+PASS: 82 ARM64EC COFF objects (0xa641), no forbidden registers, 20 exports
+
+Wine bridge under QEMU (v2 and stage3a)
+PASS: v2 bridge (all 16 suites including x87 faults, NtContinue, NtContinueEx, APCs, 3072 callbacks, SMC, MT, C++ EH)
+PASS: stage3a bridge (all 7 suites)
+
+QEMU Wine differential replays (final Revision 88 DLL)
+PASS fploop cpu=max trace=1 lines=228 faults=20
+PASS fploop cpu=max trace=0 lines=228 faults=20
+PASS fploop cpu=cortex-a53 trace=1 lines=228 faults=20
+PASS fploop cpu=cortex-a53 trace=0 lines=228 faults=20
+PASS scaled trace=1 lines=8192 faults=384
+PASS scaled trace=0 lines=8192 faults=384
+PASS stream trace=1 lines=35640 faults=25656
+PASS stream trace=0 lines=35640 faults=25656
+PASS chains trace=1 lines=65536 faults=0
+PASS chains trace=0 lines=65536 faults=0
+PASS precision replays (focused, variants, arrays, status) x trace=0,1
