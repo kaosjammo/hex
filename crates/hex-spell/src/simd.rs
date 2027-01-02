@@ -34,7 +34,9 @@ impl Asm {
         } else {
             location(i, 1)?
         };
-        if matches!(m, Movaps | Movapd | Movdqa) && (src == EA || dst == EA) {
+        if matches!(m, Movaps | Movapd | Movdqa | Movntdq | Movntps | Movntpd | Movntdqa)
+            && (src == EA || dst == EA)
+        {
             self.bits(4, EA, 0, 4);
             self.zero(4);
             let aligned = self.branch(EQ);
@@ -43,10 +45,12 @@ impl Asm {
             self.patch(aligned);
         }
         match m {
-            Movaps | Movups | Movdqa | Movdqu | Lddqu | Movapd | Movupd | Movss | Movsd | Movd
-            | Movq | Movq2dq | Movlhps | Movhlps | Movlpd | Movhpd | Movlps | Movhps => {
+            Movaps | Movups | Movdqa | Movdqu | Lddqu | Movapd | Movupd | Movntdq | Movntps
+            | Movntpd | Movntdqa | Movss | Movsd | Movd | Movq | Movq2dq | Movlhps | Movhlps
+            | Movlpd | Movhpd | Movlps | Movhps => {
                 let w = match m {
-                    Movaps | Movups | Movdqa | Movdqu | Lddqu | Movapd | Movupd => 128,
+                    Movaps | Movups | Movdqa | Movdqu | Lddqu | Movapd | Movupd | Movntdq
+                    | Movntps | Movntpd | Movntdqa => 128,
                     Movd | Movss => 32,
                     _ => 64,
                 };

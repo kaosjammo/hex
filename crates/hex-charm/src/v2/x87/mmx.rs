@@ -193,6 +193,14 @@ enum Packed {
     Extract,
     Insert,
     Mask,
+    // SSSE3 MMX operations (all 16 MMX SSSE3 opcodes)
+    PshufbMmx,
+    PabsMmx(u32),
+    PhsubAddMmx,
+    PsignMmx(u32),
+    PmulhrswMmx,
+    PmaddubswMmx,
+    PalignrMmx,
 }
 
 fn packed(m: Mnemonic) -> Option<Packed> {
@@ -239,6 +247,20 @@ fn packed(m: Mnemonic) -> Option<Packed> {
         Pextrw => Extract,
         Pinsrw => Insert,
         Pmovmskb => Mask,
+        // SSSE3 MMX
+        Pshufb => PshufbMmx,
+        Pabsb => PabsMmx(0),
+        Pabsw => PabsMmx(1 << 22),
+        Pabsd => PabsMmx(2 << 22),
+        Phaddw => Binary(0x0e6fbdce), // addp v14.4h, v14.4h, v15.4h
+        Phaddd => Binary(0x0eafbdce), // addp v14.2s, v14.2s, v15.2s
+        Phaddsw | Phsubw | Phsubd | Phsubsw => PhsubAddMmx,
+        Psignb => PsignMmx(0),
+        Psignw => PsignMmx(1 << 22),
+        Psignd => PsignMmx(2 << 22),
+        Pmulhrsw => PmulhrswMmx,
+        Pmaddubsw => PmaddubswMmx,
+        Palignr => PalignrMmx,
         _ => return None,
     })
 }
@@ -334,6 +356,78 @@ fn arithmetic(a: &mut Asm, i: &I, ctx: EmitCtx, op: Packed) {
             a.imm(T1, indices);
             a.emit(0x9e6700ee); // fmov d14,x7
             a.emit(0x0e0e01ee); // tbl v14.8b,{v15.16b},v14.8b
+        }
+        PshufbMmx => {
+            // MMX PSHUFB uses bits [2:0] as 0..7 index and bit 7 to zero.
+            a.imm(T2, 0x8787_8787_8787_8787);
+            a.and(T1, T1, T2);
+            a.emit(0x9e67_00ef); // fmov d15, x7
+            a.emit(0x0e0f_01ce); // tbl v14.8b, {v14.16b}, v15.8b
+        }
+        PabsMmx(lane) => {
+            a.emit(0x0e20_b9ee | lane); // abs v14.{8b,4h,2s}, v15.{8b,4h,2s}
+        }
+        PhsubAddMmx => {
+            a.emit(0x6e18_05ee); // ins v14.d[1], v15.d[0] -> [dst, src]
+            if m == Phsubd {
+                a.emit(0x4e8e_19cf); // uzp1 v15.4s, v14.4s, v14.4s -> [a0, b0, ...]
+                a.emit(0x4e8e_59ce); // uzp2 v14.4s, v14.4s, v14.4s -> [a1, b1, ...]
+                a.emit(0x2eae_85ee); // sub v14.2s, v15.2s, v14.2s
+            } else {
+                a.emit(0x4e4e_19cf); // uzp1 v15.8h, v14.8h, v14.8h -> [a0, a2, b0, b2, ...]
+                a.emit(0x4e4e_59ce); // uzp2 v14.8h, v14.8h, v14.8h -> [a1, a3, b1, b3, ...]
+                if m == Phsubw {
+                    a.emit(0x2e6e_85ee); // sub v14.4h, v15.4h, v14.4h
+                } else {
+                    let insn = if m == Phaddsw { 0x0e6e_0dee } else { 0x0e6e_2dee }; // sqadd / sqsub .4h
+                    a.emit(0xd53b_442a); // mrs x10, fpsr
+                    a.emit(insn);
+                    a.emit(0xd51b_442a); // msr fpsr, x10
+                }
+            }
+        }
+        PsignMmx(lane) => {
+            // d15 = src (also still in T1/x7), d14 = dst.
+            // Two's complement negate-if-mask: (x ^ mask) - mask.
+            a.emit(0x0e2f_8def | lane); // cmtst d15, d15, d15 (src != 0)
+            a.emit(0x0e2f_1dce); // and d14, d14, d15 (zero where src == 0)
+            a.emit(0x9e67_00ef); // fmov d15, x7 (restore src)
+            a.emit(0x0e20_a9ef | lane); // cmlt d15, d15, #0 (src < 0)
+            a.emit(0x2e2f_1dce); // eor d14, d14, d15
+            a.emit(0x2e2f_85ce | lane); // sub d14, d14, d15
+        }
+        PmulhrswMmx => {
+            // Exact widening smull + add #0x4000 + shrn #15 (wraps (-32768)*(-32768) -> -32768).
+            a.emit(0x0e6f_c1ce); // smull v14.4s, v14.4h, v15.4h
+            a.imm(T2, 0x4000);
+            a.emit(0x4e04_0d2f); // dup v15.4s, w9 (#0x4000)
+            a.emit(0x4eaf_85ce); // add v14.4s, v14.4s, v15.4s
+            a.emit(0x0f11_85ce); // shrn v14.4h, v14.4s, #15
+        }
+        PmaddubswMmx => {
+            a.emit(0x2f08_a5ce); // uxtl v14.8h, v14.8b (unsigned dst)
+            a.emit(0x0f08_a5ef); // sxtl v15.8h, v15.8b (signed src)
+            a.emit(0x4e6f_9dce); // mul v14.8h, v14.8h, v15.8h
+            a.emit(0x4e4e_19cf); // uzp1 v15.8h, v14.8h, v14.8h -> [p0, p2, p4, p6, ...]
+            a.emit(0x4e4e_59ce); // uzp2 v14.8h, v14.8h, v14.8h -> [p1, p3, p5, p7, ...]
+            a.emit(0xd53b_442a); // mrs x10, fpsr
+            a.emit(0x0e6e_0dee); // sqadd v14.4h, v15.4h, v14.4h
+            a.emit(0xd51b_442a); // msr fpsr, x10
+        }
+        PalignrMmx => {
+            let imm = i.immediate8() as u32;
+            if imm == 0 {
+                a.emit(0x0eaf_1dee); // mov v14.8b, v15.8b
+            } else if imm < 8 {
+                a.emit(0x2e00_0000 | (14 << 16) | (imm << 11) | (15 << 5) | 14); // ext v14.8b, v15.8b, v14.8b, #imm
+            } else if imm == 8 {
+                // d14 unchanged
+            } else if imm < 16 {
+                a.emit(0x0f00_e40f); // movi v15.8b, #0
+                a.emit(0x2e00_0000 | (15 << 16) | ((imm - 8) << 11) | (14 << 5) | 14); // ext v14.8b, v14.8b, v15.8b, #(imm-8)
+            } else {
+                a.emit(0x0f00_e40e); // movi v14.8b, #0
+            }
         }
         Extract | Insert | Mask => unreachable!(),
     }

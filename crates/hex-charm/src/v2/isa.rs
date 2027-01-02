@@ -135,19 +135,12 @@ pub(crate) fn supports(i: &I, has_crypto: bool) -> bool {
                     || i.op1_kind() == OpKind::Memory)
                 && i.try_immediate(2).is_ok()
         }
-        // SSSE3 + SSE4.1 128-bit XMM ops (exclude MMX!)
-        Pshufb | Phsubw | Phsubd | Psignb | Psignw | Psignd => {
-            i.op_count() == 2
-                && i.op0_kind() == OpKind::Register
-                && i.op0_register().is_xmm()
-                && xmm_host(i.op0_register()).is_some()
-                && ((i.op1_kind() == OpKind::Register && i.op1_register().is_xmm())
-                    || i.op1_kind() == OpKind::Memory)
-        }
-        Pabsb | Pabsw | Pabsd | Phaddw | Phaddd | Pmovsxbw | Pmovsxbd | Pmovsxbq | Pmovsxwd
-        | Pmovsxwq | Pmovsxdq | Pmovzxbw | Pmovzxbd | Pmovzxbq | Pmovzxwd | Pmovzxwq | Pmovzxdq
-        | Pmulld | Pmaxsb | Pminsb | Pmaxsd | Pminsd | Pmaxuw | Pminuw | Pmaxud | Pminud
-        | Pcmpeqq | Pcmpgtq | Ptest => {
+        // SSSE3 + SSE4.1 128-bit XMM ops (MMX forms are routed via handles_mmx)
+        Pshufb | Phsubw | Phsubd | Phaddsw | Phsubsw | Psignb | Psignw | Psignd | Pmaddubsw
+        | Pmulhrsw | Packusdw | Pmuldq | Pabsb | Pabsw | Pabsd | Phaddw | Phaddd | Pmovsxbw
+        | Pmovsxbd | Pmovsxbq | Pmovsxwd | Pmovsxwq | Pmovsxdq | Pmovzxbw | Pmovzxbd | Pmovzxbq
+        | Pmovzxwd | Pmovzxwq | Pmovzxdq | Pmulld | Pmaxsb | Pminsb | Pmaxsd | Pminsd | Pmaxuw
+        | Pminuw | Pmaxud | Pminud | Pcmpeqq | Pcmpgtq | Ptest => {
             i.op_count() == 2
                 && i.op0_kind() == OpKind::Register
                 && i.op0_register().is_xmm()
@@ -166,7 +159,6 @@ pub(crate) fn supports(i: &I, has_crypto: bool) -> bool {
             i.op_count() == 3
                 && i.op0_kind() == OpKind::Register
                 && i.op0_register().is_xmm()
-                && xmm_host(i.op0_register()).is_some()
                 && ((i.op1_kind() == OpKind::Register && i.op1_register().is_xmm())
                     || i.op1_kind() == OpKind::Memory)
                 && i.try_immediate(2).is_ok()
@@ -175,7 +167,6 @@ pub(crate) fn supports(i: &I, has_crypto: bool) -> bool {
             i.op_count() == 2
                 && i.op0_kind() == OpKind::Register
                 && i.op0_register().is_xmm()
-                && xmm_host(i.op0_register()).is_some()
                 && ((i.op1_kind() == OpKind::Register && i.op1_register().is_xmm())
                     || i.op1_kind() == OpKind::Memory)
         }
@@ -205,7 +196,8 @@ pub(crate) fn supports(i: &I, has_crypto: bool) -> bool {
         }
         // AVX / AVX2 / FMA3
         Vzeroupper | Vzeroall => true,
-        Vmovdqa | Vmovdqu | Vmovaps | Vmovapd | Vmovups | Vmovupd | Vlddqu => {
+        Vmovdqa | Vmovdqu | Vmovaps | Vmovapd | Vmovups | Vmovupd | Vlddqu | Vmovntdq
+        | Vmovntps | Vmovntpd | Vmovntdqa => {
             i.op_count() == 2
                 && ((i.op0_kind() == OpKind::Register
                     && (i.op0_register().is_xmm() || i.op0_register().is_ymm()))
@@ -437,7 +429,6 @@ pub(crate) fn supports(i: &I, has_crypto: bool) -> bool {
             i.op_count() == 3
                 && i.op0_kind() == OpKind::Register
                 && i.op0_register().is_xmm()
-                && xmm_host(i.op0_register()).is_some()
                 && i.op1_kind() == OpKind::Register
                 && i.op1_register().is_xmm()
                 && ((i.op2_kind() == OpKind::Register && i.op2_register().is_xmm())
@@ -472,13 +463,15 @@ pub(super) fn emit_ext(
             emit_crypto(a, i, ctx)
         }
         Pcmpestri | Pcmpestrm | Pcmpistri | Pcmpistrm => emit_pcmpstr(a, i, ctx),
-        Pshufb | Pabsb | Pabsw | Pabsd | Palignr | Phaddw | Phaddd | Phsubw | Phsubd | Psignb
-        | Psignw | Psignd | Pmovsxbw | Pmovsxbd | Pmovsxbq | Pmovsxwd | Pmovsxwq | Pmovsxdq
-        | Pmovzxbw | Pmovzxbd | Pmovzxbq | Pmovzxwd | Pmovzxwq | Pmovzxdq | Pmulld | Pmaxsb
-        | Pminsb | Pmaxsd | Pminsd | Pmaxuw | Pminuw | Pmaxud | Pminud | Pcmpeqq | Pcmpgtq
-        | Pinsrb | Pinsrw | Pinsrd | Pinsrq | Pextrb | Pextrw | Pextrd | Pextrq | Ptest
-        | Pblendw | Blendps | Blendpd | Pblendvb | Blendvps | Blendvpd | Roundps | Roundpd
-        | Roundss | Roundsd => emit_sse4(a, i, mask, ctx),
+        Pshufb | Pabsb | Pabsw | Pabsd | Palignr | Phaddw | Phaddd | Phaddsw | Phsubw | Phsubd
+        | Phsubsw | Psignb | Psignw | Psignd | Pmaddubsw | Pmulhrsw | Packusdw | Pmuldq
+        | Pmovsxbw | Pmovsxbd | Pmovsxbq | Pmovsxwd | Pmovsxwq | Pmovsxdq | Pmovzxbw | Pmovzxbd
+        | Pmovzxbq | Pmovzxwd | Pmovzxwq | Pmovzxdq | Pmulld | Pmaxsb | Pminsb | Pmaxsd | Pminsd
+        | Pmaxuw | Pminuw | Pmaxud | Pminud | Pcmpeqq | Pcmpgtq | Pinsrb | Pinsrw | Pinsrd
+        | Pinsrq | Pextrb | Pextrw | Pextrd | Pextrq | Ptest | Pblendw | Blendps | Blendpd
+        | Pblendvb | Blendvps | Blendvpd | Roundps | Roundpd | Roundss | Roundsd => {
+            emit_sse4(a, i, mask, ctx)
+        }
         _ => {
             if super::avx_ext::supports(i, ctx.has_crypto) {
                 super::avx_ext::emit(a, i, mask, ctx, cold_traps)
@@ -1005,15 +998,21 @@ fn emit_sse4(a: &mut Asm, i: &I, mask: u32, ctx: EmitCtx) -> Outcome {
     match m {
         Pshufb => {
             // Mask control bytes with 0x8f so bit 7 zeroes (>=16) and bits [6:4] are ignored.
-            a.emit(0x4f04_e5e0 | 15); // movi v15.16b, #0x8f (clobbers v15, so only use when d != 15)
             if d == 15 {
-                // Reload d into v14 after masking s into v15: wait, s may be v14!
-                // Handle xmm14/15 safely by saving masked ctrl to v14 via temp GPR/stack? Simpler:
-                a.code.pop();
-                return Outcome::UNHANDLED;
+                // d_reg is spilled (xmm14/15), so v13 is live guest xmm13 and must not be clobbered before copying s.
+                if s != 14 {
+                    a.emit(0x4ea0_1c00 | (s << 16) | (s << 5) | 14);
+                }
+                a.vstur(13, 16, hex_state::lazy_flags::Q13_SPILL_OFF, 128);
+                a.emit(0x4f04_e5e0 | 13); // movi v13.16b, #0x8f
+                a.emit(0x4e20_1c00 | (13 << 16) | (14 << 5) | 14); // and v14.16b, v14, v13
+                a.emit(0x4e00_0000 | (14 << 16) | (15 << 5) | 15); // tbl v15.16b, {v15.16b}, v14.16b
+                a.vldur(13, 16, hex_state::lazy_flags::Q13_SPILL_OFF, 128);
+            } else {
+                a.emit(0x4f04_e5e0 | 15); // movi v15.16b, #0x8f
+                a.emit(0x4e20_1c00 | (15 << 16) | (s << 5) | 14); // and v14.16b, vs, v15
+                a.emit(0x4e00_0000 | (14 << 16) | (d << 5) | d); // tbl vd.16b, {vd.16b}, v14.16b
             }
-            a.emit(0x4e20_1c00 | (15 << 16) | (s << 5) | 14); // and v14.16b, vs, v15
-            a.emit(0x4e00_0000 | (14 << 16) | (d << 5) | d); // tbl vd.16b, {vd.16b}, v14.16b
         }
         Palignr => {
             let imm = i.immediate8() as u32;
@@ -1035,32 +1034,133 @@ fn emit_sse4(a: &mut Asm, i: &I, mask: u32, ctx: EmitCtx) -> Outcome {
         }
         Phaddw => a.emit(0x4e60_bc00 | (s << 16) | (d << 5) | d), // addp vd.8h, vd, vs
         Phaddd => a.emit(0x4ea0_bc00 | (s << 16) | (d << 5) | d), // addp vd.4s, vd, vs
-        Phsubw | Phsubd => {
+        Phaddsw | Phsubw | Phsubd | Phsubsw => {
+            let sz = if m == Phsubd { 2u32 } else { 1u32 };
+            let opc = match m {
+                Phaddsw => 0x4e60_0c00u32, // sqadd .8h
+                Phsubsw => 0x4e60_2c00,    // sqsub .8h
+                Phsubw => 0x6e60_8400,     // sub .8h
+                Phsubd => 0x6ea0_8400,     // sub .4s
+                _ => unreachable!(),
+            };
             if d == 15 {
-                return Outcome::UNHANDLED;
+                if s != 14 {
+                    a.emit(0x4ea0_1c00 | (s << 16) | (s << 5) | 14);
+                }
+                a.vstur(13, 16, hex_state::lazy_flags::Q13_SPILL_OFF, 128);
+                a.emit(0x4e00_1800 | (sz << 22) | (14 << 16) | (15 << 5) | 13); // uzp1 v13, v15, v14
+                a.emit(0x4e00_5800 | (sz << 22) | (14 << 16) | (15 << 5) | 14); // uzp2 v14, v15, v14
+                a.emit(opc | (14 << 16) | (13 << 5) | 15);
+                a.vldur(13, 16, hex_state::lazy_flags::Q13_SPILL_OFF, 128);
+            } else {
+                a.emit(0x4e00_1800 | (sz << 22) | (s << 16) | (d << 5) | 15); // uzp1 v15, vd, vs
+                a.emit(0x4e00_5800 | (sz << 22) | (s << 16) | (d << 5) | 14); // uzp2 v14, vd, vs
+                a.emit(opc | (14 << 16) | (15 << 5) | d);
             }
-            let sz = if m == Phsubw { 1u32 } else { 2u32 };
-            a.emit(0x4e00_1800 | (sz << 22) | (s << 16) | (d << 5) | 15); // uzp1 v15, vd, vs
-            a.emit(0x4e00_5800 | (sz << 22) | (s << 16) | (d << 5) | 14); // uzp2 v14, vd, vs
-            a.emit(0x6e20_8400 | (sz << 22) | (14 << 16) | (15 << 5) | d); // sub vd, v15, v14
         }
         Psignb | Psignw | Psignd => {
-            if d == 15 {
-                return Outcome::UNHANDLED;
-            }
             let sz = match m {
                 Psignb => 0u32,
                 Psignw => 1,
                 Psignd => 2,
                 _ => unreachable!(),
             };
-            // v15 = (s < 0) mask; v14 = (s != 0) mask
-            a.emit(0x4e20_a800 | (sz << 22) | (s << 5) | 15); // cmlt v15, vs, #0
-            a.emit(0x4e20_8c00 | (sz << 22) | (s << 16) | (s << 5) | 14); // cmtst v14, vs, vs
-            a.emit(0x4e20_1c00 | (14 << 16) | (d << 5) | d); // and vd, vd, v14 (zero where s==0)
-            a.emit(0x6e20_b800 | (sz << 22) | (d << 5) | 14); // neg v14, vd
-            a.emit(0x6e60_1c00 | (d << 16) | (14 << 5) | 15); // bsl v15, v14, vd
-            a.emit(0x4ea0_1c00 | (15 << 16) | (15 << 5) | d); // mov vd, v15
+            if d == 15 {
+                if s != 14 {
+                    a.emit(0x4ea0_1c00 | (s << 16) | (s << 5) | 14);
+                }
+                a.vstur(13, 16, hex_state::lazy_flags::Q13_SPILL_OFF, 128);
+                a.emit(0x4e20_a800 | (sz << 22) | (14 << 5) | 13); // cmlt v13, v14, #0
+                a.emit(0x4e20_8c00 | (sz << 22) | (14 << 16) | (14 << 5) | 14); // cmtst v14, v14, v14
+                a.emit(0x4e20_1c00 | (14 << 16) | (15 << 5) | 15); // and v15, v15, v14
+                a.emit(0x6e20_b800 | (sz << 22) | (15 << 5) | 14); // neg v14, v15
+                a.emit(0x6e60_1c00 | (15 << 16) | (14 << 5) | 13); // bsl v13, v14, v15
+                a.emit(0x4ea0_1c00 | (13 << 16) | (13 << 5) | 15); // mov v15, v13
+                a.vldur(13, 16, hex_state::lazy_flags::Q13_SPILL_OFF, 128);
+            } else {
+                // v15 = (s < 0) mask; v14 = (s != 0) mask
+                a.emit(0x4e20_a800 | (sz << 22) | (s << 5) | 15); // cmlt v15, vs, #0
+                a.emit(0x4e20_8c00 | (sz << 22) | (s << 16) | (s << 5) | 14); // cmtst v14, vs, vs
+                a.emit(0x4e20_1c00 | (14 << 16) | (d << 5) | d); // and vd, vd, v14 (zero where s==0)
+                a.emit(0x6e20_b800 | (sz << 22) | (d << 5) | 14); // neg v14, vd
+                a.emit(0x6e60_1c00 | (d << 16) | (14 << 5) | 15); // bsl v15, v14, vd
+                a.emit(0x4ea0_1c00 | (15 << 16) | (15 << 5) | d); // mov vd, v15
+            }
+        }
+        Pmaddubsw => {
+            // Unsigned byte d * signed byte s -> pairwise saturating i16 add.
+            // Copy d -> v15 and s -> v14 BEFORE spilling v12/v13 so xmm12/xmm13 never alias.
+            let d_num = vec_reg_num(d_reg);
+            if d != 15 {
+                a.emit(0x4ea0_1c00 | (d << 16) | (d << 5) | 15);
+            }
+            if s != 14 {
+                a.emit(0x4ea0_1c00 | (s << 16) | (s << 5) | 14);
+            }
+            let restore_v13 = d_num != 13;
+            if restore_v13 {
+                a.vstur(13, 16, hex_state::lazy_flags::Q13_SPILL_OFF, 128);
+            }
+            a.vstr_uimm(12, 17, off::xmm(12), 128);
+            a.emit(0x2f08_a400 | (15 << 5) | 13); // uxtl v13.8h, v15.8b
+            a.emit(0x0f08_a400 | (14 << 5) | 12); // sxtl v12.8h, v14.8b
+            a.emit(0x4e60_9c00 | (12 << 16) | (13 << 5) | 13); // mul v13.8h, v13, v12
+            a.emit(0x6f08_a400 | (15 << 5) | 15); // uxtl2 v15.8h, v15.16b
+            a.emit(0x4f08_a400 | (14 << 5) | 14); // sxtl2 v14.8h, v14.16b
+            a.emit(0x4e60_9c00 | (14 << 16) | (15 << 5) | 14); // mul v14.8h, v15, v14
+            a.emit(0x4e40_1800 | (14 << 16) | (13 << 5) | 12); // uzp1 v12.8h, v13, v14
+            a.emit(0x4e40_5800 | (14 << 16) | (13 << 5) | 13); // uzp2 v13.8h, v13, v14
+            a.emit(0x4e60_0c00 | (13 << 16) | (12 << 5) | 13); // sqadd v13.8h, v12, v13
+            if d_num == 12 {
+                a.vstr_uimm(13, 17, off::xmm(12), 128);
+            } else {
+                store_xmm_any(a, d_reg, 13);
+            }
+            a.vldr_uimm(12, 17, off::xmm(12), 128);
+            if restore_v13 {
+                a.vldur(13, 16, hex_state::lazy_flags::Q13_SPILL_OFF, 128);
+            }
+            return Outcome::keep();
+        }
+        Pmulhrsw => {
+            // Exact widening smull + add #0x4000 + shrn #15 (wraps (-32768)*(-32768) -> -32768).
+            let d_num = vec_reg_num(d_reg);
+            if d != 15 {
+                a.emit(0x4ea0_1c00 | (d << 16) | (d << 5) | 15);
+            }
+            if s != 14 {
+                a.emit(0x4ea0_1c00 | (s << 16) | (s << 5) | 14);
+            }
+            let restore_v13 = d_num != 13;
+            if restore_v13 {
+                a.vstur(13, 16, hex_state::lazy_flags::Q13_SPILL_OFF, 128);
+            }
+            a.emit(0x0e60_c000 | (14 << 16) | (15 << 5) | 13); // smull v13.4s, v15.4h, v14.4h
+            a.emit(0x4e60_c000 | (14 << 16) | (15 << 5) | 14); // smull2 v14.4s, v15.8h, v14.8h
+            a.imm(T0, 0x4000);
+            a.emit(0x4e04_0c00 | (T0 << 5) | 15); // dup v15.4s, #0x4000
+            a.emit(0x4ea0_8400 | (15 << 16) | (13 << 5) | 13); // add v13.4s, v13, v15
+            a.emit(0x4ea0_8400 | (15 << 16) | (14 << 5) | 14); // add v14.4s, v14, v15
+            a.emit(0x0f11_8400 | (13 << 5) | 13); // shrn v13.4h, v13.4s, #15
+            a.emit(0x4f11_8400 | (14 << 5) | 13); // shrn2 v13.8h, v14.4s, #15
+            store_xmm_any(a, d_reg, 13);
+            if restore_v13 {
+                a.vldur(13, 16, hex_state::lazy_flags::Q13_SPILL_OFF, 128);
+            }
+            return Outcome::keep();
+        }
+        Packusdw => {
+            // s is in {0..13, 14} (never 15), so v15 holds the narrowed result without touching s.
+            a.emit(0x2e61_2800 | (d << 5) | 15); // sqxtun v15.4h, d.4s
+            a.emit(0x6e61_2800 | (s << 5) | 15); // sqxtun2 v15.8h, s.4s
+            store_xmm_any(a, d_reg, 15);
+            return Outcome::keep();
+        }
+        Pmuldq => {
+            // s is never 15; uzp1 into v15/v14 then smull into d.
+            a.emit(0x4e80_1800 | (d << 16) | (d << 5) | 15); // uzp1 v15.4s, d, d
+            a.emit(0x4e80_1800 | (s << 16) | (s << 5) | 14); // uzp1 v14.4s, s, s
+            a.emit(0x0ea0_c000 | (14 << 16) | (15 << 5) | d); // smull d.2d, v15.2s, v14.2s
         }
         Pmulld => a.emit(0x4ea0_9c00 | (s << 16) | (d << 5) | d),
         Pmaxsb => a.emit(0x4e20_6400 | (s << 16) | (d << 5) | d),
@@ -1074,9 +1174,6 @@ fn emit_sse4(a: &mut Asm, i: &I, mask: u32, ctx: EmitCtx) -> Outcome {
         Pcmpeqq => a.emit(0x6ee0_8c00 | (s << 16) | (d << 5) | d),
         Pcmpgtq => a.emit(0x4ee0_3400 | (s << 16) | (d << 5) | d),
         Pblendvb | Blendvps | Blendvpd => {
-            if d == 15 {
-                return Outcome::UNHANDLED;
-            }
             // Control mask is implicit XMM0 (`v0`): replicate MSB of each lane via SSHR!
             let sshr_imm = match m {
                 Pblendvb => 0x09u32, // immh=0001, immb=001 (8-bit >> 7)
@@ -1084,14 +1181,22 @@ fn emit_sse4(a: &mut Asm, i: &I, mask: u32, ctx: EmitCtx) -> Outcome {
                 Blendvpd => 0x41u32, // immh=1000, immb=001 (64-bit >> 63)
                 _ => unreachable!(),
             };
-            a.emit(0x4f00_0400 | (sshr_imm << 16) | (0 << 5) | 15); // sshr v15, v0, #(bits-1)
-            a.emit(0x6e60_1c00 | (d << 16) | (s << 5) | 15); // bsl v15, vs, vd
-            a.emit(0x4ea0_1c00 | (15 << 16) | (15 << 5) | d);
+            if d == 15 {
+                if s != 14 {
+                    a.emit(0x4ea0_1c00 | (s << 16) | (s << 5) | 14);
+                }
+                a.vstur(13, 16, hex_state::lazy_flags::Q13_SPILL_OFF, 128);
+                a.emit(0x4f00_0400 | (sshr_imm << 16) | (0 << 5) | 13); // sshr v13, v0, #(bits-1)
+                a.emit(0x6e60_1c00 | (15 << 16) | (14 << 5) | 13); // bsl v13, v14, v15
+                a.emit(0x4ea0_1c00 | (13 << 16) | (13 << 5) | 15);
+                a.vldur(13, 16, hex_state::lazy_flags::Q13_SPILL_OFF, 128);
+            } else {
+                a.emit(0x4f00_0400 | (sshr_imm << 16) | (0 << 5) | 15); // sshr v15, v0, #(bits-1)
+                a.emit(0x6e60_1c00 | (d << 16) | (s << 5) | 15); // bsl v15, vs, vd
+                a.emit(0x4ea0_1c00 | (15 << 16) | (15 << 5) | d);
+            }
         }
         Pblendw | Blendps | Blendpd => {
-            if d == 15 {
-                return Outcome::UNHANDLED;
-            }
             let imm = i.immediate8();
             let (lo, hi) = match m {
                 Blendpd => (
@@ -1124,12 +1229,26 @@ fn emit_sse4(a: &mut Asm, i: &I, mask: u32, ctx: EmitCtx) -> Outcome {
                 }
                 _ => unreachable!(),
             };
-            a.imm(T0, lo);
-            a.emit(0x4e08_1c00 | (T0 << 5) | 15); // ins v15.d[0], x6
-            a.imm(T1, hi);
-            a.emit(0x4e18_1c00 | (T1 << 5) | 15); // ins v15.d[1], x7
-            a.emit(0x6e60_1c00 | (d << 16) | (s << 5) | 15); // bsl v15, vs, vd
-            a.emit(0x4ea0_1c00 | (15 << 16) | (15 << 5) | d);
+            if d == 15 {
+                if s != 14 {
+                    a.emit(0x4ea0_1c00 | (s << 16) | (s << 5) | 14);
+                }
+                a.vstur(13, 16, hex_state::lazy_flags::Q13_SPILL_OFF, 128);
+                a.imm(T0, lo);
+                a.emit(0x4e08_1c00 | (T0 << 5) | 13);
+                a.imm(T1, hi);
+                a.emit(0x4e18_1c00 | (T1 << 5) | 13);
+                a.emit(0x6e60_1c00 | (15 << 16) | (14 << 5) | 13); // bsl v13, v14, v15
+                a.emit(0x4ea0_1c00 | (13 << 16) | (13 << 5) | 15);
+                a.vldur(13, 16, hex_state::lazy_flags::Q13_SPILL_OFF, 128);
+            } else {
+                a.imm(T0, lo);
+                a.emit(0x4e08_1c00 | (T0 << 5) | 15); // ins v15.d[0], x6
+                a.imm(T1, hi);
+                a.emit(0x4e18_1c00 | (T1 << 5) | 15); // ins v15.d[1], x7
+                a.emit(0x6e60_1c00 | (d << 16) | (s << 5) | 15); // bsl v15, vs, vd
+                a.emit(0x4ea0_1c00 | (15 << 16) | (15 << 5) | d);
+            }
         }
         _ => return Outcome::UNHANDLED,
     }
@@ -1281,7 +1400,20 @@ fn emit_avx(
     if matches!(m, Vmovd | Vmovq) {
         let w = if m == Vmovd { 32 } else { 64 };
         match (i.op0_kind(), i.op1_kind()) {
-            (OpKind::Register, OpKind::Register) if i.op0_register().is_xmm() => {
+            (OpKind::Register, OpKind::Register)
+                if i.op0_register().is_xmm() && i.op1_register().is_xmm() =>
+            {
+                let d_num = vec_reg_num(i.op0_register());
+                let s = load_xmm_any(a, i, 1, 64, 14, ctx);
+                let d = if d_num < 14 { d_num as u32 } else { 14 };
+                a.emit(0x1e60_4000 | (s << 5) | d); // fmov dd, ds (zeros bits [127:64])
+                store_avx_lane(a, d_num, false, d);
+                zero_ymm_hi(a, d_num);
+                return Outcome::keep();
+            }
+            (OpKind::Register, OpKind::Register)
+                if i.op0_register().is_xmm() && i.op1_register().is_gpr() =>
+            {
                 let d_num = vec_reg_num(i.op0_register());
                 let d = if d_num < 14 { d_num as u32 } else { 14 };
                 let s = gpr(i.op1_register());
@@ -1299,7 +1431,9 @@ fn emit_avx(
                 zero_ymm_hi(a, d_num);
                 return Outcome::keep();
             }
-            (OpKind::Register, OpKind::Register) if i.op1_register().is_xmm() => {
+            (OpKind::Register, OpKind::Register)
+                if i.op0_register().is_gpr() && i.op1_register().is_xmm() =>
+            {
                 let s = load_xmm_any(a, i, 1, 128, 14, ctx);
                 let d = gpr(i.op0_register());
                 a.emit((if w == 32 { 0x1e26_0000 } else { 0x9e66_0000 }) | (s << 5) | d);
@@ -1317,7 +1451,17 @@ fn emit_avx(
 
     if matches!(
         m,
-        Vmovdqa | Vmovdqu | Vmovaps | Vmovapd | Vmovups | Vmovupd | Vlddqu
+        Vmovdqa
+            | Vmovdqu
+            | Vmovaps
+            | Vmovapd
+            | Vmovups
+            | Vmovupd
+            | Vlddqu
+            | Vmovntdq
+            | Vmovntps
+            | Vmovntpd
+            | Vmovntdqa
     ) {
         let is_256 = (i.op0_kind() == OpKind::Register && i.op0_register().is_ymm())
             || (i.op1_kind() == OpKind::Register && i.op1_register().is_ymm());
@@ -1412,9 +1556,13 @@ fn emit_avx(
         } else {
             let d_num = vec_reg_num(i.op0_register());
             let s1 = load_xmm_any(a, i, 1, 128, 15, ctx);
-            let s2 = load_xmm_any(a, i, 2, w, 14, ctx);
+            let mut s2 = load_xmm_any(a, i, 2, w, 14, ctx);
             let d = if d_num < 14 { d_num as u32 } else { 15 };
             if d != s1 {
+                if d == s2 {
+                    a.emit(0x4ea0_1c00 | (s2 << 16) | (s2 << 5) | 14);
+                    s2 = 14;
+                }
                 a.emit(0x4ea0_1c00 | (s1 << 16) | (s1 << 5) | d);
             }
             let lane_ins = if is_f64 { 0x6e08_0400 } else { 0x6e04_0400 };
@@ -1521,26 +1669,28 @@ fn emit_avx(
     if matches!(m, Vcvtdq2pd | Vcvtps2pd) {
         let is_256 = i.op0_register().is_ymm();
         let d_num = vec_reg_num(i.op0_register());
-        let s = load_xmm_any(a, i, 1, if is_256 { 128 } else { 64 }, 14, ctx);
-        let d_lo = if d_num < 14 && d_num as u32 != s { d_num as u32 } else { 15 };
+        let mut s = load_xmm_any(a, i, 1, if is_256 { 128 } else { 64 }, 14, ctx);
+        if is_256 && d_num < 14 && d_num as u32 == s {
+            a.emit(0x4ea0_1c00 | (s << 16) | (s << 5) | 14);
+            s = 14;
+        }
+        let d_lo = if d_num < 14 { d_num as u32 } else { 15 };
         if m == Vcvtdq2pd {
             a.emit(0x0f20_a400 | (s << 5) | d_lo); // sxtl d_lo.2d, s.2s
             a.emit(0x4e61_d800 | (d_lo << 5) | d_lo); // scvtf d_lo.2d, d_lo.2d
         } else {
             a.emit(0x0e61_7800 | (s << 5) | d_lo); // fcvtl d_lo.2d, s.2s
         }
+        store_avx_lane(a, d_num, false, d_lo);
         if is_256 {
-            let s_hi = if s == d_lo { 14 } else { s };
             if m == Vcvtdq2pd {
-                a.emit(0x4f20_a400 | (s_hi << 5) | 15); // sxtl2 v15.2d, s.4s
+                a.emit(0x4f20_a400 | (s << 5) | 15); // sxtl2 v15.2d, s.4s
                 a.emit(0x4e61_d800 | (15 << 5) | 15);
             } else {
-                a.emit(0x4e61_7800 | (s_hi << 5) | 15); // fcvtl2 v15.2d, s.4s
+                a.emit(0x4e61_7800 | (s << 5) | 15); // fcvtl2 v15.2d, s.4s
             }
-            store_avx_lane(a, d_num, false, d_lo);
             store_avx_lane(a, d_num, true, 15);
         } else {
-            store_avx_lane(a, d_num, false, d_lo);
             zero_ymm_hi(a, d_num);
         }
         return Outcome::keep();
@@ -1618,12 +1768,9 @@ fn emit_avx(
         let is_f64_dst = matches!(m, Vsqrtsd | Vcvtss2sd);
         let mem_w = if matches!(m, Vsqrtsd | Vcvtsd2ss) { 64 } else { 32 };
         let d_num = vec_reg_num(i.op0_register());
-        let s1 = load_xmm_any(a, i, 1, 128, 15, ctx);
+        // Compute scalar result from op2 into v14 FIRST (using v15 as temp if needed) so neither
+        // `d == s2` nor `d_num >= 14` (`d == 15`) can clobber s2 or s1's upper lanes.
         let s2 = load_xmm_any(a, i, 2, mem_w, 14, ctx);
-        let d = if d_num < 14 { d_num as u32 } else { 15 };
-        if d != s1 {
-            a.emit(0x4ea0_1c00 | (s1 << 16) | (s1 << 5) | d);
-        }
         clear_fpsr(a);
         let op = match m {
             Vsqrtss => 0x1e21_c000,
@@ -1642,6 +1789,11 @@ fn emit_avx(
             a.emit(op | (s2 << 5) | 14);
         }
         sync_fpsr_to_mxcsr(a);
+        let s1 = load_xmm_any(a, i, 1, 128, 15, ctx);
+        let d = if d_num < 14 { d_num as u32 } else { 15 };
+        if d != s1 {
+            a.emit(0x4ea0_1c00 | (s1 << 16) | (s1 << 5) | d);
+        }
         let lane_ins = if is_f64_dst { 0x6e08_0400 } else { 0x6e04_0400 };
         a.emit(lane_ins | (14 << 5) | d);
         store_avx_lane(a, d_num, false, d);
@@ -1712,8 +1864,15 @@ fn emit_avx(
         let d_num = vec_reg_num(i.op0_register());
         let ins = load_xmm_any(a, i, 2, 128, 14, ctx);
         let keep_lo = load_avx_lane(a, i, 1, !hi, 15, ctx);
-        store_avx_lane(a, d_num, !hi, keep_lo);
-        store_avx_lane(a, d_num, hi, ins);
+        // Always store the high lane (GuestState.ymm_hi) before the low lane (v0..v13)
+        // so `vinsert*128 ymm0, ymm1, xmm0, 1` never overwrites `ins` before saving it.
+        if hi {
+            store_avx_lane(a, d_num, true, ins);
+            store_avx_lane(a, d_num, false, keep_lo);
+        } else {
+            store_avx_lane(a, d_num, true, keep_lo);
+            store_avx_lane(a, d_num, false, ins);
+        }
         return Outcome::keep();
     }
 
@@ -1829,12 +1988,21 @@ fn emit_avx(
                 zero_ymm_hi(a, d_num);
                 break;
             }
-            let s1 = load_avx_lane(a, i, 1, hi, 15, ctx);
-            let s2 = load_avx_lane(a, i, 2, hi, 14, ctx);
+            let mut s1 = load_avx_lane(a, i, 1, hi, 15, ctx);
+            let mut s2 = load_avx_lane(a, i, 2, hi, 14, ctx);
             let need_borrow = (d_num < 14 && (d_num as u32 == s1 || d_num as u32 == s2))
                 || (hi || d_num >= 14);
             let restore_v13 = need_borrow && (hi || d_num != 13);
             let dst_v = if need_borrow {
+                // Move s1/s2 out of v13 BEFORE writing v13 so `s1/s2 == xmm13` never aliases dst_v.
+                if s1 != 15 {
+                    a.emit(0x4ea0_1c00 | (s1 << 16) | (s1 << 5) | 15);
+                    s1 = 15;
+                }
+                if s2 != 14 {
+                    a.emit(0x4ea0_1c00 | (s2 << 16) | (s2 << 5) | 14);
+                    s2 = 14;
+                }
                 if restore_v13 {
                     a.vstur(13, 16, hex_state::lazy_flags::Q13_SPILL_OFF, 128);
                 }
@@ -1884,11 +2052,7 @@ fn emit_avx(
         let d_num = vec_reg_num(i.op0_register());
         let s1 = load_xmm_any(a, i, 1, 128, 15, ctx);
         let s2 = load_xmm_any(a, i, 2, w, 14, ctx);
-        let d = if d_num < 14 { d_num as u32 } else { 15 };
-        // Preserve upper lanes of s1 in d, write scalar result to lane 0.
-        if d != s1 {
-            a.emit(0x4ea0_1c00 | (s1 << 16) | (s1 << 5) | d);
-        }
+        // Compute scalar result into v14 FIRST so `d == s2` never clobbers s2 before the op.
         clear_fpsr(a);
         if matches!(m, Vminss | Vmaxss | Vminsd | Vmaxsd) {
             let ty = u32::from(is_f64) << 22;
@@ -1906,6 +2070,11 @@ fn emit_avx(
             a.emit(opc | (s2 << 16) | (s1 << 5) | 14);
         }
         sync_fpsr_to_mxcsr(a);
+        let d = if d_num < 14 { d_num as u32 } else { 15 };
+        // Preserve upper lanes of s1 in d, write scalar result to lane 0.
+        if d != s1 {
+            a.emit(0x4ea0_1c00 | (s1 << 16) | (s1 << 5) | d);
+        }
         let lane_ins = if is_f64 { 0x6e08_0400 } else { 0x6e04_0400 };
         a.emit(lane_ins | (14 << 5) | d);
         store_avx_lane(a, d_num, false, d);
@@ -1962,11 +2131,24 @@ fn emit_avx(
         );
         let w = if is_f64 { 64 } else { 32 };
         let d_num = vec_reg_num(i.op0_register());
-        let Some(d0) = xmm_host(i.op0_register()) else {
-            return Outcome::UNHANDLED;
+        let mut s1 = load_xmm_any(a, i, 1, 128, 15, ctx);
+        let mut s2 = load_xmm_any(a, i, 2, w, 14, ctx);
+        let borrow_v13 = d_num >= 14;
+        let d0 = if borrow_v13 {
+            if s1 != 15 {
+                a.emit(0x4ea0_1c00 | (s1 << 16) | (s1 << 5) | 15);
+                s1 = 15;
+            }
+            if s2 != 14 {
+                a.emit(0x4ea0_1c00 | (s2 << 16) | (s2 << 5) | 14);
+                s2 = 14;
+            }
+            a.vstur(13, 16, hex_state::lazy_flags::Q13_SPILL_OFF, 128);
+            a.vldr_uimm(13, 17, off::xmm(d_num), 128);
+            13u32
+        } else {
+            d_num as u32
         };
-        let s1 = load_xmm_any(a, i, 1, 128, 15, ctx);
-        let s2 = load_xmm_any(a, i, 2, w, 14, ctx);
         let (ma, mb, mc) = match m {
             Vfmadd132ss | Vfmadd132sd | Vfmsub132ss | Vfmsub132sd | Vfnmadd132ss
             | Vfnmadd132sd | Vfnmsub132ss | Vfnmsub132sd => (d0, s2, s1),
@@ -1995,6 +2177,10 @@ fn emit_avx(
         sync_fpsr_to_mxcsr(a);
         let lane_ins = if is_f64 { 0x6e08_0400 } else { 0x6e04_0400 };
         a.emit(lane_ins | (14 << 5) | d0);
+        if borrow_v13 {
+            a.vstr_uimm(13, 17, off::xmm(d_num), 128);
+            a.vldur(13, 16, hex_state::lazy_flags::Q13_SPILL_OFF, 128);
+        }
         zero_ymm_hi(a, d_num);
         return Outcome::keep();
     }
@@ -2198,7 +2384,11 @@ fn emit_avx(
                     a.emit(0x4ea0_1c00 | (v_s1 << 16) | (v_s1 << 5) | 14);
                 }
                 // Borrow v13 via dedicated scratch slot [x16, #-0x10] (no memory faults possible below!).
-                a.vstur(13, 16, hex_state::lazy_flags::Q13_SPILL_OFF, 128);
+                // Skip restore when `!hi && d_num == 13` so vldur never overwrites the new xmm13 result.
+                let restore_v13 = hi || d_num != 13;
+                if restore_v13 {
+                    a.vstur(13, 16, hex_state::lazy_flags::Q13_SPILL_OFF, 128);
+                }
                 let v_d0 = load_avx_lane(a, i, 0, hi, 13, ctx);
                 if v_d0 != 13 {
                     a.emit(0x4ea0_1c00 | (v_d0 << 16) | (v_d0 << 5) | 13);
@@ -2215,7 +2405,9 @@ fn emit_avx(
                 }
                 a.emit(fma_op | (mb << 16) | (ma << 5) | mc);
                 store_avx_lane(a, d_num, hi, mc);
-                a.vldur(13, 16, hex_state::lazy_flags::Q13_SPILL_OFF, 128);
+                if restore_v13 {
+                    a.vldur(13, 16, hex_state::lazy_flags::Q13_SPILL_OFF, 128);
+                }
             }
         }
         sync_fpsr_to_mxcsr(a);
@@ -2253,23 +2445,30 @@ fn emit_avx(
         let d = if !hi && d_num < 14 { d_num as u32 } else { 15 };
         if matches!(m, Vminps | Vmaxps | Vminpd | Vmaxpd) {
             let ty = u32::from(matches!(m, Vminpd | Vmaxpd)) << 22;
-            let (cmp_rn, cmp_rm) = if matches!(m, Vminps | Vminpd) {
-                (s2, s1)
-            } else {
-                (s1, s2)
-            };
             let need_borrow = s1 == 15 || s2 == 14;
             let restore_v13 = need_borrow && (hi || d_num != 13);
-            let mask_v = if need_borrow {
+            let (eff_s1, eff_s2, mask_v) = if need_borrow {
+                // Move s1/s2 out of v13 BEFORE writing v13 so `s1/s2 == xmm13` never aliases mask_v.
+                if s1 != 15 {
+                    a.emit(0x4ea0_1c00 | (s1 << 16) | (s1 << 5) | 15);
+                }
+                if s2 != 14 {
+                    a.emit(0x4ea0_1c00 | (s2 << 16) | (s2 << 5) | 14);
+                }
                 if restore_v13 {
                     a.vstur(13, 16, hex_state::lazy_flags::Q13_SPILL_OFF, 128);
                 }
-                13
+                (15u32, 14u32, 13u32)
             } else {
-                15
+                (s1, s2, 15u32)
+            };
+            let (cmp_rn, cmp_rm) = if matches!(m, Vminps | Vminpd) {
+                (eff_s2, eff_s1)
+            } else {
+                (eff_s1, eff_s2)
             };
             a.emit(0x6ea0_e400 | ty | (cmp_rm << 16) | (cmp_rn << 5) | mask_v);
-            a.emit(0x6e60_1c00 | (s2 << 16) | (s1 << 5) | mask_v); // bsl mask_v, s1, s2
+            a.emit(0x6e60_1c00 | (eff_s2 << 16) | (eff_s1 << 5) | mask_v); // bsl mask_v, eff_s1, eff_s2
             store_avx_lane(a, d_num, hi, mask_v);
             if restore_v13 {
                 a.vldur(13, 16, hex_state::lazy_flags::Q13_SPILL_OFF, 128);
@@ -2277,26 +2476,28 @@ fn emit_avx(
             continue;
         }
         if m == Vpmuludq {
-            let restore_v13 = hi || d_num != 13;
-            if restore_v13 {
-                a.vstur(13, 16, hex_state::lazy_flags::Q13_SPILL_OFF, 128);
-            }
-            a.emit(0x4e80_1800 | (s1 << 16) | (s1 << 5) | 13);
+            // s1 is in {0..13, 15} (never 14) and s2 is in {0..13, 14} (never 15),
+            // so uzp1 into v15/v14 needs no v13 borrow and cannot alias xmm13.
+            a.emit(0x4e80_1800 | (s1 << 16) | (s1 << 5) | 15);
             a.emit(0x4e80_1800 | (s2 << 16) | (s2 << 5) | 14);
-            a.emit(0x2ea0_c000 | (14 << 16) | (13 << 5) | d);
+            a.emit(0x2ea0_c000 | (14 << 16) | (15 << 5) | d);
             store_avx_lane(a, d_num, hi, d);
-            if restore_v13 {
-                a.vldur(13, 16, hex_state::lazy_flags::Q13_SPILL_OFF, 128);
-            }
             continue;
         }
         if m == Vpmaddwd {
+            // Move s1 -> v15 and s2 -> v14 BEFORE touching v13 so `s1/s2 == xmm13` never aliases.
+            if s1 != 15 {
+                a.emit(0x4ea0_1c00 | (s1 << 16) | (s1 << 5) | 15);
+            }
+            if s2 != 14 {
+                a.emit(0x4ea0_1c00 | (s2 << 16) | (s2 << 5) | 14);
+            }
             let restore_v13 = hi || d_num != 13;
             if restore_v13 {
                 a.vstur(13, 16, hex_state::lazy_flags::Q13_SPILL_OFF, 128);
             }
-            a.emit(0x0e60_c000 | (s2 << 16) | (s1 << 5) | 13);
-            a.emit(0x4e60_c000 | (s2 << 16) | (s1 << 5) | 14);
+            a.emit(0x0e60_c000 | (14 << 16) | (15 << 5) | 13);
+            a.emit(0x4e60_c000 | (14 << 16) | (15 << 5) | 14);
             a.emit(0x4ea0_bc00 | (14 << 16) | (13 << 5) | d);
             store_avx_lane(a, d_num, hi, d);
             if restore_v13 {
@@ -2310,16 +2511,10 @@ fn emit_avx(
                 Vpacksswb => 0x0e21_4800,
                 _ => 0x0e61_4800,
             };
-            let restore_v13 = hi || d_num != 13;
-            if restore_v13 {
-                a.vstur(13, 16, hex_state::lazy_flags::Q13_SPILL_OFF, 128);
-            }
-            a.emit(narrow | (s1 << 5) | 13);
-            a.emit(narrow | 0x4000_0000 | (s2 << 5) | 13);
-            store_avx_lane(a, d_num, hi, 13);
-            if restore_v13 {
-                a.vldur(13, 16, hex_state::lazy_flags::Q13_SPILL_OFF, 128);
-            }
+            // s2 is in {0..13, 14} (never 15), so narrowing into v15 needs no v13 borrow.
+            a.emit(narrow | (s1 << 5) | 15);
+            a.emit(narrow | 0x4000_0000 | (s2 << 5) | 15);
+            store_avx_lane(a, d_num, hi, 15);
             continue;
         }
         if m == Vpsadbw {
@@ -2331,14 +2526,22 @@ fn emit_avx(
             continue;
         }
         if m == Vpshufb {
-            // Mask s2 with 0x8f into v14 (if s1==15, borrow v13 via [x16, #-0x10] after all loads).
+            // Mask s2 with 0x8f into v14 (if s1==15, copy s2 -> v14 before borrowing v13).
             if s1 == 15 {
-                a.vstur(13, 16, hex_state::lazy_flags::Q13_SPILL_OFF, 128);
+                if s2 != 14 {
+                    a.emit(0x4ea0_1c00 | (s2 << 16) | (s2 << 5) | 14);
+                }
+                let restore_v13 = hi || d_num != 13;
+                if restore_v13 {
+                    a.vstur(13, 16, hex_state::lazy_flags::Q13_SPILL_OFF, 128);
+                }
                 a.emit(0x4f04_e5e0 | 13); // movi v13.16b, #0x8f
-                a.emit(0x4e20_1c00 | (13 << 16) | (s2 << 5) | 14);
-                a.emit(0x4e00_0000 | (14 << 16) | (s1 << 5) | 15);
+                a.emit(0x4e20_1c00 | (13 << 16) | (14 << 5) | 14);
+                a.emit(0x4e00_0000 | (14 << 16) | (15 << 5) | 15);
                 store_avx_lane(a, d_num, hi, 15);
-                a.vldur(13, 16, hex_state::lazy_flags::Q13_SPILL_OFF, 128);
+                if restore_v13 {
+                    a.vldur(13, 16, hex_state::lazy_flags::Q13_SPILL_OFF, 128);
+                }
             } else {
                 a.emit(0x4f04_e5e0 | 15); // movi v15.16b, #0x8f
                 a.emit(0x4e20_1c00 | (15 << 16) | (s2 << 5) | 14);
@@ -2447,9 +2650,13 @@ fn emit_crypto(a: &mut Asm, i: &I, ctx: EmitCtx) -> Outcome {
     let m = i.mnemonic();
     let d_reg = i.op0_register();
     let d_num = vec_reg_num(d_reg);
-    let s = load_xmm_any(a, i, 1, 128, 14, ctx);
+    let mut s = load_xmm_any(a, i, 1, 128, 14, ctx);
     let borrow_v13 = d_num >= 14;
     let d = if borrow_v13 {
+        if s == 13 {
+            a.emit(0x4ea0_1c00 | (13 << 16) | (13 << 5) | 14);
+            s = 14;
+        }
         a.vstur(13, 16, hex_state::lazy_flags::Q13_SPILL_OFF, 128);
         if !matches!(m, Aesimc | Aeskeygenassist) {
             a.vldr_uimm(13, 17, off::xmm(d_num), 128);

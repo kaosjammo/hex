@@ -2155,6 +2155,295 @@ fn v2_isa_extensions(o: &mut Oracle) {
         zt.mem[244..276].fill(0);
         o.check(&zt, &[0xc4, 0xe2, 0x7d, 0x17, 0x86, 0xf4, 0x00, 0x00, 0x00]); // vptest ymm0, [rsi+244]
     }
+
+    realworld_p0_xmm_alias_ssse3_and_mmx(o, &base, &fp_case, &f64_case);
+}
+
+fn realworld_p0_xmm_alias_ssse3_and_mmx(
+    o: &mut Oracle,
+    base: &Case,
+    fp_case: &Case,
+    f64_case: &Case,
+) {
+    // Helper to encode VEX3 reg-reg instructions:
+    // pp: 0=none, 1=66, 2=F3, 3=F2; mm: 1=0F, 2=0F38, 3=0F3A.
+    let vex3 = |mm: u8, pp: u8, w: u8, l: u8, op: u8, dst: u8, vvvv: u8, rm: u8, imm: Option<u8>| {
+        let r_inv = if dst < 8 { 0x80 } else { 0 };
+        let b_inv = if rm < 8 { 0x20 } else { 0 };
+        let b1 = r_inv | 0x40 | b_inv | (mm & 0x1f);
+        let b2 = ((w & 1) << 7) | (((!vvvv) & 0xf) << 3) | ((l & 1) << 2) | (pp & 3);
+        let modrm = 0xc0 | ((dst & 7) << 3) | (rm & 7);
+        let mut out = vec![0xc4, b1, b2, op, modrm];
+        if let Some(im) = imm {
+            out.push(im);
+        }
+        out
+    };
+    let legacy_rr = |pfx: Option<u8>, map: &[u8], op: u8, dst: u8, rm: u8, imm: Option<u8>| {
+        let mut out = Vec::new();
+        if let Some(p) = pfx {
+            out.push(p);
+        }
+        let rex = 0x40 | (if dst >= 8 { 4 } else { 0 }) | (if rm >= 8 { 1 } else { 0 });
+        if rex != 0x40 {
+            out.push(rex);
+        }
+        out.extend_from_slice(map);
+        out.push(op);
+        out.push(0xc0 | ((dst & 7) << 3) | (rm & 7));
+        if let Some(im) = imm {
+            out.push(im);
+        }
+        out
+    };
+    let legacy_rm_rsi = |pfx: Option<u8>, map: &[u8], op: u8, dst: u8, imm: Option<u8>| {
+        let mut out = Vec::new();
+        if let Some(p) = pfx {
+            out.push(p);
+        }
+        if dst >= 8 {
+            out.push(0x44);
+        }
+        out.extend_from_slice(map);
+        out.push(op);
+        out.push(((dst & 7) << 3) | 6); // [rsi]
+        if let Some(im) = imm {
+            out.push(im);
+        }
+        out
+    };
+
+    // ---- Bug 2: xmm13/xmm14/xmm15 scratch-register clobber & aliasing coverage ----
+    let alias_triples: &[(u8, u8, u8)] = &[
+        (0, 13, 1),
+        (0, 1, 13),
+        (13, 13, 1),
+        (13, 1, 13),
+        (13, 13, 13),
+        (14, 13, 15),
+        (15, 14, 13),
+        (14, 15, 14),
+        (15, 15, 13),
+        (13, 15, 14),
+        (1, 0, 1), // dst == s2
+        (14, 0, 14),
+        (15, 13, 15),
+    ];
+    for &l in &[0u8, 1u8] {
+        for &(d, s1, s2) in alias_triples {
+            // Vpmaddwd, Vpackuswb, Vpacksswb, Vpackssdw, Vpmuludq
+            for &op in &[0xf5u8, 0x67, 0x63, 0x6b, 0xf4] {
+                o.check(base, &vex3(1, 1, 0, l, op, d, s1, s2, None));
+            }
+            // Vpshufb (including s1=15, s2=13, dst=13/14)
+            o.check(base, &vex3(2, 1, 0, l, 0x00, d, s1, s2, None));
+        }
+    }
+
+    // Prepare finite normal f32/f64 values across xmm0/1/13/14/15 and ymm_hi for FP aliasing tests.
+    let mut fp13 = fp_case.clone();
+    let mut f64_13 = f64_case.clone();
+    let vals_f32: [f32; 8] = [1.5, -2.25, 3.75, -0.5, 0.25, -4.0, 2.0, -1.25];
+    let vals_f64: [f64; 4] = [1.5, -2.25, 3.75, -0.5];
+    for (idx, &r) in [0usize, 1, 13, 14, 15].iter().enumerate() {
+        let lo0 = (vals_f32[idx % 8].to_bits() as u64)
+            | ((vals_f32[(idx + 1) % 8].to_bits() as u64) << 32);
+        let lo1 = (vals_f32[(idx + 2) % 8].to_bits() as u64)
+            | ((vals_f32[(idx + 3) % 8].to_bits() as u64) << 32);
+        let hi0 = (vals_f32[(idx + 4) % 8].to_bits() as u64)
+            | ((vals_f32[(idx + 5) % 8].to_bits() as u64) << 32);
+        let hi1 = (vals_f32[(idx + 6) % 8].to_bits() as u64)
+            | ((vals_f32[(idx + 7) % 8].to_bits() as u64) << 32);
+        fp13.state.xmm[r] = [lo0, lo1];
+        fp13.state.ymm_hi[r] = [hi0, hi1];
+        f64_13.state.xmm[r] = [
+            vals_f64[idx % 4].to_bits(),
+            vals_f64[(idx + 1) % 4].to_bits(),
+        ];
+        f64_13.state.ymm_hi[r] = [
+            vals_f64[(idx + 2) % 4].to_bits(),
+            vals_f64[(idx + 3) % 4].to_bits(),
+        ];
+    }
+    // Positive values for sqrt tests:
+    let mut fp_pos = fp13.clone();
+    let mut f64_pos = f64_13.clone();
+    for r in [0usize, 1, 13, 14, 15] {
+        fp_pos.state.xmm[r][0] &= 0x7fff_ffff_7fff_ffff;
+        fp_pos.state.xmm[r][1] &= 0x7fff_ffff_7fff_ffff;
+        f64_pos.state.xmm[r][0] &= 0x7fff_ffff_ffff_ffff;
+        f64_pos.state.xmm[r][1] &= 0x7fff_ffff_ffff_ffff;
+    }
+    for &l in &[0u8, 1u8] {
+        for &(d, s1, s2) in &[
+            (13u8, 14u8, 15u8),
+            (14, 13, 15),
+            (15, 13, 14),
+            (13, 13, 14),
+            (14, 15, 14),
+            (0, 13, 15),
+        ] {
+            // Vminps / Vmaxps / Vshufps / Vfmadd213ps
+            o.check(&fp13, &vex3(1, 0, 0, l, 0x5d, d, s1, s2, None));
+            o.check(&fp13, &vex3(1, 0, 0, l, 0x5f, d, s1, s2, None));
+            o.check(&fp13, &vex3(1, 0, 0, l, 0xc6, d, s1, s2, Some(0x93)));
+            o.check(&fp13, &vex3(2, 1, 0, l, 0xa8, d, s1, s2, None));
+            // Vminpd / Vmaxpd / Vshufpd / Vfmadd213pd
+            o.check(&f64_13, &vex3(1, 1, 0, l, 0x5d, d, s1, s2, None));
+            o.check(&f64_13, &vex3(1, 1, 0, l, 0x5f, d, s1, s2, None));
+            o.check(&f64_13, &vex3(1, 1, 0, l, 0xc6, d, s1, s2, Some(0x05)));
+            o.check(&f64_13, &vex3(2, 1, 1, l, 0xa8, d, s1, s2, None));
+        }
+    }
+    // Scalar VEX ops with dst==s2 and spilled xmm14/xmm15 (including scalar FMA3!)
+    for &(d, s1, s2) in &[(1u8, 0u8, 1u8), (13, 0, 13), (14, 13, 14), (15, 14, 15), (14, 15, 13)] {
+        // Vmovss / Vmovsd 3-op
+        o.check(&fp13, &vex3(1, 2, 0, 0, 0x10, d, s1, s2, None));
+        o.check(&f64_13, &vex3(1, 3, 0, 0, 0x10, d, s1, s2, None));
+        // Vaddss, Vsubss, Vminss, Vmaxss, Vfmadd213ss
+        for &op in &[0x58u8, 0x5c, 0x5d, 0x5f] {
+            o.check(&fp13, &vex3(1, 2, 0, 0, op, d, s1, s2, None));
+            o.check(&f64_13, &vex3(1, 3, 0, 0, op, d, s1, s2, None));
+        }
+        o.check(&fp13, &vex3(2, 1, 0, 0, 0xa9, d, s1, s2, None)); // vfmadd213ss
+        o.check(&f64_13, &vex3(2, 1, 1, 0, 0xa9, d, s1, s2, None)); // vfmadd213sd
+        // Vsqrtss / Vsqrtsd / Vcvtss2sd / Vcvtsd2ss
+        o.check(&fp_pos, &vex3(1, 2, 0, 0, 0x51, d, s1, s2, None));
+        o.check(&f64_pos, &vex3(1, 3, 0, 0, 0x51, d, s1, s2, None));
+        o.check(&fp13, &vex3(1, 2, 0, 0, 0x5a, d, s1, s2, None));
+        o.check(&f64_13, &vex3(1, 3, 0, 0, 0x5a, d, s1, s2, None));
+    }
+    // Vcvtdq2pd / Vcvtps2pd 256-bit with dst == src (including xmm13/xmm14)
+    for &r in &[0u8, 13, 14, 15] {
+        o.check(base, &vex3(1, 2, 0, 1, 0xe6, r, 0, r, None)); // vcvtdq2pd ymmR, xmmR
+        o.check(&fp13, &vex3(1, 0, 0, 1, 0x5a, r, 0, r, None)); // vcvtps2pd ymmR, xmmR
+    }
+    // Vinsertf128 / Vinserti128 with dst == s2 (imm=0 and imm=1)
+    for &imm in &[0u8, 1u8] {
+        for &(d, s1, s2) in &[(0u8, 1u8, 0u8), (13, 14, 13), (14, 13, 14), (15, 0, 15)] {
+            o.check(base, &vex3(3, 1, 0, 1, 0x18, d, s1, s2, Some(imm))); // vinsertf128
+            o.check(base, &vex3(3, 1, 0, 1, 0x38, d, s1, s2, Some(imm))); // vinserti128
+        }
+    }
+    // Vmovq xmm, xmm (both F3 0F 7E load-form and 66 0F D6 store-form)
+    for &(d, s) in &[(0u8, 1u8), (13, 14), (14, 15), (15, 0), (13, 13)] {
+        o.check(base, &vex3(1, 2, 0, 0, 0x7e, d, 0, s, None));
+        o.check(base, &vex3(1, 1, 0, 0, 0xd6, s, 0, d, None));
+    }
+    // Non-temporal aligned moves (Movntdq/ps/pd/dqa and Vmovntdq/ps/pd/dqa)
+    o.check(base, &[0x66, 0x0f, 0xe7, 0x07]); // movntdq [rdi], xmm0
+    o.check(base, &[0x0f, 0x2b, 0x0f]); // movntps [rdi], xmm1
+    o.check(base, &[0x66, 0x0f, 0x2b, 0x17]); // movntpd [rdi], xmm2
+    o.check(base, &[0x66, 0x0f, 0x38, 0x2a, 0x06]); // movntdqa xmm0, [rsi]
+    o.check(base, &[0xc5, 0xf9, 0xe7, 0x07]); // vmovntdq [rdi], xmm0
+    o.check(base, &[0xc5, 0xfd, 0xe7, 0x07]); // vmovntdq [rdi], ymm0
+    o.check(base, &[0xc5, 0xfc, 0x2b, 0x0f]); // vmovntps [rdi], ymm1
+    o.check(base, &[0xc5, 0xfd, 0x2b, 0x17]); // vmovntpd [rdi], ymm2
+    o.check(base, &[0xc4, 0xe2, 0x7d, 0x2a, 0x06]); // vmovntdqa ymm0, [rsi]
+
+    // ---- Bug 3a: Legacy 128-bit SSSE3 & SSE4.1 (including spilled xmm14/xmm15 dests!) ----
+    let mut edge = base.clone();
+    // Extreme signed/unsigned saturation inputs for pmaddubsw / pmulhrsw / psign / phaddsw / packusdw
+    edge.state.xmm[0] = [0xff_00_80_7f_ff_ff_01_80, 0x8000_7fff_8000_8000];
+    edge.state.xmm[1] = [0x80_7f_80_7f_7f_80_ff_00, 0x8000_8000_7fff_ffff];
+    edge.state.xmm[13] = [0x8000_0000_7fff_ffff, 0x0080_ff7f_8000_7fff];
+    edge.state.xmm[14] = [0x7f_80_00_ff_01_fe_80_7f, 0x8000_8000_0001_ffff];
+    edge.state.xmm[15] = [0x80_7f_ff_00_80_7f_7f_80, 0x8000_7fff_8000_0000];
+    edge.mem[512..528].copy_from_slice(&[
+        0x80, 0x7f, 0xff, 0x00, 0x80, 0x80, 0x7f, 0x7f, 0x00, 0x80, 0x00, 0x80, 0xff, 0x7f, 0x01,
+        0x00,
+    ]);
+    for &(d, s) in &[(0u8, 1u8), (13, 14), (14, 0), (14, 13), (14, 14), (15, 13), (15, 14)] {
+        // Pmaddubsw, Pmulhrsw, Phaddsw, Phsubsw, Packusdw, Pmuldq, Pshufb, Phsubw/d, Psignb/w/d
+        for &op in &[0x04u8, 0x0b, 0x03, 0x07, 0x2b, 0x28, 0x00, 0x05, 0x06, 0x08, 0x09, 0x0a] {
+            o.check(&edge, &legacy_rr(Some(0x66), &[0x0f, 0x38], op, d, s, None));
+        }
+        // Pblendvb / Blendvps / Blendvpd (uses xmm0 mask)
+        for &op in &[0x10u8, 0x14, 0x15] {
+            o.check(&edge, &legacy_rr(Some(0x66), &[0x0f, 0x38], op, d, s, None));
+        }
+        // Pblendw / Blendps / Blendpd
+        o.check(&edge, &legacy_rr(Some(0x66), &[0x0f, 0x3a], 0x0e, d, s, Some(0xa5)));
+        o.check(&edge, &legacy_rr(Some(0x66), &[0x0f, 0x3a], 0x0c, d, s, Some(0x0a)));
+        o.check(&edge, &legacy_rr(Some(0x66), &[0x0f, 0x3a], 0x0d, d, s, Some(0x02)));
+    }
+    // Memory forms including exact FFmpeg crasher `psignw xmm14, [rsi]` (`66 44 0f 38 09 36`)
+    for &d in &[0u8, 13, 14, 15] {
+        for &op in &[0x04u8, 0x0b, 0x03, 0x07, 0x2b, 0x28, 0x00, 0x05, 0x06, 0x08, 0x09, 0x0a, 0x10, 0x14, 0x15] {
+            o.check(&edge, &legacy_rm_rsi(Some(0x66), &[0x0f, 0x38], op, d, None));
+        }
+        o.check(&edge, &legacy_rm_rsi(Some(0x66), &[0x0f, 0x3a], 0x0e, d, Some(0x5a)));
+        o.check(&edge, &legacy_rm_rsi(Some(0x66), &[0x0f, 0x3a], 0x0c, d, Some(0x05)));
+        o.check(&edge, &legacy_rm_rsi(Some(0x66), &[0x0f, 0x3a], 0x0d, d, Some(0x01)));
+    }
+
+    // ---- Bug 3b: All 16 MMX SSSE3 opcodes (reg-reg, reg-mem, aliased, edge inputs) ----
+    let mut mmx_edge = base.clone();
+    // [rsi+0]: mm0 input (extreme u8/i8/i16/i32 lanes including -32768, 32767, 0xff, 0x80)
+    mmx_edge.mem[512..520].copy_from_slice(&[0x00, 0x80, 0xff, 0x7f, 0x80, 0xff, 0x01, 0x00]);
+    // [rsi+8]: mm1 input (includes pshufb indices >= 8 and >= 0x80, and -32768 for pmulhrsw)
+    mmx_edge.mem[520..528].copy_from_slice(&[0x00, 0x80, 0x0a, 0x87, 0x07, 0x0f, 0x80, 0x03]);
+    let run_mmx = |o: &mut Oracle, op: &[u8]| {
+        for &with_emms in &[false, true] {
+            let mut code = vec![
+                0x0f, 0x6f, 0x06, // movq mm0, [rsi]
+                0x0f, 0x6f, 0x4e, 0x08, // movq mm1, [rsi+8]
+            ];
+            code.extend_from_slice(op);
+            code.extend_from_slice(&[0x0f, 0x7f, 0x07]); // movq [rdi], mm0
+            if with_emms {
+                code.extend_from_slice(&[0x0f, 0x77]); // emms
+            }
+            o.total += 1;
+            let (mut want, mem) = native::capture(&code, mmx_edge.state.clone(), mmx_edge.mem, true);
+            want.exit_kind = ExitKind::Continue as u32;
+            let (mut got, actual) = o.request(&mmx_edge, &code);
+            ignore_empty(&mut got, &want);
+            if got != want || mem != actual {
+                o.failed += 1;
+                if o.failed <= 20 {
+                    eprintln!(
+                        "MMX SSSE3 case {} emms={with_emms} {op:02x?}: mm0 {:016x} -> {:016x}, tw {:04x} -> {:04x}, sw {:04x} -> {:04x}, mem_diff={:?}",
+                        o.total,
+                        want.x87_st[0],
+                        got.x87_st[0],
+                        want.fpu_tw,
+                        got.fpu_tw,
+                        want.fpu_sw,
+                        got.fpu_sw,
+                        (0..PAGE).find(|&k| mem[k] != actual[k]).map(|k| (k, mem[k], actual[k])),
+                    );
+                }
+            }
+        }
+    };
+    for &op in &[
+        0x00u8, // pshufb
+        0x01,   // phaddw
+        0x02,   // phaddd
+        0x03,   // phaddsw
+        0x04,   // pmaddubsw
+        0x05,   // phsubw
+        0x06,   // phsubd
+        0x07,   // phsubsw
+        0x08,   // psignb
+        0x09,   // psignw
+        0x0a,   // psignd
+        0x0b,   // pmulhrsw
+        0x1c,   // pabsb
+        0x1d,   // pabsw
+        0x1e,   // pabsd
+    ] {
+        run_mmx(o, &[0x0f, 0x38, op, 0xc1]); // op mm0, mm1
+        run_mmx(o, &[0x0f, 0x38, op, 0xc0]); // op mm0, mm0 (aliased)
+        run_mmx(o, &[0x0f, 0x38, op, 0x46, 0x08]); // op mm0, [rsi+8]
+    }
+    // Palignr mm0, mm1/[rsi+8], imm8 across boundary shift amounts
+    for &imm in &[0u8, 1, 3, 7, 8, 9, 15, 16, 17, 255] {
+        run_mmx(o, &[0x0f, 0x3a, 0x0f, 0xc1, imm]); // palignr mm0, mm1, imm
+        run_mmx(o, &[0x0f, 0x3a, 0x0f, 0xc0, imm]); // palignr mm0, mm0, imm
+        run_mmx(o, &[0x0f, 0x3a, 0x0f, 0x46, 0x08, imm]); // palignr mm0, [rsi+8], imm
+    }
 }
 
 // FNINIT leaves the physical contents of empty registers unspecified.
