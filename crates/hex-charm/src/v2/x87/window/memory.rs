@@ -164,6 +164,7 @@ pub(super) fn memory_window(
             base: 15,
             off: disp(2),
         },
+        64,
     );
     if addr != EA {
         a.mov(EA, addr)
@@ -245,6 +246,7 @@ pub(super) fn live_loop(
             base: 15,
             off: disp,
         },
+        64,
     );
     if addr != EA {
         a.mov(EA, addr);

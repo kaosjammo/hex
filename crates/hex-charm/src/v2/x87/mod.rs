@@ -1010,7 +1010,7 @@ pub(super) fn single(a: &mut Asm, i: &I, ctx: EmitCtx, op: u16) {
         if direct && !ordered && image::direct_word(a, ctx, addr, word) {
             return;
         }
-        let base = emit::addr_to_reg(a, addr);
+        let base = emit::addr_to_reg(a, addr, 64);
         if base != EA {
             a.mov(EA, base)
         }

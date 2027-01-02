@@ -67,7 +67,7 @@ pub(super) fn emit_conversion(a: &mut Asm, i: &I, ctx: EmitCtx, transition: bool
         let width = if wide { 128 } else { 64 };
         let mut addr = emit::mem_addr(a, i, width, ctx);
         if wide {
-            let base = emit::addr_to_reg(a, addr);
+            let base = emit::addr_to_reg(a, addr, width);
             a.mov(EA, base);
             a.bits(T0, EA, 0, 4);
             let aligned = a.cbz(T0, 32);

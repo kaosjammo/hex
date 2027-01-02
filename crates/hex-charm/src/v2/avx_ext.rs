@@ -2880,11 +2880,14 @@ fn emit_f16c(a: &mut Asm, i: &I, ctx: EmitCtx) -> Outcome {
     }
 }
 
-fn emit_adcx_adox(a: &mut Asm, i: &I, mask: u32, ctx: EmitCtx) -> Outcome {
+fn emit_adcx_adox(a: &mut Asm, i: &I, mask: u32, mut ctx: EmitCtx) -> Outcome {
     let w = if i.op0_register().is_gpr64() { 64 } else { 32 };
     let sf = u32::from(w == 64) << 31;
     let flag_bit: u32 = if i.mnemonic() == Adox { 11 } else { 0 };
     emit_flush_lazy(a);
+    ctx.ea = super::emit::EaCache::None;
+    ctx.ea_extra = [(10, None), (9, None)];
+    ctx.ea_extra_ok = false;
     let rhs = if i.op1_kind() == OpKind::Memory {
         let addr = mem_addr(a, i, w, ctx);
         emit_load(a, T1, addr, w, is_ordered_mem(i, ctx), ctx);

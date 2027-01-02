@@ -259,7 +259,20 @@ impl InsnMeta {
         let may_fault = is_stack
             || is_string
             || matches!(m, Div | Idiv)
-            || (m != Lea && has_mem_op)
+            || (has_mem_op
+                && !matches!(
+                    m,
+                    Lea | Nop
+                        | Fnop
+                        | Endbr64
+                        | Endbr32
+                        | Pause
+                        | Prefetcht0
+                        | Prefetcht1
+                        | Prefetcht2
+                        | Prefetchnta
+                        | Prefetchw
+                ))
             || crate::v2::x87_waits(m)
             || crate::v2::handles_mmx(i);
         let writes_mem = matches!(
@@ -547,6 +560,18 @@ impl LabelMap {
     }
 }
 
+pub(crate) struct RoSwitchTable {
+    pub anchor_idx: u16,
+    pub load_idx: u16,
+    pub jmp_idx: u16,
+    pub idx_reg: u8,
+    pub base_reg: u8,
+    pub dst_reg: u8,
+    pub sign_ext: bool,
+    pub targets: StackVec<u64, 32>,
+    pub exit_flags: u32,
+}
+
 #[derive(Default)]
 pub(crate) struct Trace {
     pub insns: Vec<I>,
@@ -586,6 +611,8 @@ pub(crate) struct Trace {
     pub has_aes: bool,
     /// True if any instruction has a RIP-relative memory operand.
     pub has_ip_rel_mem: bool,
+    /// Verified read-only relative jump-table switches (`cmp/and + lea base + mov/movsxd + add + jmp`).
+    pub ro_switches: Vec<RoSwitchTable>,
 }
 
 impl Trace {
@@ -631,6 +658,7 @@ impl Trace {
         self.has_xmm = false;
         self.has_aes = false;
         self.has_ip_rel_mem = false;
+        self.ro_switches.clear();
     }
     pub(crate) fn populate_meta(&mut self) {
         self.meta.clear();
@@ -1983,6 +2011,12 @@ impl Trace {
         };
         let mut ptr_bytes = [0u8; 8];
         let mut jmp_buf = [0u8; 15];
+        self.detect_ro_switches(&mut read, &mut is_readonly);
+        for sw in &self.ro_switches {
+            for &tgt in sw.targets.as_slice() {
+                push_unique(&mut targets, tgt);
+            }
+        }
         for (k, i) in self.insns.iter().enumerate() {
             if self.unsupported == Some(i.ip()) {
                 continue;
@@ -2142,6 +2176,290 @@ impl Trace {
                 self.peek_ranges.extend_from_slice(&seg_ranges[..seg_len]);
             }
         }
+        for sw in &mut self.ro_switches {
+            let mut flags = 0u32;
+            for &tgt in sw.targets.as_slice() {
+                let live = self
+                    .exit_live
+                    .iter()
+                    .find_map(|&(ip, m)| (ip == tgt).then_some(m))
+                    .unwrap_or(crate::liveness::ALL);
+                flags |= live;
+            }
+            sw.exit_flags = flags;
+        }
+    }
+
+    fn detect_ro_switches(
+        &mut self,
+        read: &mut impl FnMut(u64, &mut [u8]) -> usize,
+        is_readonly: &mut impl FnMut(u64) -> bool,
+    ) {
+        let n = self.insns.len();
+        if n < 4 {
+            return;
+        }
+        let mut raw_buf = [0u8; 32 * 4];
+        for j_idx in 2..n {
+            let jmp_i = &self.insns[j_idx];
+            if jmp_i.mnemonic() != Jmp
+                || jmp_i.op0_kind() != OpKind::Register
+                || !jmp_i.op0_register().is_gpr64()
+                || self.unsupported == Some(jmp_i.ip())
+                || self.leaf_entry_push[j_idx].is_some()
+                || self.inlined_ret[j_idx].is_some()
+            {
+                continue;
+            }
+            let dst_reg = jmp_i.op0_register().full_register().number() as u8;
+            let add_idx = j_idx - 1;
+            let load_idx = j_idx - 2;
+            if self.fall_idx[load_idx] != Some(add_idx)
+                || self.fall_idx[add_idx] != Some(j_idx)
+                || self.unsupported == Some(self.insns[add_idx].ip())
+                || self.unsupported == Some(self.insns[load_idx].ip())
+                || self.leaf_entry_push[add_idx].is_some()
+                || self.leaf_entry_push[load_idx].is_some()
+                || self.inlined_ret[add_idx].is_some()
+                || self.inlined_ret[load_idx].is_some()
+                || (0..n).any(|p| {
+                    self.target_idx[p] == Some(add_idx)
+                        || self.target_idx[p] == Some(j_idx)
+                        || (p != load_idx && self.fall_idx[p] == Some(add_idx))
+                        || (p != add_idx && self.fall_idx[p] == Some(j_idx))
+                })
+            {
+                continue;
+            }
+            let add_i = &self.insns[add_idx];
+            if add_i.mnemonic() != Add
+                || add_i.has_lock_prefix()
+                || add_i.op0_kind() != OpKind::Register
+                || add_i.op1_kind() != OpKind::Register
+                || !add_i.op0_register().is_gpr64()
+                || !add_i.op1_register().is_gpr64()
+                || add_i.op0_register().full_register().number() as u8 != dst_reg
+            {
+                continue;
+            }
+            let base_reg = add_i.op1_register().full_register().number() as u8;
+            if base_reg == dst_reg {
+                continue;
+            }
+            let load_i = &self.insns[load_idx];
+            if load_i.has_lock_prefix()
+                || load_i.segment_prefix() != iced_x86::Register::None
+                || load_i.op0_kind() != OpKind::Register
+                || load_i.op1_kind() != OpKind::Memory
+                || load_i.op0_register().full_register().number() as u8 != dst_reg
+                || load_i.memory_size().size() != 4
+                || load_i.memory_index_scale() != 4
+                || !load_i.memory_base().is_gpr64()
+                || !load_i.memory_index().is_gpr64()
+                || load_i.memory_base().full_register().number() as u8 != base_reg
+            {
+                continue;
+            }
+            let sign_ext = if load_i.mnemonic() == Movsxd && load_i.op0_register().is_gpr64() {
+                true
+            } else if load_i.mnemonic() == Mov && load_i.op0_register().is_gpr32() {
+                false
+            } else {
+                continue;
+            };
+            let idx_reg = load_i.memory_index().full_register().number() as u8;
+            if idx_reg == base_reg {
+                continue;
+            }
+
+            // Walk backward along strict single-predecessor fallthrough chain (up to 16 insns)
+            // to prove BOTH `base_const` (`lea base, [rip+disp]`) AND `0 <= idx < n_cases` (<= 32)!
+            let mut cur = load_idx;
+            let mut base_const: Option<(u64, usize)> = None;
+            let mut n_cases: Option<(usize, usize)> = None;
+            let mut tracked_idx = idx_reg;
+            let mut tracked_zext32 = false;
+            let mut steps = 0usize;
+            while cur > 0 && steps < 16 && (base_const.is_none() || n_cases.is_none()) {
+                let prev = cur - 1;
+                if self.fall_idx[prev] != Some(cur)
+                    || self.unsupported == Some(self.insns[prev].ip())
+                    || self.leaf_entry_push[prev].is_some()
+                    || self.inlined_ret[prev].is_some()
+                    || (0..n).any(|q| {
+                        self.target_idx[q] == Some(cur)
+                            || (q != prev && self.fall_idx[q] == Some(cur))
+                    })
+                {
+                    break;
+                }
+                let pi = &self.insns[prev];
+                let pm = pi.mnemonic();
+                let p_meta = self.meta[prev];
+                // 1. Check `lea base64, [rip + disp]`:
+                if base_const.is_none() {
+                    if pm == Lea
+                        && pi.op0_kind() == OpKind::Register
+                        && pi.op0_register().is_gpr64()
+                        && pi.op0_register().full_register().number() as u8 == base_reg
+                        && pi.is_ip_rel_memory_operand()
+                    {
+                        base_const = Some((pi.memory_displacement64(), prev));
+                    } else if (p_meta.gpr_write & (1u16 << base_reg)) != 0 {
+                        break;
+                    }
+                }
+                // 2. Check unsigned index bound (`and r, mask` or `cmp r, N; ja/jae default`):
+                if n_cases.is_none() {
+                    if pm == Cdqe && tracked_idx == hex_state::RAX as u8 {
+                        tracked_zext32 = true;
+                    } else if pm == Movsxd
+                        && pi.op0_kind() == OpKind::Register
+                        && pi.op0_register().is_gpr64()
+                        && pi.op0_register().full_register().number() as u8 == tracked_idx
+                        && pi.op1_kind() == OpKind::Register
+                        && pi.op1_register().is_gpr32()
+                    {
+                        tracked_idx = pi.op1_register().full_register().number() as u8;
+                        tracked_zext32 = true;
+                    } else if pm == Mov
+                        && pi.op0_kind() == OpKind::Register
+                        && pi.op0_register().is_gpr32()
+                        && pi.op0_register().full_register().number() as u8 == tracked_idx
+                        && pi.op1_kind() == OpKind::Register
+                        && pi.op1_register().is_gpr32()
+                    {
+                        tracked_idx = pi.op1_register().full_register().number() as u8;
+                        tracked_zext32 = true;
+                    } else if pm == And
+                        && pi.op0_kind() == OpKind::Register
+                        && (pi.op0_register().is_gpr32() || pi.op0_register().is_gpr64())
+                        && pi.op0_register().full_register().number() as u8 == tracked_idx
+                        && let Ok(mask) = pi.try_immediate(1)
+                        && (1..=31).contains(&mask)
+                        && (mask + 1).is_power_of_two()
+                    {
+                        n_cases = Some(((mask + 1) as usize, prev));
+                    } else if matches!(pm, Ja | Jae)
+                        && prev > 0
+                        && self.fall_idx[prev - 1] == Some(prev)
+                        && self.unsupported != Some(self.insns[prev - 1].ip())
+                        && self.leaf_entry_push[prev - 1].is_none()
+                        && self.inlined_ret[prev - 1].is_none()
+                        && !(0..n).any(|q| {
+                            self.target_idx[q] == Some(prev)
+                                || (q != prev - 1 && self.fall_idx[q] == Some(prev))
+                        })
+                    {
+                        let ci = &self.insns[prev - 1];
+                        if ci.mnemonic() == Cmp
+                            && ci.op0_kind() == OpKind::Register
+                            && ci.op0_register().full_register().number() as u8 == tracked_idx
+                            && let Ok(imm) = ci.try_immediate(1)
+                        {
+                            let ok_w = ci.op0_register().is_gpr64()
+                                || (ci.op0_register().is_gpr32() && tracked_zext32);
+                            let count = if pm == Ja {
+                                imm.checked_add(1)
+                            } else {
+                                Some(imm)
+                            };
+                            if ok_w
+                                && let Some(cnt) = count
+                                && (2..=32).contains(&cnt)
+                            {
+                                // Anchor at `cmp` (`prev - 1`) so no `alt_entry` can jump directly
+                                // onto `ja` (`prev`) with arbitrary flags and bypass the bound!
+                                n_cases = Some((cnt as usize, prev - 1));
+                            }
+                        }
+                    } else if (p_meta.gpr_write & (1u16 << tracked_idx)) != 0 {
+                        break;
+                    }
+                }
+                cur = prev;
+                steps += 1;
+            }
+            let (Some((base_va, base_pos)), Some((cnt, bound_pos))) = (base_const, n_cases) else {
+                continue;
+            };
+            let table_va = base_va.wrapping_add_signed(load_i.memory_displacement64() as i64);
+            let table_bytes = cnt * 4;
+            let Some(end_va) = table_va.checked_add(table_bytes as u64 - 1) else {
+                continue;
+            };
+            if table_va < 0x1000 {
+                continue;
+            }
+            // Verify EVERY 4 KiB page spanned by `[table_va, end_va]` is read-only!
+            let p0 = table_va & !0xfff;
+            let p1 = end_va & !0xfff;
+            let mut ro_ok = true;
+            let mut p = p0;
+            loop {
+                if !is_readonly(p) {
+                    ro_ok = false;
+                    break;
+                }
+                if p == p1 {
+                    break;
+                }
+                p = p.wrapping_add(0x1000);
+            }
+            if !ro_ok || read(table_va, &mut raw_buf[..table_bytes]) != table_bytes {
+                continue;
+            }
+            let mut sw_targets = StackVec::<u64, 32>::new();
+            let mut all_valid = true;
+            for c in 0..cnt {
+                let raw = u32::from_le_bytes([
+                    raw_buf[c * 4],
+                    raw_buf[c * 4 + 1],
+                    raw_buf[c * 4 + 2],
+                    raw_buf[c * 4 + 3],
+                ]);
+                let tgt = if sign_ext {
+                    base_va.wrapping_add_signed(raw as i32 as i64)
+                } else {
+                    base_va.wrapping_add(raw as u64)
+                };
+                if tgt < 0x1000 {
+                    all_valid = false;
+                    break;
+                }
+                sw_targets.push(tgt);
+            }
+            if !all_valid {
+                continue;
+            }
+            self.peek_ranges.push((table_va, table_bytes));
+            self.ro_switches.push(RoSwitchTable {
+                anchor_idx: bound_pos.min(base_pos) as u16,
+                load_idx: load_idx as u16,
+                jmp_idx: j_idx as u16,
+                idx_reg,
+                base_reg,
+                dst_reg,
+                sign_ext,
+                targets: sw_targets,
+                exit_flags: crate::liveness::ALL,
+            });
+        }
+    }
+
+    #[inline]
+    pub(crate) fn ro_switch_exit_flags(&self, jmp_idx: usize) -> Option<u32> {
+        self.ro_switches
+            .iter()
+            .find(|s| s.jmp_idx as usize == jmp_idx)
+            .map(|s| s.exit_flags)
+    }
+
+    #[inline]
+    pub(crate) fn ro_switch_at_load(&self, load_idx: usize) -> Option<&RoSwitchTable> {
+        self.ro_switches
+            .iter()
+            .find(|s| s.load_idx as usize == load_idx)
     }
 
     pub fn target(&self, i: &I) -> Option<usize> {

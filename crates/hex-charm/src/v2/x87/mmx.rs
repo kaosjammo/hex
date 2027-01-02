@@ -154,7 +154,7 @@ fn transfer(a: &mut Asm, i: &I, ctx: EmitCtx) {
         emit::emit_load(a, T1, addr.unwrap(), w, ordered, ctx);
     }
     if i.mnemonic() == Movntq {
-        let base = emit::addr_to_reg(a, addr.unwrap());
+        let base = emit::addr_to_reg(a, addr.unwrap(), w);
         if base != EA {
             a.mov(EA, base);
         }

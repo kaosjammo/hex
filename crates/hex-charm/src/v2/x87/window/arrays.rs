@@ -16,7 +16,7 @@ pub(in crate::v2) fn indexed(i: &I) -> bool {
 
 fn load(a: &mut Asm, i: &I, ctx: EmitCtx) {
     let addr = emit::mem_addr(a, i, 64, ctx);
-    let base = emit::addr_to_reg(a, addr);
+    let base = emit::addr_to_reg(a, addr, 64);
     if base != EA {
         a.mov(EA, base);
     }

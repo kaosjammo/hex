@@ -68,7 +68,7 @@ pub(super) fn direct_word(a: &mut Asm, ctx: EmitCtx, addr: emit::Addr, word: usi
     }
     a.ldr_uimm(T1, 17, word, 16);
     let aligned = a.tbz(base, 0);
-    let address = emit::addr_to_reg(a, addr);
+    let address = emit::addr_to_reg(a, addr, 64);
     if address != EA {
         a.mov(EA, address);
     }
@@ -137,7 +137,7 @@ pub(super) fn transfer(a: &mut Asm, i: &I, ctx: EmitCtx) {
     let env = if full { size - 80 } else { size };
     let stride = if env == 14 { 2 } else { 4 };
     let addr = emit::mem_addr(a, i, 64, ctx);
-    let base = emit::addr_to_reg(a, addr);
+    let base = emit::addr_to_reg(a, addr, 64);
     if base != EA {
         a.mov(EA, base)
     }
@@ -279,7 +279,7 @@ pub(super) fn fx(a: &mut Asm, i: &I, ctx: EmitCtx) {
         emit::emit_sync_fpsr_to_mxcsr(a);
     }
     let addr = emit::mem_addr(a, i, 64, ctx);
-    let base = emit::addr_to_reg(a, addr);
+    let base = emit::addr_to_reg(a, addr, 64);
     a.mov(EA, base);
     a.bits(T0, EA, 0, 4);
     let aligned = a.cbz(T0, 32);

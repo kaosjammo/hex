@@ -797,6 +797,7 @@ pub(in crate::v2) fn window(
                 base: 15,
                 off: disp(j),
             },
+            64,
         );
         if reg != EA {
             a.mov(EA, reg);
