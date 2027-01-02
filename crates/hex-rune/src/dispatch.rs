@@ -180,6 +180,13 @@ pub fn report() {
         stats.reclaimed_slabs,
         hex_curse::stats().reclaimed_blocks
     ));
+    if cfg.tiered {
+        let (t1, t2) = crate::tier::stats();
+        crate::runtime::log(format_args!(
+            "tiered=1 tier2_threshold={} tier1_compiled={t1} tier2_promoted={t2}",
+            cfg.tier2_threshold
+        ));
+    }
     let pic = hex_ward::pic_stats();
     if cfg.charm.indirect_pic || pic.sites_registered != 0 {
         crate::runtime::log(format_args!(
@@ -759,6 +766,21 @@ fn compile_v2_fast(
             charm_cfg.single_thread = st;
             charm_cfg.daz_active = effective_daz_active();
             charm_cfg.fp_exact = charm_cfg.daz_active || is_fp_exact_site(rip);
+            let is_tier1 = if cfg.tiered && !crate::tier::is_promoted(rip) {
+                if let Some(counter_addr) = crate::tier::alloc_counter(cfg.tier2_threshold) {
+                    charm_cfg.fast_tier1 = true;
+                    charm_cfg.trace_fusion = false;
+                    charm_cfg.max_trace_blocks = 1;
+                    charm_cfg.dead_flags = false;
+                    charm_cfg.indirect_pic = false;
+                    charm_cfg.tier1_counter = Some(counter_addr);
+                    true
+                } else {
+                    false
+                }
+            } else {
+                false
+            };
             let meta = hex_charm::v2::compile_trace_into_scratch(
                 scratch,
                 rip,
@@ -778,7 +800,7 @@ fn compile_v2_fast(
             } else {
                 meta.cold_offset
             };
-            if !st && !charm_cfg.fp_exact && !charm_cfg.daz_active && meta.xmm_remap == [0xff, 0xff] {
+            if !is_tier1 && !st && !charm_cfg.fp_exact && !charm_cfg.daz_active && meta.xmm_remap == [0xff, 0xff] {
                 crate::grimoire_v2::record_trace(
                     rip,
                     meta.guest_len,
@@ -1789,6 +1811,16 @@ unsafe extern "C" fn hex_rune_dispatch(raw: *mut GuestState, source: u64) -> ! {
                 }
                 if state.rip != entry_rip {
                     hex_ward::invalidate_range(state.rip, 1);
+                }
+                t.leave();
+            }
+            k if k == ExitKind::TierPromote as u32 => {
+                // Tier-1 entry countdown hit <= 0: mark promoted, revoke Tier-1 entry in WARD,
+                // and let the next dispatch iteration recompile at full Tier-2!
+                let hot_rip = state.rip;
+                crate::tier::mark_promoted(hot_rip);
+                if hot_rip != 0 {
+                    hex_ward::invalidate_range(hot_rip, 1);
                 }
                 t.leave();
             }

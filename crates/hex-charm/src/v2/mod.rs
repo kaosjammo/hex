@@ -11,6 +11,7 @@ use iced_x86::{Mnemonic::*, OpKind};
 mod avx_ext;
 mod emit;
 mod fploop;
+mod fpwiden;
 mod isa;
 mod loops;
 mod lower;
@@ -5567,7 +5568,8 @@ pub fn compile_trace_into_scratch(
         &mut is_ec,
         &mut is_compiled,
     );
-    if cfg.dead_flags
+    if !cfg.fast_tier1
+        && cfg.dead_flags
         && cfg.trace_fusion
         && (scratch.trace.has_flag_writer || scratch.trace.has_ro_call)
     {
@@ -5714,7 +5716,8 @@ pub fn compile_trace_into_scratch(
     let mut allow_cf_bridge = true;
     let live_scratch = &mut scratch.live_scratch;
     let live_buf = &mut scratch.live;
-    if cfg.dead_flags {
+    let has_live = cfg.dead_flags && !cfg.fast_tier1;
+    if has_live {
         liveness::analyse_v2_into(
             live_scratch,
             live_buf,
@@ -5731,7 +5734,6 @@ pub fn compile_trace_into_scratch(
             &mut is_unaligned,
         );
     }
-    let has_live = cfg.dead_flags;
     // Multi-entry canonical region publishing: expose safe internal block heads in WARD
     // so subsequent jumps/calls/IBCs into them reuse this compiled region instead of
     // recompiling duplicate copies (cuts compile time, L1i footprint, and split TAGE entries!).
@@ -5789,7 +5791,7 @@ pub fn compile_trace_into_scratch(
     // ARMv8-A proven address-dependency TSO elision (`LDR ->dob(addr) LDAPR`).
     let mut addr_dep_elided = liveness::SmallArr::<bool, 64>::filled(false, n_insns);
     let mut addr_dep_anchor = liveness::SmallArr::<bool, 64>::filled(false, n_insns);
-    if !no_tso && cfg.has_lrcpc && n_insns >= 2 {
+    if !cfg.fast_tier1 && !no_tso && cfg.has_lrcpc && n_insns >= 2 {
         for idx in (0..n_insns - 1).rev() {
             if t.unsupported == Some(t.insns[idx].ip()) {
                 continue;
@@ -5935,7 +5937,7 @@ pub fn compile_trace_into_scratch(
     if has_xmm_remap {
         publish_alt.fill(false);
     }
-    let (mut spec_fp_in_win, mut spec_fp_start, mut spec_fp_end) = if t.has_xmm {
+    let (mut spec_fp_in_win, mut spec_fp_start, mut spec_fp_end) = if !cfg.fast_tier1 && t.has_xmm {
         compute_spec_fp_windows(
             t,
             has_live.then_some(&*live_buf),
@@ -6030,6 +6032,7 @@ pub fn compile_trace_into_scratch(
     let mut pfl_phase1_traps = usize::MAX;
     let mut pfl_phase1_daz = usize::MAX;
     let mut allow_pf_gpr = true;
+    let mut tier1_promote_branch;
     let mut pending_alt_entries = StackVec::<(u64, usize), 8>::new();
     let out_zext = &mut scratch.out_zext;
     let out_nzcv = &mut scratch.out_nzcv;
@@ -6189,6 +6192,7 @@ pub fn compile_trace_into_scratch(
         };
         let mut scaled_loop: Option<(usize, scaled::Scaled)> = None;
         let mut fp_loop: Option<(usize, fploop::FpLoop)> = None;
+        let mut fp_widen: Option<(usize, fpwiden::FpWiden)> = None;
         if has_back_edge
             && cfg.single_thread
             && !cfg.fp_exact
@@ -6212,7 +6216,13 @@ pub fn compile_trace_into_scratch(
                 if t.insns[idx].mnemonic() == Add
                     && !spec_fp_in_win.get(idx).copied().unwrap_or(false)
                 {
-                    if let Some(lp) = scaled::recognise(t, idx, priv_ok) {
+                    if cfg.fp_widen
+                        && !cfg.daz_active
+                        && let Some(lp) = fpwiden::recognise(t, idx, priv_ok)
+                    {
+                        fp_widen = Some((idx, lp));
+                        break;
+                    } else if let Some(lp) = scaled::recognise(t, idx, priv_ok) {
                         scaled_loop = Some((idx, lp));
                         break;
                     } else if !cfg.daz_active
@@ -6232,7 +6242,8 @@ pub fn compile_trace_into_scratch(
             && strip_mine.is_none()
             && grid_loop.is_none()
             && scaled_loop.is_none()
-            && fp_loop.is_none();
+            && fp_loop.is_none()
+            && fp_widen.is_none();
         let loop_peel_len = if special_loop_none {
             if has_live { live_buf.loop_peel_len as usize } else { 0 }
         } else {
@@ -6435,6 +6446,13 @@ pub fn compile_trace_into_scratch(
         let mut pfl_saved_guest_ranges: usize = 0;
         let mut pfl_back_branches = StackVec::<usize, 4>::new();
         let mut pfl_back_sinks = StackVec::<(usize, hex_state::FlagRecipe), 4>::new();
+        tier1_promote_branch = cfg.tier1_counter.map(|counter_addr| {
+            a.imm(6, counter_addr);
+            a.ldr_uimm(7, 6, 0, 32);
+            a.sub_imm(7, 7, 1, false, 32, true);
+            a.str_uimm(7, 6, 0, 32);
+            a.branch(hex_spell::arm64::LE)
+        });
         let mut k = 0;
         while k < t.insns.len() {
         let i = &t.insns[k];
@@ -6636,7 +6654,20 @@ pub fn compile_trace_into_scratch(
             grid_start = Some(start);
             a.emit(0x9e6703ee); // fmov d14,xzr
         }
-        if let Some((sk, ref lp)) = scaled_loop
+        if let Some((wk, ref lp)) = fp_widen
+            && k == wk
+            && pfl_phase == 0
+        {
+            lp.emit(&mut a);
+            cur_nzcv = None;
+            ea_cache = emit::EaCache::None;
+            ea_extra = EA_EXTRA_EMPTY;
+            mem_cache.clear();
+            t0_mem = None;
+            prev_store = None;
+            zext = [0u8; 16];
+            aligned16_mask = 0;
+        } else if let Some((sk, ref lp)) = scaled_loop
             && k == sk
             && pfl_phase == 0
         {
@@ -10040,6 +10071,13 @@ pub fn compile_trace_into_scratch(
         }
     }
     let cold_offset = a.pos() * 4;
+    if let Some(at) = tier1_promote_branch {
+        a.patch(at);
+        emit::emit_const_anchor(&mut a, 6, guest_rip, cfg.img_anchor);
+        a.imm(7, ExitKind::TierPromote as u64);
+        a.imm(9, 0);
+        emit_exit_br(&mut a);
+    }
     for &(at, ip, er) in sunk_exits.as_slice() {
         a.patch(at);
         if er.op != FlagOp::None {

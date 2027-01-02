@@ -36,6 +36,16 @@ pub struct CharmConfig {
     /// True to force per-instruction exact NaN checking instead of `FPSR.IOC`-guarded
     /// speculative hardware FP (set automatically for any site that triggers `ExitKind::FpDeopt`).
     pub fp_exact: bool,
+    /// Opt-in general Scalar-FP -> NEON multi-lane loop widening (`HEX_FP_WIDEN=1`).
+    /// Strictly preserves IEEE-754 rounding order (no FMA contraction, no FP reassociation).
+    pub fp_widen: bool,
+    /// Tier-1 fast baseline compilation mode (`HEX_TIERED=1`): single-block zero-alloc decode,
+    /// skips multi-block trace analysis, liveness, speculative FP windows, and loop passes.
+    pub fast_tier1: bool,
+    /// Optional address of a 32-bit countdown counter for Tier-1 -> Tier-2 promotion.
+    /// When `Some(addr)`, emits an inline 5-instruction countdown at block entry that exits
+    /// with `ExitKind::TierPromote` once the counter reaches `<= 0`.
+    pub tier1_counter: Option<u64>,
     /// Host supports Armv8.3-A LRCPC (LDAPR/LDAPRB/LDAPRH).
     pub has_lrcpc: bool,
     /// Host supports Armv8.4-A LRCPC2 (LDAPUR/STLUR with ±256-byte signed offset).
@@ -76,6 +86,9 @@ impl Default for CharmConfig {
             single_thread: false,
             daz_active: true,
             fp_exact: true,
+            fp_widen: false,
+            fast_tier1: false,
+            tier1_counter: None,
             has_lrcpc: false,
             has_lrcpc2: false,
             has_lse: false,

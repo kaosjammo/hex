@@ -64,6 +64,9 @@ pub enum ExitKind {
     /// Speculative hardware FP raised `FPSR.IOC`; XMM state restored to `state.rip`,
     /// `exit_aux` holds the trace entry RIP to recompile in exact FP mode.
     FpDeopt = 10,
+    /// Tier-1 baseline entry countdown reached zero (`HEX_TIERED=1`); `state.rip` is
+    /// the entry RIP to invalidate and promote to Tier-2 optimizing compilation.
+    TierPromote = 11,
 }
 
 /// Architectural x86-64 thread state passed to every SPELL/CHARM/MAGIC block

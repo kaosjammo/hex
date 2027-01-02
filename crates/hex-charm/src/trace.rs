@@ -1460,6 +1460,78 @@ impl Trace {
         trace
     }
 
+    /// Zero-allocation single-block linear decoder for Tier-1 fast baseline and `!trace_fusion`.
+    /// Reads a contiguous 256-byte window once and avoids `LabelMap` / `Trace::default()` heap churn.
+    fn decode_fast_block_into(
+        &mut self,
+        probe: &mut Asm,
+        start_ip: u64,
+        cfg: CharmConfig,
+        mut read: impl FnMut(u64, &mut [u8]) -> usize,
+    ) {
+        self.clear();
+        let max_insns = cfg.max_trace_insns.min(512);
+        let mut blk_buf = [0u8; 256];
+        let mut blk_base = start_ip;
+        let mut blk_len = read(start_ip, &mut blk_buf);
+        if blk_len == 0 {
+            return;
+        }
+        let mut ip = start_ip;
+        self.blocks = 1;
+        for _ in 0..max_insns {
+            let mut off = ip.wrapping_sub(blk_base) as usize;
+            if ip < blk_base || blk_len.saturating_sub(off) < 15 {
+                let got = read(ip, &mut blk_buf);
+                if got == 0 {
+                    break;
+                }
+                blk_base = ip;
+                blk_len = got;
+                off = 0;
+            }
+            let avail = (blk_len - off).min(15);
+            if avail == 0 {
+                break;
+            }
+            let slice = &blk_buf[off..off + avail];
+            let i = Decoder::with_ip(64, slice, ip, DecoderOptions::NONE).decode();
+            self.has_flag_writer |= crate::liveness::writes(&i) != 0;
+            self.remember_x87(&i, slice);
+            self.insns.push(i);
+            let ends_block = if !i.is_invalid()
+                && !i.has_lock_prefix()
+                && (crate::v2::x87_handles(i.mnemonic()) || crate::v2::handles_mmx(&i))
+            {
+                false
+            } else if let Some(eb) = fast_preflight(&i, cfg.has_crypto) {
+                eb
+            } else {
+                probe.code.clear();
+                let Ok(end) = probe.lift(&i) else {
+                    self.unsupported = Some(ip);
+                    break;
+                };
+                self.written = probe.dirty;
+                end.is_some()
+            };
+            if ends_block {
+                break;
+            }
+            ip = i.next_ip();
+        }
+        let n = self.insns.len();
+        self.is_linear = true;
+        self.target_idx.resize(n, None);
+        self.fall_idx.resize(n, None);
+        for k in 0..n.saturating_sub(1) {
+            self.fall_idx[k] = Some(k + 1);
+        }
+        self.leaf_entry_push.resize(n, None);
+        self.inlined_ret.resize(n, None);
+        self.populate_meta();
+    }
+
     /// Reusable-buffer variant of `decode_region` (zero steady-state heap allocations!).
     pub fn decode_region_into(
         &mut self,
@@ -1471,7 +1543,11 @@ impl Trace {
         mut is_ec: impl FnMut(u64) -> bool,
         mut is_compiled: impl FnMut(u64) -> bool,
     ) {
-        if !cfg.trace_fusion || cfg.max_trace_blocks <= 1 {
+        if cfg.fast_tier1 || !cfg.trace_fusion {
+            self.decode_fast_block_into(probe, start_ip, cfg, read);
+            return;
+        }
+        if cfg.max_trace_blocks <= 1 {
             *self = Self::decode_inner(start_ip, cfg, true, read);
             return;
         }

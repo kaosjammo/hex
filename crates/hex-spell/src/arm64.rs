@@ -13,6 +13,7 @@ pub const LO: u32 = 3;
 pub const VS: u32 = 6;
 pub const HI: u32 = 8;
 pub const LT: u32 = 11;
+pub const LE: u32 = 13;
 pub const DMB: u32 = 0xd5033bbf;
 pub const DMB_LD: u32 = 0xd50339bf;
 pub const DMB_ST: u32 = 0xd5033abf;

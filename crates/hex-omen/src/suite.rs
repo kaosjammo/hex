@@ -160,12 +160,13 @@ impl Oracle {
 }
 const TIERS: [&str; 3] = ["SPELL", "CHARM", "RUNE v2"];
 pub fn verify() -> io::Result<()> {
+    let fp_widen_only = env::args().nth(1).as_deref() == Some("--fp-widen");
     let tiers = match env::args().nth(1).as_deref() {
         Some("--verify-all") => 0..=2,
-        Some("--v2") => 2..=2,
+        Some("--v2") | Some("--fp-widen") => 2..=2,
         Some("--charm") => 1..=1,
         _ => {
-            eprintln!("Usage: hex-omen --verify-all | --charm | --v2");
+            eprintln!("Usage: hex-omen --verify-all | --charm | --v2 | --fp-widen");
             std::process::exit(2)
         }
     };
@@ -201,6 +202,20 @@ pub fn verify() -> io::Result<()> {
         failed: 0,
         contracts: 0,
     };
+    if fp_widen_only {
+        oracle.tier = 11;
+        fp_widen_differential(&mut oracle);
+        println!(
+            "Scalar-FP -> NEON loop widening (strict IEEE-754): {} cases, {} mismatches ({} words)",
+            oracle.total, oracle.failed, oracle.words
+        );
+        drop(oracle.child.stdin.take());
+        assert!(oracle.child.wait()?.success());
+        if oracle.failed != 0 {
+            std::process::exit(1);
+        }
+        return Ok(());
+    }
     for tier in tiers {
         oracle.tier = tier;
         oracle.words = 0;
@@ -250,6 +265,18 @@ pub fn verify() -> io::Result<()> {
             adaptive_x87(&mut oracle);
             wide_division(&mut oracle);
             fploop_reductions(&mut oracle);
+            {
+                let saved_tier = oracle.tier;
+                let (nw, fw) = (oracle.total, oracle.failed);
+                oracle.tier = 11;
+                fp_widen_differential(&mut oracle);
+                oracle.tier = saved_tier;
+                println!(
+                    "Scalar-FP -> NEON loop widening (strict IEEE-754): {} cases, {} mismatches",
+                    oracle.total - nw,
+                    oracle.failed - fw
+                );
+            }
             println!(
                 "RUNE v2 ISA extensions (BMI1/2, SSSE3, SSE4.1/4.2, AVX/AVX2/FMA3): {} cases, {} mismatches (total mnemonics: {})",
                 oracle.total - n2,
@@ -3682,6 +3709,255 @@ fn fploop_reductions(o: &mut Oracle) {
             t.mem[base + 11 * 4..base + 12 * 4].copy_from_slice(&val.to_le_bytes());
             o.check(&t, &nbody_code);
         }
+    }
+}
+
+fn fp_widen_differential(o: &mut Oracle) {
+    // 1. General FP32 element-wise map: y[i] = sqrt(a[i]*a[i] + b[i]*b[i]) / c[i]
+    //    Tests non-multiple trip counts, subnormals, signed zero, NaN, sNaN, overflow,
+    //    underflow, overlapping pointers, upper-lane XMM preservation, and page-end safety.
+    let mut map32 = Vec::new();
+    map32.extend([0xf3, 0x0f, 0x10, 0x04, 0x83]); // movss xmm0, [rbx+rax*4]
+    map32.extend([0xf3, 0x0f, 0x59, 0xc0]); // mulss xmm0, xmm0
+    map32.extend([0xf3, 0x0f, 0x10, 0x0c, 0x81]); // movss xmm1, [rcx+rax*4]
+    map32.extend([0xf3, 0x0f, 0x59, 0xc9]); // mulss xmm1, xmm1
+    map32.extend([0xf3, 0x0f, 0x58, 0xc1]); // addss xmm0, xmm1
+    map32.extend([0xf3, 0x0f, 0x51, 0xc0]); // sqrtss xmm0, xmm0
+    map32.extend([0xf3, 0x0f, 0x5e, 0x04, 0x82]); // divss xmm0, [rdx+rax*4]
+    map32.extend([0xf3, 0x0f, 0x11, 0x04, 0x86]); // movss [rsi+rax*4], xmm0
+    map32.extend([0x48, 0x83, 0xc0, 0x01]); // add rax, 1
+    map32.extend([0x48, 0x39, 0xf8]); // cmp rax, rdi
+    map32.extend([0x0f, 0x85]);
+    map32.extend((-(map32.len() as i32) - 4).to_le_bytes());
+
+    let edge_f32s: &[u32] = &[
+        1.5f32.to_bits(),
+        0.0f32.to_bits(),
+        (-0.0f32).to_bits(),
+        1u32,                 // smallest positive subnormal
+        0x8000_0001u32,       // smallest negative subnormal
+        0x0040_0000u32,       // mid subnormal
+        f32::MAX.to_bits(),   // overflow to +Inf
+        f32::MIN_POSITIVE.to_bits(), // underflow to subnormal
+        0x7fc0_1234u32,       // +qNaN with payload
+        0xffc0_5678u32,       // -qNaN with payload
+        0x7f80_0001u32,       // sNaN
+        f32::INFINITY.to_bits(),
+        f32::NEG_INFINITY.to_bits(),
+    ];
+
+    // Trip counts (including non-multiples of 4) and overlapping pointer configs.
+    for &(n, dst_off, mx) in &[
+        (1usize, 768usize, 0x1f80u32),
+        (3, 768, 0x1f80),
+        (4, 768, 0x1f80),
+        (5, 768, 0x1f80),
+        (7, 768, 0x1f80),
+        (13, 768, 0x1f80),
+        (17, 768, 0x1f80),
+        (13, 256, 0x1f80),     // exact RMW (dst == a)
+        (13, 260, 0x1f80),     // overlapping forward (dst == a + 4)
+        (13, 252, 0x1f80),     // overlapping backward (dst == a - 4)
+        (13, 768, 0x7f80),     // round-toward-zero MXCSR (must skip widening)
+        (13, 768, 0x9f80),     // FTZ=1 MXCSR (must skip widening)
+    ] {
+        let mut t = Case::new();
+        t.state.mxcsr = mx;
+        t.state.gpr[RAX] = 0;
+        t.state.gpr[RDI] = n as u64;
+        t.state.gpr[RBX] = DATA + 256;
+        t.state.gpr[RCX] = DATA + 400;
+        t.state.gpr[RDX] = DATA + 544;
+        t.state.gpr[RSI] = DATA + dst_off as u64;
+        // Pre-populate upper lanes of XMMs with canaries to verify 128-bit preservation.
+        for r in 0..14 {
+            t.state.xmm[r] = [
+                0x3f80_0000_bf80_0000u64 ^ (r as u64 * 0x0101_0000_0000),
+                0xdead_beef_cafe_0000u64 | r as u64,
+            ];
+        }
+        for k in 0..n {
+            let a = (1.25f32 + k as f32 * 0.375).to_bits();
+            let b = (-0.75f32 + k as f32 * 0.25).to_bits();
+            let c = (2.0f32 + (k & 3) as f32 * 0.5).to_bits();
+            t.mem[256 + k * 4..260 + k * 4].copy_from_slice(&a.to_le_bytes());
+            t.mem[400 + k * 4..404 + k * 4].copy_from_slice(&b.to_le_bytes());
+            t.mem[544 + k * 4..548 + k * 4].copy_from_slice(&c.to_le_bytes());
+        }
+        o.check(&t, &map32);
+    }
+
+    // Special IEEE-754 edge values injected mid-array (slot 6, inside widened chunk!).
+    for &bits in edge_f32s {
+        let mut t = Case::new();
+        t.state.mxcsr = 0x1f80;
+        t.state.gpr[RAX] = 0;
+        t.state.gpr[RDI] = 14;
+        t.state.gpr[RBX] = DATA + 256;
+        t.state.gpr[RCX] = DATA + 400;
+        t.state.gpr[RDX] = DATA + 544;
+        t.state.gpr[RSI] = DATA + 768;
+        for k in 0..14usize {
+            let a = (1.0f32 + k as f32 * 0.25).to_bits();
+            let b = (0.5f32 + k as f32 * 0.125).to_bits();
+            let c = (1.5f32 + (k & 3) as f32 * 0.25).to_bits();
+            t.mem[256 + k * 4..260 + k * 4].copy_from_slice(&a.to_le_bytes());
+            t.mem[400 + k * 4..404 + k * 4].copy_from_slice(&b.to_le_bytes());
+            t.mem[544 + k * 4..548 + k * 4].copy_from_slice(&c.to_le_bytes());
+        }
+        t.mem[256 + 6 * 4..260 + 6 * 4].copy_from_slice(&bits.to_le_bytes());
+        t.mem[544 + 6 * 4..548 + 6 * 4].copy_from_slice(&bits.to_le_bytes()); // tests 0/0, Inf/Inf, NaN/NaN
+        o.check(&t, &map32);
+    }
+
+    // Hardware-enforced 4 KiB page-end boundary test: output array ends EXACTLY at DATA + 4096!
+    {
+        let n = 13usize;
+        let end_base = PAGE - n * 4;
+        let mut t = Case::new();
+        t.state.mxcsr = 0x1f80;
+        t.state.gpr[RAX] = 0;
+        t.state.gpr[RDI] = n as u64;
+        t.state.gpr[RBX] = DATA + 256;
+        t.state.gpr[RCX] = DATA + 400;
+        t.state.gpr[RDX] = DATA + 544;
+        t.state.gpr[RSI] = DATA + end_base as u64;
+        for k in 0..n {
+            t.mem[256 + k * 4..260 + k * 4].copy_from_slice(&(1.5f32 + k as f32).to_bits().to_le_bytes());
+            t.mem[400 + k * 4..404 + k * 4].copy_from_slice(&(0.5f32 + k as f32).to_bits().to_le_bytes());
+            t.mem[544 + k * 4..548 + k * 4].copy_from_slice(&(2.0f32).to_bits().to_le_bytes());
+        }
+        o.check(&t, &map32);
+    }
+
+    // 2. General FP64 3x-unrolled matmul inner loop (strict non-FMA, including FMA counterexample!):
+    //    (1 + 2^-27) * (1 - 2^-27) + (-1.0) MUST yield 0.0 (two roundings), NOT -2^-54 (FMA)!
+    let mut mm64 = Vec::new();
+    for d in [-16i8, -8i8, 0i8] {
+        mm64.extend([0xf2, 0x0f, 0x10, 0x4c, 0xc3, d as u8]); // movsd xmm1, [rbx+rax*8+d]
+        mm64.extend([0xf2, 0x0f, 0x59, 0xc8]); // mulsd xmm1, xmm0
+        mm64.extend([0xf2, 0x0f, 0x58, 0x4c, 0xc1, d as u8]); // addsd xmm1, [rcx+rax*8+d]
+        mm64.extend([0xf2, 0x0f, 0x11, 0x4c, 0xc1, d as u8]); // movsd [rcx+rax*8+d], xmm1
+    }
+    mm64.extend([0x48, 0x83, 0xc0, 0x03]); // add rax, 3
+    mm64.extend([0x48, 0x83, 0xf8, 18]); // cmp rax, 18
+    mm64.extend([0x0f, 0x85]);
+    mm64.extend((-(mm64.len() as i32) - 4).to_le_bytes());
+
+    for &(c_off, special_idx, special_val) in &[
+        (1024usize, None, 0u64),
+        (1024, Some(7), 0x7ff8_0000_0000_1234u64), // +qNaN mid-batch
+        (1024, Some(8), 0x7ff0_0000_0000_0001u64), // sNaN mid-batch
+        (1024, Some(9), 1u64),                     // min f64 subnormal
+        (1024, Some(10), 0x8000_0000_0000_0000u64), // -0.0
+        (256 + 16, None, 0),                       // overlapping alias (c == b + 16)
+    ] {
+        let mut t = Case::new();
+        t.state.mxcsr = 0x1f80;
+        t.state.gpr[RAX] = 0;
+        t.state.gpr[RBX] = DATA + 256 + 16; // disp -16 starts at DATA + 256
+        t.state.gpr[RCX] = DATA + c_off as u64 + 16;
+        // Exact FMA contraction witness: aik = 1 + 2^-27, b = 1 - 2^-27, c = -1.0
+        let aik = 1.0f64 + f64::from_bits(0x3e40_0000_0000_0000); // 1 + 2^-27
+        let b_wit = 1.0f64 - f64::from_bits(0x3e40_0000_0000_0000); // 1 - 2^-27
+        t.state.xmm[0] = [aik.to_bits(), 0x1122_3344_5566_7788u64];
+        t.state.xmm[1] = [0, 0xdead_beef_0000_0001u64];
+        for k in 0..18usize {
+            let bv = if k == 5 { b_wit.to_bits() } else { (0.5 + k as f64 * 0.125).to_bits() };
+            let cv = if k == 5 { (-1.0f64).to_bits() } else { (-0.25 + k as f64 * 0.0625).to_bits() };
+            t.mem[256 + k * 8..264 + k * 8].copy_from_slice(&bv.to_le_bytes());
+            if c_off == 1024 {
+                t.mem[c_off + k * 8..c_off + k * 8 + 8].copy_from_slice(&cv.to_le_bytes());
+            }
+        }
+        if let Some(si) = special_idx {
+            t.mem[256 + si * 8..264 + si * 8].copy_from_slice(&special_val.to_le_bytes());
+        }
+        o.check(&t, &mm64);
+    }
+
+    // 3. Strict non-reassociated FP64 ordered dot product: sum += a[i] * b[i]
+    //    Includes cancellation values where left-to-right order differs from tree reduction!
+    let mut dot64 = Vec::new();
+    dot64.extend([0xf2, 0x0f, 0x10, 0x0c, 0xc3]); // movsd xmm1, [rbx+rax*8]
+    dot64.extend([0xf2, 0x0f, 0x59, 0x0c, 0xc2]); // mulsd xmm1, [rdx+rax*8]
+    dot64.extend([0xf2, 0x0f, 0x58, 0xc1]); // addsd xmm0, xmm1
+    dot64.extend([0x48, 0x83, 0xc0, 0x01]); // add rax, 1
+    dot64.extend([0x48, 0x39, 0xc8]); // cmp rax, rcx
+    dot64.extend([0x0f, 0x85]);
+    dot64.extend((-(dot64.len() as i32) - 4).to_le_bytes());
+
+    for &(n, init_acc) in &[
+        (11usize, (-0.0f64).to_bits()),
+        (12, 1e16f64.to_bits()), // non-associative cancellation witness!
+        (12, 0x7ff8_0000_0000_abcd), // pre-loop NaN accumulator
+    ] {
+        let mut t = Case::new();
+        t.state.mxcsr = 0x1f80;
+        t.state.gpr[RAX] = 0;
+        t.state.gpr[RCX] = n as u64;
+        t.state.gpr[RBX] = DATA + 256;
+        t.state.gpr[RDX] = DATA + 512;
+        t.state.xmm[0] = [init_acc, 0xfeed_face_1234_5678u64];
+        t.state.xmm[1] = [0, 0x9988_7766_5544_3322u64];
+        let vals = [1e16f64, 1.0, -1e16, 1.0, 0.25, -0.25, 1e-16, 1e16, -1e16, 3.5, -0.0, 0.125];
+        for k in 0..n {
+            t.mem[256 + k * 8..264 + k * 8].copy_from_slice(&vals[k].to_bits().to_le_bytes());
+            t.mem[512 + k * 8..520 + k * 8].copy_from_slice(&1.0f64.to_bits().to_le_bytes());
+        }
+        o.check(&t, &dot64);
+    }
+
+    // 4. Full bench_fp32_scalar_nbody exact inner loop (4-wide NEON + strict ordered reduction)
+    let mut nbody_code = Vec::from([
+        0xf3, 0x41, 0x0f, 0x10, 0x3c, 0x03, 0xf3, 0x45, 0x0f, 0x10, 0x0c, 0x13, 0xf3, 0x45, 0x0f,
+        0x10, 0x04, 0x0b, 0xf3, 0x0f, 0x5c, 0xfc, 0x45, 0x0f, 0x14, 0xc1, 0x44, 0x0f, 0x5c, 0xc5,
+        0x45, 0x0f, 0x28, 0xc8, 0xf3, 0x45, 0x0f, 0x59, 0xc8, 0x44, 0x0f, 0x28, 0xd7, 0xf3, 0x44,
+        0x0f, 0x59, 0xd7, 0x45, 0x0f, 0x28, 0xd8, 0xf3, 0x45, 0x0f, 0x58, 0xd1, 0x45, 0x0f, 0xc6,
+        0xd8, 0x55, 0xf3, 0x45, 0x0f, 0x59, 0xdb, 0xf3, 0x45, 0x0f, 0x58, 0xda, 0xf3, 0x44, 0x0f,
+        0x58, 0xd8, 0x45, 0x0f, 0x57, 0xc9, 0xf3, 0x45, 0x0f, 0x51, 0xcb, 0xf3, 0x47, 0x0f, 0x10,
+        0x14, 0x03, 0xf3, 0x44, 0x0f, 0x59, 0xd1, 0xf3, 0x45, 0x0f, 0x59, 0xcb, 0xf3, 0x45, 0x0f,
+        0x5e, 0xd1, 0xf3, 0x41, 0x0f, 0x59, 0xfa, 0x45, 0x0f, 0xc6, 0xd2, 0x00, 0xf3, 0x0f, 0x58,
+        0xf7, 0x45, 0x0f, 0x59, 0xd0, 0x41, 0x0f, 0x58, 0xda, 0x49, 0x83, 0xc3, 0x04, 0x49, 0x81,
+        0xfb, 0x44, 0x00, 0x00, 0x00, // cmp r11, 68 (17 elements -> non-multiple of 4!)
+        0x0f, 0x85, 0x6e, 0xff, 0xff, 0xff,
+    ]);
+    let _ = &mut nbody_code;
+    for &(slot, val) in &[
+        (0usize, 1.5f32.to_bits()),
+        (9, 1u32),                  // subnormal px[9]
+        (10, 0x7fc0_1234u32),       // qNaN px[10]
+        (11, 0x7f80_0001u32),       // sNaN px[11]
+        (12, f32::INFINITY.to_bits()), // Inf px[12]
+    ] {
+        let mut t = Case::new();
+        t.state.mxcsr = 0x1f80;
+        t.state.gpr[R11] = 0;
+        t.state.gpr[RAX] = DATA + 256;
+        t.state.gpr[RCX] = DATA + 384;
+        t.state.gpr[RDX] = DATA + 512;
+        t.state.gpr[R8] = DATA + 640;
+        t.state.xmm[0] = [u64::from(0.25f32.to_bits()), 0];
+        t.state.xmm[1] = [u64::from(0.015625f32.to_bits()), 0];
+        t.state.xmm[3] = [0, 0];
+        t.state.xmm[4] = [u64::from(0.75f32.to_bits()), 0];
+        t.state.xmm[5] = [
+            u64::from(0.25f32.to_bits()) | (u64::from(0.5f32.to_bits()) << 32),
+            0,
+        ];
+        t.state.xmm[6] = [0, 0xdead_beef_1234_5678u64];
+        for k in 0..17usize {
+            let px = (1.5 + k as f32 * 0.125).to_bits();
+            let py = (-1.25 + k as f32 * 0.25).to_bits();
+            let pz = (0.5 + k as f32 * 0.0625).to_bits();
+            let m = (0.75 + (k & 3) as f32 * 0.125).to_bits();
+            t.mem[256 + k * 4..260 + k * 4].copy_from_slice(&px.to_le_bytes());
+            t.mem[384 + k * 4..388 + k * 4].copy_from_slice(&py.to_le_bytes());
+            t.mem[512 + k * 4..516 + k * 4].copy_from_slice(&pz.to_le_bytes());
+            t.mem[640 + k * 4..644 + k * 4].copy_from_slice(&m.to_le_bytes());
+        }
+        t.mem[256 + slot * 4..260 + slot * 4].copy_from_slice(&val.to_le_bytes());
+        o.check(&t, &nbody_code);
     }
 }
 

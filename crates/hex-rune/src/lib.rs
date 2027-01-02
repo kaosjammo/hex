@@ -21,6 +21,8 @@ mod grimoire_v2;
 #[cfg(any(test, target_arch = "arm64ec"))]
 mod jit_map;
 #[cfg(any(test, target_arch = "arm64ec"))]
+mod tier;
+#[cfg(any(test, target_arch = "arm64ec"))]
 mod tso_guard;
 #[cfg(target_arch = "arm64ec")]
 #[macro_use]

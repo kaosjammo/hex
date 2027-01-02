@@ -114,15 +114,18 @@ fn main() -> io::Result<()> {
                 std::collections::btree_map::Entry::Occupied(e) => e.into_mut(),
                 std::collections::btree_map::Entry::Vacant(e) => {
                     let code = if tier[0] >= 2 {
+                        let is_v2_opt = tier[0] == 2 || tier[0] == 11;
                         let cfg = hex_charm::CharmConfig {
                             dead_flags: tier[0] != 9,
-                            trace_fusion: tier[0] == 2,
-                            has_lrcpc: tier[0] == 2,
-                            has_lrcpc2: tier[0] == 2,
-                            has_lse2: tier[0] == 2,
-                            has_crc32: tier[0] == 2,
-                            has_crypto: tier[0] == 2,
-                            escape_tso: tier[0] == 2,
+                            trace_fusion: is_v2_opt,
+                            has_lrcpc: is_v2_opt,
+                            has_lrcpc2: is_v2_opt,
+                            has_lse2: is_v2_opt,
+                            has_crc32: is_v2_opt,
+                            has_crypto: is_v2_opt,
+                            escape_tso: is_v2_opt,
+                            single_thread: tier[0] == 11,
+                            fp_widen: tier[0] == 11,
                             daz_active,
                             fp_exact: fp_exact || daz_active,
                             ..Default::default()

@@ -19,6 +19,12 @@ pub struct Config {
     pub strict_fp_nan: bool,
     #[cfg_attr(not(target_arch = "arm64ec"), allow(dead_code))]
     pub crt_intrinsics: bool,
+    /// Opt-in Two-Tier JIT mode (`HEX_TIERED=1`): Tier-1 fast baseline compile + hot promotion to Tier-2.
+    #[cfg_attr(not(target_arch = "arm64ec"), allow(dead_code))]
+    pub tiered: bool,
+    /// Tier-1 -> Tier-2 visit promotion threshold (`HEX_TIER2_THRESHOLD=<N>`, default 128).
+    #[cfg_attr(not(target_arch = "arm64ec"), allow(dead_code))]
+    pub tier2_threshold: i32,
     pub host_arm64_features: crate::cpu::HostArm64Features,
     pub charm: hex_charm::CharmConfig,
     pub mb: usize,
@@ -45,6 +51,8 @@ impl Config {
             strict_tso: false,
             strict_fp_nan: false,
             crt_intrinsics: true,
+            tiered: false,
+            tier2_threshold: 128,
             host_arm64_features,
             charm: Default::default(),
             mb: 64,
@@ -189,6 +197,13 @@ pub fn init() {
                         cfg.charm.loop_align = align;
                     }
                 }
+                "HEX_TIER2_THRESHOLD" => {
+                    if let Ok(n) = String::from_utf16_lossy(val).parse::<i32>() {
+                        let clamped = n.clamp(1, 1_000_000);
+                        v2.tier2_threshold = clamped;
+                        cfg.tier2_threshold = clamped;
+                    }
+                }
                 _ if !flag && val != [48] => continue,
                 "HEX_CACHE" => {
                     v2.cache = flag;
@@ -203,6 +218,14 @@ pub fn init() {
                 "HEX_STRICT_NAN" => {
                     v2.strict_fp_nan = flag;
                     cfg.strict_fp_nan = flag;
+                }
+                "HEX_FP_WIDEN" => {
+                    v2.charm.fp_widen = flag;
+                    cfg.charm.fp_widen = flag;
+                }
+                "HEX_TIERED" => {
+                    v2.tiered = flag;
+                    cfg.tiered = flag;
                 }
                 "HEX_SINGLE_THREAD" => v2.single_thread = flag,
                 "HEX_CRT_INTRINSICS" => {
