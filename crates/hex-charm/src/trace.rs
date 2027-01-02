@@ -832,7 +832,7 @@ fn leaf_rsp_adjust(i: &I) -> Option<i64> {
 /// memory-writing when `allow_mem_write && !allow_sp`), straight-line with optional cold
 /// conditional side-exits, a tiny multi-RET alt epilogue, or a single forward-branch fast
 /// epilogue like `_Query_perf_frequency`, ending in plain `RET`.
-/// Returns `(insns, needs_push, wrote_mem, fast_taken_idx, thunk_range)`.
+/// Returns `(insns, rsp_deltas, needs_push, wrote_mem, fast_taken_idx, thunk_range)`.
 fn try_decode_leaf(
     callee_ip: u64,
     allow_mem_write: bool,
@@ -841,8 +841,9 @@ fn try_decode_leaf(
     probe: &mut Asm,
     read: &mut impl FnMut(u64, &mut [u8]) -> usize,
     is_readonly: &mut impl FnMut(u64) -> bool,
-) -> Option<(Vec<I>, bool, bool, Option<usize>, Option<(u64, usize)>)> {
+) -> Option<(Vec<I>, Vec<i64>, bool, bool, Option<usize>, Option<(u64, usize)>)> {
     let mut leaf = Vec::new();
+    let mut rsp_deltas = Vec::new();
     let mut ip = callee_ip;
     let mut bytes = [0u8; 15];
     let mut thunk_range: Option<(u64, usize)> = None;
@@ -892,18 +893,22 @@ fn try_decode_leaf(
             if i.is_invalid() || i.has_lock_prefix() {
                 return None;
             }
-            if fast_preflight(&i, has_crypto).is_none() {
+            let ends_block = if let Some(eb) = fast_preflight(&i, has_crypto) {
+                eb
+            } else {
                 probe.code.clear();
-                if probe.lift(&i).is_err() {
-                    return None;
+                match probe.lift(&i) {
+                    Ok(end) => end.is_some(),
+                    Err(_) => return None,
                 }
-            }
+            };
             if i.mnemonic() == Ret && i.op_count() == 0 {
                 if rsp_delta != 0 {
                     return None;
                 }
                 let main_ret_end = i.next_ip();
                 leaf.push(i);
+                rsp_deltas.push(rsp_delta);
                 // Multi-RET leaf epilogue (e.g. `cmp; jne L; mov [rdx+1], 0; mov rax, rdx; ret; L: ...; ret`):
                 // If an earlier Jcc jumped right after this RET to a tiny <=6-insn no-SP RET epilogue,
                 // include it so both return arms inline seamlessly with zero CALL/RET overhead!
@@ -938,19 +943,23 @@ fn try_decode_leaf(
                             if ei.is_invalid() || ei.has_lock_prefix() {
                                 break;
                             }
-                            if fast_preflight(&ei, has_crypto).is_none() {
+                            let ei_ends = if let Some(eb) = fast_preflight(&ei, has_crypto) {
+                                eb
+                            } else {
                                 probe.code.clear();
-                                if probe.lift(&ei).is_err() {
-                                    break;
+                                match probe.lift(&ei) {
+                                    Ok(end) => end.is_some(),
+                                    Err(_) => break,
                                 }
-                            }
+                            };
                             if ei.mnemonic() == Ret && ei.op_count() == 0 {
                                 epi.push(ei);
                                 epi_ok = true;
                                 break;
                             }
                             let ew = leaf_writes_memory(&ei);
-                            if leaf_touches_rsp(&ei)
+                            if ei_ends
+                                || leaf_touches_rsp(&ei)
                                 || (ew && (!allow_mem_write || ei.is_string_instruction()))
                                 || ei.flow_control() != iced_x86::FlowControl::Next
                             {
@@ -960,7 +969,7 @@ fn try_decode_leaf(
                                 epi_wrote_mem = true;
                                 has_may_fault_or_exit = true;
                             }
-                            if crate::liveness::may_fault(&ei) {
+                            if crate::liveness::may_fault(&ei) || crate::v2::may_deopt_in_leaf(&ei) {
                                 has_may_fault_or_exit = true;
                             }
                             epi.push(ei);
@@ -968,12 +977,15 @@ fn try_decode_leaf(
                         }
                         if epi_ok && leaf.len() + epi.len() <= 32 {
                             wrote_mem |= epi_wrote_mem;
+                            let epi_len = epi.len();
                             leaf.extend(epi);
+                            rsp_deltas.resize(rsp_deltas.len() + epi_len, 0);
                         }
                     }
                 }
                 return Some((
                     leaf,
+                    rsp_deltas,
                     has_may_fault_or_exit || wrote_mem,
                     wrote_mem,
                     fast_taken_idx,
@@ -984,6 +996,7 @@ fn try_decode_leaf(
                 if !allow_sp {
                     return None;
                 }
+                rsp_deltas.push(rsp_delta);
                 rsp_delta = rsp_delta.checked_add(d)?;
                 saw_rsp_change = true;
                 has_may_fault_or_exit = true;
@@ -998,6 +1011,7 @@ fn try_decode_leaf(
                 && i.op0_kind() == iced_x86::OpKind::Register
                 && i.op0_register() != iced_x86::Register::RSP
             {
+                rsp_deltas.push(rsp_delta);
                 rsp_delta = rsp_delta.checked_add(i.stack_pointer_increment() as i64)?;
                 saw_rsp_change = true;
                 has_may_fault_or_exit = true;
@@ -1105,22 +1119,28 @@ fn try_decode_leaf(
                         if fall_is_cold {
                             fast_taken_idx = Some(leaf.len());
                             leaf.push(i);
+                            rsp_deltas.push(rsp_delta);
                             ip = tgt;
                             continue;
                         }
                     }
                 }
                 leaf.push(i);
+                rsp_deltas.push(rsp_delta);
                 ip = i.next_ip();
                 continue;
             }
-            if i.flow_control() != iced_x86::FlowControl::Next {
+            // Reject any instruction that exits the JIT block (e.g. `xgetbv`, `cpuid`, `rdtsc`,
+            // `syscall`, `int`, `ud2`) — resuming after its exit would run the standalone callee's
+            // real `RET` with no caller return address on the stack when `needs_push == false`!
+            if ends_block || i.flow_control() != iced_x86::FlowControl::Next {
                 return None;
             }
-            if crate::liveness::may_fault(&i) {
+            if crate::liveness::may_fault(&i) || crate::v2::may_deopt_in_leaf(&i) {
                 has_may_fault_or_exit = true;
             }
             leaf.push(i);
+            rsp_deltas.push(rsp_delta);
             ip = i.next_ip();
         }
     }
@@ -1152,16 +1172,19 @@ fn is_tiny_loop_latch(
         if ins.is_invalid() || ins.has_lock_prefix() || ins.is_string_instruction() {
             return false;
         }
-        if fast_preflight(&ins, has_crypto).is_none() {
+        let ends_block = if let Some(eb) = fast_preflight(&ins, has_crypto) {
+            eb
+        } else {
             probe.code.clear();
-            if probe.lift(&ins).is_err() {
-                return false;
+            match probe.lift(&ins) {
+                Ok(end) => end.is_some(),
+                Err(_) => return false,
             }
-        }
+        };
         if conditional(&ins) || ins.is_jmp_short_or_near() {
             return labels.contains_key(&ins.near_branch_target());
         }
-        if ins.flow_control() != iced_x86::FlowControl::Next {
+        if ends_block || ins.flow_control() != iced_x86::FlowControl::Next {
             return false;
         }
     }
@@ -1195,12 +1218,15 @@ fn try_decode_pre_ec_wrapper(
         if i.is_invalid() || i.has_lock_prefix() {
             return None;
         }
-        if fast_preflight(&i, has_crypto).is_none() {
+        let ends_block = if let Some(eb) = fast_preflight(&i, has_crypto) {
+            eb
+        } else {
             probe.code.clear();
-            if probe.lift(&i).is_err() {
-                return None;
+            match probe.lift(&i) {
+                Ok(end) => end.is_some(),
+                Err(_) => return None,
             }
-        }
+        };
         if i.mnemonic() == Call
             && i.op0_kind() == iced_x86::OpKind::Memory
             && i.is_ip_rel_memory_operand()
@@ -1262,7 +1288,7 @@ fn try_decode_pre_ec_wrapper(
             }
             return None;
         }
-        if i.flow_control() != iced_x86::FlowControl::Next || i.is_string_instruction() {
+        if ends_block || i.flow_control() != iced_x86::FlowControl::Next || i.is_string_instruction() {
             return None;
         }
         if let Some(d) = leaf_rsp_adjust(&i) {
@@ -1297,12 +1323,15 @@ fn try_decode_pre_ec_wrapper(
         if i.is_invalid() || i.has_lock_prefix() {
             return None;
         }
-        if fast_preflight(&i, has_crypto).is_none() {
+        let ends_block = if let Some(eb) = fast_preflight(&i, has_crypto) {
+            eb
+        } else {
             probe.code.clear();
-            if probe.lift(&i).is_err() {
-                return None;
+            match probe.lift(&i) {
+                Ok(end) => end.is_some(),
+                Err(_) => return None,
             }
-        }
+        };
         if i.mnemonic() == Ret && i.op_count() == 0 {
             if rsp_delta != 0 {
                 return None;
@@ -1310,7 +1339,7 @@ fn try_decode_pre_ec_wrapper(
             seq.push(i);
             return Some(seq);
         }
-        if i.flow_control() != iced_x86::FlowControl::Next || i.is_string_instruction() {
+        if ends_block || i.flow_control() != iced_x86::FlowControl::Next || i.is_string_instruction() {
             return None;
         }
         if let Some(d) = leaf_rsp_adjust(&i) {
@@ -1650,7 +1679,7 @@ impl Trace {
                                     &mut is_readonly,
                                 )
                             })
-                            .filter(|(leaf, _, _, _, _)| {
+                            .filter(|(leaf, _, _, _, _, _)| {
                                 (inlined_count < 4 || leaf.len() <= 4)
                                     && trace.insns.len() + leaf.len() + 2 <= max_insns
                                     // Inline candidates do not retain their original ModR/M bytes.
@@ -1663,7 +1692,7 @@ impl Trace {
                         } else {
                             None
                         };
-                        if let Some((leaf, needs_push, wrote_mem, fast_taken, thunk_range)) =
+                        if let Some((leaf, rsp_deltas, needs_push, wrote_mem, fast_taken, thunk_range)) =
                             leaf_opt
                         {
                             inlined_count += 1;
@@ -1676,10 +1705,11 @@ impl Trace {
                             trace.blocks += usize::from(new_block);
                             let leaf_start = trace.insns.len();
                             trace.labels.insert_new(ip, leaf_start);
-                            let mut local_labels = [(0u64, 0u16); 32];
+                            let mut local_labels = [(0u64, 0u16, 0i64); 32];
                             let ll_len = leaf.len().min(local_labels.len());
                             for (li, lins) in leaf.iter().take(ll_len).enumerate() {
-                                local_labels[li] = (lins.ip(), (leaf_start + li) as u16);
+                                local_labels[li] =
+                                    (lins.ip(), (leaf_start + li) as u16, rsp_deltas[li]);
                             }
                             for (li, lins) in leaf.into_iter().enumerate() {
                                 let is_ret = lins.mnemonic() == Ret;
@@ -1688,10 +1718,11 @@ impl Trace {
                                     (leaf_start + li + 1) as u16
                                 } else if conditional(&lins) {
                                     let t_ip = lins.near_branch_target();
+                                    let br_rd = rsp_deltas[li];
                                     local_labels[..ll_len]
                                         .iter()
-                                        .find(|&&(rip, _)| rip == t_ip)
-                                        .map_or(u16::MAX, |&(_, idx)| idx)
+                                        .find(|&&(rip, _, rd)| rip == t_ip && rd == br_rd)
+                                        .map_or(u16::MAX, |&(_, idx, _)| idx)
                                 } else {
                                     u16::MAX
                                 };

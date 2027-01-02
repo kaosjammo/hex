@@ -4122,3 +4122,146 @@ fn v2_unified_v040_cross_branch_soundness_guards() {
         mov_words
     );
 }
+
+#[test]
+fn realworld_p0_leaf_inlining_and_sp_soundness() {
+    use crate::v2;
+
+    let cfg = CharmConfig {
+        dead_flags: true,
+        reg_pinning: true,
+        trace_fusion: true,
+        escape_tso: false,
+        strict_fp_nan: true,
+        ..Default::default()
+    };
+
+    // 1. Block-exiting leaves (`xgetbv`, `cpuid`, `rdtsc`) MUST NOT be inlined by `try_decode_leaf`:
+    //    `x264_cpu_xgetbv` (`0f 01 d0; 48 c1 e2 20; 48 09 d0; c3`) has `FlowControl::Next` and
+    //    `may_fault == false`, so inlining it omitted the caller's return-address push and crashed
+    //    when standalone post-`xgetbv` `ret` popped garbage from the caller's stack!
+    for (name, callee_bytes) in [
+        (
+            "xgetbv",
+            &[0x0f, 0x01, 0xd0, 0x48, 0xc1, 0xe2, 0x20, 0x48, 0x09, 0xd0, 0xc3][..],
+        ),
+        ("cpuid", &[0x0f, 0xa2, 0xc3][..]),
+        ("rdtsc", &[0x0f, 0x31, 0xc3][..]),
+    ] {
+        let mut img = [0u8; 0x80];
+        // 0x4000: xor ecx, ecx; call 0x4020; mov rdx, rax; ret
+        img[0..11].copy_from_slice(&[
+            0x31, 0xc9, // xor ecx, ecx
+            0xe8, 0x19, 0x00, 0x00, 0x00, // call +0x19 -> 0x4020
+            0x48, 0x89, 0xc2, // mov rdx, rax
+            0xc3, // ret
+        ]);
+        img[0x20..0x20 + callee_bytes.len()].copy_from_slice(callee_bytes);
+        let b = v2::compile_trace_dedup(
+            0x4000,
+            cfg,
+            true,
+            |ip, out| {
+                if ip >= 0x4000 && ip < 0x4080 {
+                    let off = (ip - 0x4000) as usize;
+                    let n = out.len().min(img.len() - off);
+                    out[..n].copy_from_slice(&img[off..off + n]);
+                    n
+                } else {
+                    0
+                }
+            },
+            |_| false,
+            |_| true,
+            |_| false,
+            |_| false,
+        );
+        assert!(
+            !b.insn_map.iter().any(|&(_, ip, _)| ip == 0x4020),
+            "leaf containing block-exiting `{name}` must NOT be inlined into caller trace"
+        );
+        assert!(
+            b.insn_map.iter().any(|&(_, ip, _)| ip == 0x4002),
+            "caller `call {name}` must remain a real CALL instruction"
+        );
+    }
+
+    // 2. Pure register-only FP leaf (`addsd xmm0, xmm1; mulsd xmm0, xmm2; ret`) can trigger
+    //    `ColdFpDeopt` under `strict_fp_nan`, so if inlined it MUST emit `leaf_entry_push`
+    //    (pushing `ret_ip` onto `[RSP]` via `str x6, [x15, #-8]!`, encoding `0xf81f_8de6`).
+    {
+        let mut img = [0u8; 0x80];
+        img[0..8].copy_from_slice(&[
+            0xe8, 0x1b, 0x00, 0x00, 0x00, // 0x4000: call 0x4020
+            0x48, 0x89, 0xc0, // 0x4005: mov rax, rax
+        ]);
+        img[8] = 0xc3; // 0x4008: ret
+        img[0x20..0x29].copy_from_slice(&[
+            0xf2, 0x0f, 0x58, 0xc1, // addsd xmm0, xmm1
+            0xf2, 0x0f, 0x59, 0xc2, // mulsd xmm0, xmm2
+            0xc3, // ret
+        ]);
+        let b = v2::compile_trace_dedup(
+            0x4000,
+            cfg,
+            true,
+            |ip, out| {
+                if ip >= 0x4000 && ip < 0x4080 {
+                    let off = (ip - 0x4000) as usize;
+                    let n = out.len().min(img.len() - off);
+                    out[..n].copy_from_slice(&img[off..off + n]);
+                    n
+                } else {
+                    0
+                }
+            },
+            |_| false,
+            |_| true,
+            |_| false,
+            |_| false,
+        );
+        if b.insn_map.iter().any(|&(_, ip, _)| ip == 0x4020) {
+            assert!(
+                b.code.contains(&0xf81f_8de6),
+                "inlined spec-FP leaf must push caller return address (`str x6, [x15, #-8]!`)"
+            );
+        }
+    }
+
+    // 3. `leaf_entry_push` modifies `x15` (`RSP -= 8`) and MUST invalidate any cached RSP-based
+    //    `EaCache` so a leaf load/store at the same `[rsp+disp]` cannot reuse the pre-push EA.
+    {
+        let mut img = [0u8; 0x80];
+        // 0x4000: mov eax, [rsp+0x1000] (caches EA = x15 + 0x1000); call 0x4020; ret
+        img[0..13].copy_from_slice(&[
+            0x8b, 0x84, 0x24, 0x00, 0x10, 0x00, 0x00, // mov eax, [rsp+0x1000]
+            0xe8, 0x14, 0x00, 0x00, 0x00, // call 0x4020
+            0xc3, // ret
+        ]);
+        // 0x4020: mov ecx, [rdi]; ret (needs_push = true -> decrements RSP by 8!)
+        img[0x20..0x23].copy_from_slice(&[0x8b, 0x0f, 0xc3]);
+        let b = v2::compile_trace_dedup(
+            0x4000,
+            cfg,
+            true,
+            |ip, out| {
+                if ip >= 0x4000 && ip < 0x4080 {
+                    let off = (ip - 0x4000) as usize;
+                    let n = out.len().min(img.len() - off);
+                    out[..n].copy_from_slice(&img[off..off + n]);
+                    n
+                } else {
+                    0
+                }
+            },
+            |_| false,
+            |_| true,
+            |_| false,
+            |_| false,
+        );
+        assert!(
+            b.insn_map.iter().any(|&(_, ip, _)| ip == 0x4020) && b.code.contains(&0xf81f_8de6),
+            "expected faulting leaf to inline with leaf_entry_push"
+        );
+    }
+}

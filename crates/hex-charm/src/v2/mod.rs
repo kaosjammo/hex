@@ -4887,6 +4887,14 @@ fn emit_spec_fp_restore(a: &mut Asm, save_mask: u16, xmm_remap: [u8; 2]) {
 
 /// Partition straight-line zero-`MRS-FPSR` pipelined `FCCMP`/`FCMEQ` speculative FP windows.
 /// Returns `(in_win, win_start_save, win_end_info)` indexed by instruction index `k`.
+pub(crate) fn may_deopt_in_leaf(i: &iced_x86::Instruction) -> bool {
+    is_spec_fp_arith(i).is_some()
+        || matches!(
+            i.mnemonic(),
+            Ldmxcsr | Vldmxcsr | Fxrstor | Fxrstor64 | Xrstor | Xrstor64 | Div | Idiv
+        )
+}
+
 fn compute_spec_fp_windows(
     t: &Trace,
     live: Option<&liveness::V2Live>,
@@ -6584,8 +6592,8 @@ pub fn compile_trace_into_scratch(
                 ras_checked = ras_checked_in.get(k).copied().unwrap_or(false);
             }
         }
-        let prev_t0_mem = t0_mem.take();
-        let cur_prev_store = prev_store.take();
+        let mut prev_t0_mem = t0_mem.take();
+        let mut cur_prev_store = prev_store.take();
         let next_pfl_skipped = pfl_phase == 1
             && k + 1 < t.insns.len()
             && (pfl.as_ref().is_some_and(|p| p.skip_steady[k + 1])
@@ -6809,6 +6817,10 @@ pub fn compile_trace_into_scratch(
         }
         if let Some((call_ip, call_len, ret_ip)) = t.leaf_entry_push[k] {
             mem_cache.clear();
+            kill_ea_reg(&mut ea_cache, &mut ea_extra, 15);
+            aligned16_mask &= !(1u16 << hex_state::RSP);
+            prev_t0_mem = None;
+            cur_prev_store = None;
             let push_start = a.pos();
             guest_len += call_len as usize;
             match guest_ranges.last_mut() {
