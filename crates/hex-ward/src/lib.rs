@@ -460,6 +460,8 @@ struct Slab {
     cap: usize,
     /// Number of 32 KiB chunks opened in this slab (`0` for dedicated oversize slabs).
     open_chunks: u8,
+    /// True when `REVOKE_STUB` is installed at `base + 0..SLAB_REVOKE_BYTES`.
+    has_revoke: bool,
     /// Hot (upward) and cold (downward) byte cursors for each 32 KiB chunk.
     chunk_hot: [u16; CHUNKS_PER_SLAB],
     chunk_cold: [u16; CHUNKS_PER_SLAB],
@@ -1494,7 +1496,7 @@ impl Table {
     fn slab_base_of(&self, pc: usize) -> Option<usize> {
         let mut cur = self.slabs.as_deref();
         while let Some(s) = cur {
-            if pc >= s.base + SLAB_REVOKE_BYTES && pc < s.base + s.cap {
+            if s.has_revoke && pc >= s.base + SLAB_REVOKE_BYTES && pc < s.base + s.cap {
                 return Some(s.base);
             }
             cur = s.next.as_deref();
@@ -2057,6 +2059,7 @@ fn try_emit_split_inner(
                         base,
                         cap,
                         open_chunks: 0,
+                        has_revoke,
                         chunk_hot: [0; CHUNKS_PER_SLAB],
                         chunk_cold: [0; CHUNKS_PER_SLAB],
                         epoch: guard.epoch(),
@@ -2071,6 +2074,7 @@ fn try_emit_split_inner(
                         base,
                         cap,
                         open_chunks: 1,
+                        has_revoke: true,
                         chunk_hot,
                         chunk_cold,
                         epoch: guard.epoch(),
@@ -3051,6 +3055,7 @@ fn alloc_raw_slot(bytes: usize, expected_epoch: u64) -> Result<usize, EmitError>
                 base,
                 cap,
                 open_chunks: 1,
+                has_revoke: true,
                 chunk_hot,
                 chunk_cold,
                 epoch: guard.epoch(),

@@ -196,8 +196,7 @@ pub(crate) fn supports(i: &I, has_crypto: bool) -> bool {
         }
         // AVX / AVX2 / FMA3
         Vzeroupper | Vzeroall => true,
-        Vmovdqa | Vmovdqu | Vmovaps | Vmovapd | Vmovups | Vmovupd | Vlddqu | Vmovntdq
-        | Vmovntps | Vmovntpd | Vmovntdqa => {
+        Vmovdqa | Vmovdqu | Vmovaps | Vmovapd | Vmovups | Vmovupd | Vlddqu => {
             i.op_count() == 2
                 && ((i.op0_kind() == OpKind::Register
                     && (i.op0_register().is_xmm() || i.op0_register().is_ymm()))
@@ -1451,17 +1450,7 @@ fn emit_avx(
 
     if matches!(
         m,
-        Vmovdqa
-            | Vmovdqu
-            | Vmovaps
-            | Vmovapd
-            | Vmovups
-            | Vmovupd
-            | Vlddqu
-            | Vmovntdq
-            | Vmovntps
-            | Vmovntpd
-            | Vmovntdqa
+        Vmovdqa | Vmovdqu | Vmovaps | Vmovapd | Vmovups | Vmovupd | Vlddqu
     ) {
         let is_256 = (i.op0_kind() == OpKind::Register && i.op0_register().is_ymm())
             || (i.op1_kind() == OpKind::Register && i.op1_register().is_ymm());

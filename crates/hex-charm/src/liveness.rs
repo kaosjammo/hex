@@ -1242,8 +1242,17 @@ pub(crate) fn analyse_v2_into(
             let sz = (i.memory_size().size() as i64).max(1);
             let lo = disp;
             let hi = disp.saturating_add(sz);
-            let needs_align16 = matches!(i.mnemonic(), Movaps | Movapd | Movdqa);
-            let align_ok = !needs_align16 || ((aligned16 & (1u16 << base)) != 0 && (disp & 15) == 0);
+            let is_aligned_vex = matches!(
+                i.mnemonic(),
+                Vmovaps | Vmovapd | Vmovdqa | Vmovntdq | Vmovntps | Vmovntpd | Vmovntdqa
+            );
+            let needs_align32 = is_aligned_vex && sz > 16;
+            let needs_align16 = matches!(
+                i.mnemonic(),
+                Movaps | Movapd | Movdqa | Movntdq | Movntps | Movntpd | Movntdqa
+            ) || (is_aligned_vex && sz <= 16);
+            let align_ok = !needs_align32
+                && (!needs_align16 || ((aligned16 & (1u16 << base)) != 0 && (disp & 15) == 0));
             let is_priv_rsp = base == hex_state::RSP && !rsp_escaped.get(k).copied().unwrap_or(true);
             let sz_cls = match sz {
                 2 => Some(0usize),
@@ -1275,7 +1284,11 @@ pub(crate) fn analyse_v2_into(
                 }
             }
             // Record this access as proven-valid after `i` succeeds:
-            if needs_align16 && (disp & 15) == 0 {
+            if matches!(
+                i.mnemonic(),
+                Movaps | Movapd | Movdqa | Movntdq | Movntps | Movntpd | Movntdqa
+            ) && (disp & 15) == 0
+            {
                 aligned16 |= 1u16 << base;
             }
             let emits_lrcpc_ordered = match i.mnemonic() {
@@ -1319,7 +1332,14 @@ pub(crate) fn analyse_v2_into(
             && !i.is_string_instruction()
             && !i.is_stack_instruction()
             && !i.has_lock_prefix()
-            && !matches!(i.mnemonic(), Div | Idiv | Movaps | Movapd | Movdqa)
+            && !matches!(
+                i.mnemonic(),
+                Div | Idiv
+                    | Movaps | Movapd | Movdqa
+                    | Movntdq | Movntps | Movntpd | Movntdqa
+                    | Vmovaps | Vmovapd | Vmovdqa
+                    | Vmovntdq | Vmovntps | Vmovntpd | Vmovntdqa
+            )
             && i.segment_prefix() == iced_x86::Register::None
             && i.memory_base().is_gpr64()
             && i.memory_index().is_gpr64()
@@ -1765,8 +1785,11 @@ pub(crate) fn analyse_v2_into(
                 && !i.has_lock_prefix()
                 && !matches!(
                     m,
-                    Div | Idiv | Movaps | Movapd | Movdqa | Vmovaps | Vmovapd | Vmovdqa
-                        | Movntdq | Movntps | Movntpd | Movnti
+                    Div | Idiv
+                        | Movaps | Movapd | Movdqa
+                        | Vmovaps | Vmovapd | Vmovdqa
+                        | Movntdq | Movntps | Movntpd | Movntdqa | Movnti
+                        | Vmovntdq | Vmovntps | Vmovntpd | Vmovntdqa
                 );
             if plain_rsp {
                 let sz = i.memory_size().size() as i64;
@@ -2943,7 +2966,15 @@ pub(crate) fn analyse_v2_into(
                 let m0 = i0.mnemonic();
                 let sz0 = (i0.memory_size().size() as i64).max(1);
                 let disp0 = i0.memory_displacement64() as i64;
-                let needs_a16 = matches!(m0, Movaps | Movapd | Movdqa);
+                let is_aligned_vex0 = matches!(
+                    m0,
+                    Vmovaps | Vmovapd | Vmovdqa | Vmovntdq | Vmovntps | Vmovntpd | Vmovntdqa
+                );
+                let needs_a32 = is_aligned_vex0 && sz0 > 16;
+                let needs_a16 = matches!(
+                    m0,
+                    Movaps | Movapd | Movdqa | Movntdq | Movntps | Movntpd | Movntdqa
+                ) || (is_aligned_vex0 && sz0 <= 16);
                 let no_align = !may_align_fault
                     || sz0 <= 1
                     || sz0 >= 16
@@ -2953,6 +2984,7 @@ pub(crate) fn analyse_v2_into(
                     && i0.memory_base() == iced_x86::Register::RSP
                     && i0.memory_index() == iced_x86::Register::None
                     && i0.segment_prefix() == iced_x86::Register::None
+                    && !needs_a32
                     && (!needs_a16 || (disp0 & 15) == 0)
                     && no_align;
                 let rsp_invariant = plain_rsp0

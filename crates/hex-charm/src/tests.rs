@@ -4229,17 +4229,25 @@ fn realworld_p0_leaf_inlining_and_sp_soundness() {
     }
 
     // 3. `leaf_entry_push` modifies `x15` (`RSP -= 8`) and MUST invalidate any cached RSP-based
-    //    `EaCache` so a leaf load/store at the same `[rsp+disp]` cannot reuse the pre-push EA.
+    //    `EaCache` AND `aligned16_mask` so an inlined callee instruction reading `[rsp+0x1000]`
+    //    or `movaps xmm1, [rsp]` cannot reuse the pre-push EA or pre-push 16-byte alignment proof!
     {
         let mut img = [0u8; 0x80];
-        // 0x4000: mov eax, [rsp+0x1000] (caches EA = x15 + 0x1000); call 0x4020; ret
-        img[0..13].copy_from_slice(&[
-            0x8b, 0x84, 0x24, 0x00, 0x10, 0x00, 0x00, // mov eax, [rsp+0x1000]
-            0xe8, 0x14, 0x00, 0x00, 0x00, // call 0x4020
-            0xc3, // ret
+        // 0x4000: mov eax, [rsp+0x1000]; movaps xmm0, [rsp]; call 0x4020; ret
+        img[0..17].copy_from_slice(&[
+            0x8b, 0x84, 0x24, 0x00, 0x10, 0x00, 0x00, // 0x4000: mov eax, [rsp+0x1000] (caches EA = x15+0x1000)
+            0x0f, 0x28, 0x04, 0x24, // 0x4007: movaps xmm0, [rsp] (sets aligned16_mask for RSP)
+            0xe8, 0x10, 0x00, 0x00, 0x00, // 0x400b: call 0x4020 (pre-EC wrapper with leaf_entry_push!)
+            0xc3, // 0x4010: ret
         ]);
-        // 0x4020: mov ecx, [rdi]; ret (needs_push = true -> decrements RSP by 8!)
-        img[0x20..0x23].copy_from_slice(&[0x8b, 0x0f, 0xc3]);
+        // 0x4020: pre-EC wrapper reading `[rsp+0x1000]` + `movaps xmm1, [rsp]` before `call [rip+0x10]` -> EC 0x9000!
+        img[0x20..0x32].copy_from_slice(&[
+            0x8b, 0x8c, 0x24, 0x00, 0x10, 0x00, 0x00, // 0x4020: mov ecx, [rsp+0x1000]
+            0x0f, 0x28, 0x0c, 0x24, // 0x4027: movaps xmm1, [rsp] (RSP shifted by -8 -> MUST re-check alignment!)
+            0xff, 0x15, 0x0f, 0x00, 0x00, 0x00, // 0x402b: call qword ptr [0x4040]
+            0xc3, // 0x4031: ret
+        ]);
+        img[0x40..0x48].copy_from_slice(&0x9000u64.to_le_bytes());
         let b = v2::compile_trace_dedup(
             0x4000,
             cfg,
@@ -4256,12 +4264,151 @@ fn realworld_p0_leaf_inlining_and_sp_soundness() {
             },
             |_| false,
             |_| true,
-            |_| false,
+            |ip| ip == 0x9000,
             |_| false,
         );
+        let push_pos = b
+            .code
+            .iter()
+            .position(|&w| w == 0xf81f_8de6)
+            .expect("expected pre-EC wrapper to inline with leaf_entry_push (`str x6, [x15, #-8]!`)");
+        let load_word_off = b
+            .insn_map
+            .iter()
+            .find(|&&(_, ip, _)| ip == 0x4020)
+            .map(|&(off, _, _)| off as usize / 4)
+            .expect("0x4020 mov ecx, [rsp+0x1000] must be inlined");
+        let movaps_word_off = b
+            .insn_map
+            .iter()
+            .find(|&&(_, ip, _)| ip == 0x4027)
+            .map(|&(off, _, _)| off as usize / 4)
+            .expect("0x4027 movaps xmm1, [rsp] must be inlined");
+        let call_word_off = b
+            .insn_map
+            .iter()
+            .find(|&&(_, ip, _)| ip == 0x402b)
+            .map(|&(off, _, _)| off as usize / 4)
+            .expect("0x402b call [iat] must be inlined");
+        assert!(load_word_off > push_pos);
+        // `mov ecx, [rsp+0x1000]` after `leaf_entry_push` MUST recompute `x15 + 0x1000`
+        // (either via `add x12, x15, #0x1000` = `0x9140_05ec` or direct `[x15, #0x1000]` load),
+        // NEVER reading `[x12]` directly without updating `x12`!
+        let load_slice = &b.code[load_word_off..movaps_word_off];
         assert!(
-            b.insn_map.iter().any(|&(_, ip, _)| ip == 0x4020) && b.code.contains(&0xf81f_8de6),
-            "expected faulting leaf to inline with leaf_entry_push"
+            load_slice.iter().any(|&w| {
+                // Any instruction reading Rn=15 (x15 = RSP) to compute EA or load directly.
+                ((w >> 5) & 0x1f) == 15
+            }),
+            "0x4020 `mov ecx, [rsp+0x1000]` reused stale pre-push EA instead of reading x15: {load_slice:08x?}"
+        );
+        // `movaps xmm1, [rsp]` after `leaf_entry_push` MUST emit the 16-byte alignment check
+        // (`and w6, w15, #0xf` = `0x1200_0de6`), NOT skip it due to pre-push `aligned16_mask`!
+        let movaps_slice = &b.code[movaps_word_off..call_word_off];
+        assert!(
+            movaps_slice.contains(&0x1200_0de6),
+            "0x4027 `movaps xmm1, [rsp]` skipped alignment check due to stale pre-push aligned16_mask: {movaps_slice:08x?}"
         );
     }
+}
+
+#[test]
+fn movnt_and_vmovnt_preserve_alignment_fault_flag_reconstruction() {
+    use crate::v2;
+
+    let cfg = CharmConfig {
+        dead_flags: true,
+        reg_pinning: true,
+        trace_fusion: true,
+        escape_tso: false,
+        strict_fp_nan: true,
+        ..Default::default()
+    };
+    let compile = |code: &[u8]| {
+        v2::compile_trace_dedup(
+            0x4000,
+            cfg,
+            true,
+            |ip, out| {
+                if ip >= 0x4000 && ip < 0x4000 + code.len() as u64 {
+                    let off = (ip - 0x4000) as usize;
+                    let n = out.len().min(code.len() - off);
+                    out[..n].copy_from_slice(&code[off..off + n]);
+                    n
+                } else {
+                    0
+                }
+            },
+            |_| false,
+            |_| false,
+            |_| false,
+            |_| false,
+        )
+    };
+
+    // 1. `movups [rdi], xmm0; cmp eax, ebx; movntdq [rdi], xmm0; xor eax, eax; ret`
+    //    `movups` proves [rdi..rdi+16) is writable, NOT 16-byte aligned!
+    //    `movntdq` can still #GP(0), so `cmp eax, ebx` MUST preserve fault-time RFLAGS.
+    let c_movntdq = [
+        0x0f, 0x11, 0x07, // movups [rdi], xmm0
+        0x39, 0xd8, // cmp eax, ebx
+        0x66, 0x0f, 0xe7, 0x07, // movntdq [rdi], xmm0
+        0x31, 0xc0, // xor eax, eax
+        0xc3, // ret
+    ];
+    let b1 = compile(&c_movntdq);
+    assert!(
+        !b1.flag_recipes.is_empty() || b1.code.contains(&0xf818_0209),
+        "movntdq [rdi] after movups [rdi] must keep faulting and preserve cmp flags: {:08x?}",
+        b1.code
+    );
+
+    // 2. 256-bit `vmovntdq [rdi], ymm0` requires 32-byte alignment: even after 16-byte-aligned
+    //    `movaps [rdi], xmm0` and `movaps [rdi+16], xmm0`, `vmovntdq` can still #GP(0)!
+    let c_vmovntdq256 = [
+        0x0f, 0x29, 0x07, // movaps [rdi], xmm0 (proves 16B alignment only!)
+        0x0f, 0x29, 0x47, 0x10, // movaps [rdi+16], xmm0 (proves [0..32) writable!)
+        0x39, 0xd8, // cmp eax, ebx
+        0xc5, 0xfd, 0xe7, 0x07, // vmovntdq [rdi], ymm0 (requires 32B alignment!)
+        0x31, 0xc0, // xor eax, eax
+        0xc3, // ret
+    ];
+    let b2 = compile(&c_vmovntdq256);
+    assert!(
+        !b2.flag_recipes.is_empty() || b2.code.contains(&0xf818_0209),
+        "256-bit vmovntdq [rdi] after 16B-aligned movaps must still keep faulting and preserve cmp flags: {:08x?}",
+        b2.code
+    );
+
+    // 3. `plain_rsp` path: `movups xmm0, [rsp]; cmp eax, ebx; movntdqa xmm1, [rsp]; xor eax, eax; ret`
+    let c_rsp_movntdqa = [
+        0x0f, 0x10, 0x04, 0x24, // movups xmm0, [rsp]
+        0x39, 0xd8, // cmp eax, ebx
+        0x66, 0x0f, 0x38, 0x2a, 0x0c, 0x24, // movntdqa xmm1, [rsp]
+        0x31, 0xc0, // xor eax, eax
+        0xc3, // ret
+    ];
+    let b3 = compile(&c_rsp_movntdqa);
+    assert!(
+        !b3.flag_recipes.is_empty() || b3.code.contains(&0xf818_0209),
+        "movntdqa [rsp] after movups [rsp] must not suppress alignment fault: {:08x?}",
+        b3.code
+    );
+
+    // 4. Bounded-index path: `movups [rdi], xmm0; movups [rdi+16], xmm0; and ecx, 1; cmp eax, ebx; movntdq [rdi+rcx*8], xmm0; xor eax, eax; ret`
+    let c_idx_movntdq = [
+        0x0f, 0x11, 0x07, // movups [rdi], xmm0
+        0x0f, 0x11, 0x47, 0x10, // movups [rdi+16], xmm0
+        0x83, 0xe1, 0x01, // and ecx, 1 (proves 0 <= rcx <= 1)
+        0x39, 0xd8, // cmp eax, ebx
+        0x66, 0x0f, 0xe7, 0x04, 0xcf, // movntdq [rdi+rcx*8], xmm0
+        0x31, 0xc0, // xor eax, eax
+        0xc3, // ret
+    ];
+    let b4 = compile(&c_idx_movntdq);
+    assert!(
+        !b4.flag_recipes.is_empty() || b4.code.contains(&0xf818_0209),
+        "indexed movntdq [rdi+rcx*8] must be excluded from bounded-index fault suppression: {:08x?}",
+        b4.code
+    );
 }
