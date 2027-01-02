@@ -5225,26 +5225,27 @@ fn v2_unified_v050_cross_branch_soundness_guards() {
     );
 
     // 3. Area 4: `rsp_pub_escaped` folds into `rsp_escaped`, so after `lock add [rdi], 1`,
-    // `[rsp+8]` must NOT forward via `MemValCache` across an intervening non-RSP load!
-    // (Positive control: without `lock`, `[rsp+8]` forwards directly from `ebx` -> `ecx`.)
+    // `mov [rsp+8], ebx` must NOT populate `MemValCache` as private-stack and forward across
+    // an intervening non-RSP load (`mov edx, [rsi]`)!
+    // (Positive control: without `lock`, `[rsp+8]` forwards directly from `ebx` -> `ecx`,
+    // emitting neither `ldapr w0` nor `ldr w0, [x15, #8]` (`0xb940_09e0`).)
     let lock_then_rsp_load = [
-        0x89, 0x5c, 0x24, 0x08, // mov [rsp+8], ebx
         0xf0, 0x83, 0x07, 0x01, // lock add dword ptr [rdi], 1 (sets rsp_pub_escaped = true!)
-        0x8b, 0x16, // mov edx, [rsi] (intervening non-RSP load)
-        0x8b, 0x4c, 0x24, 0x08, // mov ecx, [rsp+8] (MUST load ordered, NOT forward ebx!)
+        0x89, 0x5c, 0x24, 0x08, // mov [rsp+8], ebx
+        0x8b, 0x16, // mov edx, [rsi] (intervening non-RSP load; clears prev_store, keeps private mem_cache)
+        0x8b, 0x4c, 0x24, 0x08, // mov ecx, [rsp+8] (MUST load ordered LDAPR w0, NOT forward ebx!)
         0xc3,
     ];
     let b_ltrl = compile_with(mt_cfg, 0x14000_4000, &lock_then_rsp_load);
     let hot_ltrl = &b_ltrl.code[..b_ltrl.cold_offset / 4];
-    // Ordered 32-bit `ldapr w0, [x12/x15]` or `dmb ishld` (`0xb8bf_c...` = ldapr w*):
     assert!(
         hot_ltrl.contains(&0xb8bf_c180) || hot_ltrl.contains(&0xb8bf_c1e0),
         "mov ecx, [rsp+8] after `lock add` must emit ordered LDAPR w0 (not MemValCache forward), got {:08x?}",
         hot_ltrl
     );
     let unlocked_rsp_load = [
-        0x89, 0x5c, 0x24, 0x08, // mov [rsp+8], ebx
         0x83, 0x07, 0x01, // add dword ptr [rdi], 1 (no lock -> stack stays private!)
+        0x89, 0x5c, 0x24, 0x08, // mov [rsp+8], ebx
         0x8b, 0x16, // mov edx, [rsi]
         0x8b, 0x4c, 0x24, 0x08, // mov ecx, [rsp+8] (forwarded from ebx via MemValCache!)
         0xc3,
@@ -5252,8 +5253,10 @@ fn v2_unified_v050_cross_branch_soundness_guards() {
     let b_url = compile_with(mt_cfg, 0x14000_4000, &unlocked_rsp_load);
     let hot_url = &b_url.code[..b_url.cold_offset / 4];
     assert!(
-        !hot_url.contains(&0xb8bf_c180) && !hot_url.contains(&0xb8bf_c1e0),
-        "positive control: unlocked stack load should forward/stay barrier-free, got {:08x?}",
+        !hot_url.contains(&0xb8bf_c180)
+            && !hot_url.contains(&0xb8bf_c1e0)
+            && !hot_url.contains(&0xb940_09e0),
+        "positive control: unlocked stack load must forward via MemValCache (no LDAPR or LDR w0,[x15,#8]), got {:08x?}",
         hot_url
     );
 }
