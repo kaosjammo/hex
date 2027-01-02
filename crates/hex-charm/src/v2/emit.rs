@@ -78,6 +78,10 @@ pub(super) struct EmitCtx {
     pub xmm_hi96_clobber_ok: u16,
     pub xmm_hi64_dead: u16,
     pub xmm_hi96_dead: u16,
+    pub xmm_hi64_zero: u16,
+    pub xmm_hi96_zero: u16,
+    pub xmm_all_zero: u16,
+    pub v14_spilled: Option<u8>,
     pub save_t0: bool,
     pub daz_active: bool,
     pub spec_fp: bool,
@@ -2827,8 +2831,15 @@ pub(super) fn try_fuse_scalar_fp_chain(
         (ctx.xmm_hi96_dead & (1u16 << dst_num)) != 0
     };
     let clobber_ok = if lead_copy_src.is_some() {
-        // Upper lanes of `dst` came from `lead_copy_src`, NOT old `dst` -> require dead upper lanes!
-        if !hi_dead {
+        // Upper lanes of `dst` came from `lead_copy_src`, NOT old `dst` -> require dead upper
+        // lanes OR proven-zero upper lanes in `lead_copy_src`!
+        let src_bit = 1u16 << i0.op1_register().number();
+        let src_hi_zero = if is_f64 {
+            (ctx.xmm_hi64_zero & src_bit) != 0
+        } else {
+            (ctx.xmm_hi96_zero & src_bit) != 0
+        };
+        if !(hi_dead || src_hi_zero) {
             return 0;
         }
         true
@@ -2889,7 +2900,9 @@ pub(super) fn try_fuse_scalar_fp_chain(
     let init_lhs = if let Some(v) = init_lhs_opt {
         v
     } else {
-        a.vldr_uimm(14, 17, off::xmm(dst_num), if clobber_ok { 128 } else if is_f64 { 64 } else { 32 });
+        if ctx.v14_spilled != Some(dst_num as u8) {
+            a.vldr_uimm(14, 17, off::xmm(dst_num), if clobber_ok { 128 } else if is_f64 { 64 } else { 32 });
+        }
         14
     };
     for (idx, &(om, sv)) in ops[..fp_len].iter().enumerate() {
@@ -3031,7 +3044,7 @@ pub(super) fn try_fuse_simd_pair(
             && i1.op1_register() != i0.op0_register()
         {
             let nan_live = (ctx1.nan_payload_live & (1u16 << d_num)) != 0;
-            if ctx1.spec_fp || !nan_live {
+            if ctx1.fast_fp || ctx1.spec_fp || !nan_live {
                 let is_f64 = m1 == Sqrtsd;
                 let s = if let Some(v) = xmm_host(i1.op1_register(), ctx1.xmm_remap) {
                     v
@@ -3084,6 +3097,57 @@ pub(super) fn try_fuse_simd_pair(
                 return true;
             }
         }
+        // `xorps/xorpd/pxor d, d; pcmpeq{b,w,d}/pcmpgt{b,w,d} d, s` -> 1-insn `#0` compare!
+        // (0 == s -> cmeq #0; 0 > s -> s < 0 -> cmlt #0.)
+        if matches!(m1, Pcmpeqb | Pcmpeqw | Pcmpeqd | Pcmpgtb | Pcmpgtw | Pcmpgtd)
+            && i1.op1_kind() == OpKind::Register
+            && i1.op1_register().is_xmm()
+            && i1.op1_register() != i0.op0_register()
+        {
+            let s = if let Some(v) = xmm_host(i1.op1_register(), ctx1.xmm_remap) {
+                v
+            } else if ctx1.v14_spilled == Some(i1.op1_register().number() as u8) {
+                14
+            } else {
+                a.vldr_uimm(15, 17, off::xmm(i1.op1_register().number()), 128);
+                15
+            };
+            let sz = match m1 {
+                Pcmpeqw | Pcmpgtw => 1u32 << 22,
+                Pcmpeqd | Pcmpgtd => 2u32 << 22,
+                _ => 0u32,
+            };
+            let base = if matches!(m1, Pcmpeqb | Pcmpeqw | Pcmpeqd) {
+                0x4e20_9800u32 // cmeq vd, vs, #0
+            } else {
+                0x4e20_a800u32 // cmlt vd, vs, #0
+            };
+            a.emit(base | sz | (s << 5) | d);
+            return true;
+        }
+    }
+    // 2-insn SSE2 lane-1 insert idiom: `movlhps d, s; shufps $0xe2, s, d` -> `[s0, d0, s2, s3]`!
+    if m0 == Movlhps
+        && m1 == Shufps
+        && i0.op0_kind() == OpKind::Register
+        && i0.op1_kind() == OpKind::Register
+        && i1.op0_kind() == OpKind::Register
+        && i1.op1_kind() == OpKind::Register
+        && i0.op0_register().is_xmm()
+        && i0.op1_register().is_xmm()
+        && i0.op0_register() != i0.op1_register()
+        && i1.op0_register() == i0.op0_register()
+        && i1.op1_register() == i0.op1_register()
+        && i1.immediate8() == 0xe2
+        && let (Some(d), Some(s)) = (
+            xmm_host(i0.op0_register(), ctx1.xmm_remap),
+            xmm_host(i0.op1_register(), ctx1.xmm_remap),
+        )
+    {
+        a.emit(0x6e0c_0400 | (d << 5) | d); // ins d.s[1], d.s[0]
+        a.emit(0x6e04_0400 | (s << 5) | d); // ins d.s[0], s.s[0]
+        a.emit(0x6e18_4400 | (s << 5) | d); // ins d.d[1], s.d[1]
+        return true;
     }
     if matches!(m0, Movd | Movq)
         && m1 == Pshufd
@@ -3143,6 +3207,8 @@ pub(super) fn try_fuse_simd_pair(
         if (skip_nan || guarded_binary) && clobber_ok {
             let s = if let Some(v) = xmm_host(s_reg, ctx1.xmm_remap) {
                 v
+            } else if ctx1.v14_spilled == Some(s_reg.number() as u8) {
+                14
             } else {
                 a.vldr_uimm(14, 17, off::xmm(s_reg.number()), 128);
                 14
@@ -3186,6 +3252,8 @@ pub(super) fn try_fuse_simd_pair(
         let imm5 = (idx << 3) | 4;
         if let Some(s) = xmm_host(s_reg, ctx1.xmm_remap) {
             a.emit(0x4e00_0400 | (imm5 << 16) | (s << 5) | 14); // dup v14.4s, vs.s[idx]
+        } else if ctx1.v14_spilled == Some(s_reg.number() as u8) {
+            a.emit(0x4e00_0400 | (imm5 << 16) | (14 << 5) | 14); // dup v14.4s, v14.s[idx]
         } else {
             a.vldr_uimm(14, 17, off::xmm(s_reg.number()) + (idx as usize) * 4, 32);
             a.emit(0x4e04_0400 | (14 << 5) | 14); // dup v14.4s, v14.s[0]
@@ -3271,6 +3339,8 @@ pub(super) fn try_fuse_simd_pair(
             let imm5 = (idx << 3) | 4;
             if let Some(s) = xmm_host(s_reg, ctx1.xmm_remap) {
                 a.emit(0x4e00_0400 | (imm5 << 16) | (s << 5) | d); // dup vd.4s, vs.s[idx]
+            } else if ctx1.v14_spilled == Some(s_reg.number() as u8) {
+                a.emit(0x4e00_0400 | (imm5 << 16) | (14 << 5) | d); // dup vd.4s, v14.s[idx]
             } else {
                 a.vldr_uimm(14, 17, off::xmm(s_reg.number()) + (idx as usize) * 4, 32);
                 a.emit(0x4e04_0400 | (14 << 5) | d); // dup vd.4s, v14.s[0]
@@ -3295,13 +3365,13 @@ pub(super) fn try_fuse_simd_pair(
                 Psubw => Some(0x6e60_8400 | (m << 16) | (s << 5) | d),
                 Psubd => Some(0x6ea0_8400 | (m << 16) | (s << 5) | d),
                 Psubq => Some(0x6ee0_8400 | (m << 16) | (s << 5) | d),
-                Pmullw => Some(0x4e60_9c00 | (m << 16) | (s << 5) | d),
                 Pcmpeqb => Some(0x6e20_8c00 | (m << 16) | (s << 5) | d),
                 Pcmpeqw => Some(0x6e60_8c00 | (m << 16) | (s << 5) | d),
                 Pcmpeqd => Some(0x6ea0_8c00 | (m << 16) | (s << 5) | d),
                 Pcmpgtb => Some(0x4e20_3400 | (m << 16) | (s << 5) | d),
                 Pcmpgtw => Some(0x4e60_3400 | (m << 16) | (s << 5) | d),
                 Pcmpgtd => Some(0x4ea0_3400 | (m << 16) | (s << 5) | d),
+                Pmullw => Some(0x4e60_9c00 | (m << 16) | (s << 5) | d),
                 Pmaxsw => Some(0x4e60_6400 | (m << 16) | (s << 5) | d),
                 Pminsw => Some(0x4e60_6c00 | (m << 16) | (s << 5) | d),
                 Pmaxub => Some(0x6e20_6400 | (m << 16) | (s << 5) | d),
@@ -3336,6 +3406,54 @@ pub(super) fn try_fuse_simd_pair(
             if let Some(op) = base {
                 a.vldr_uimm(14, 17, off::xmm(s_reg.number()), 128);
                 a.emit(op | (14 << 16) | (14 << 5) | d);
+                return true;
+            }
+        }
+        // 3-address packed FP compare (`movaps d, s; cmpps/cmppd d, m, pred`).
+        if !ctx1.daz_active
+            && matches!(m1, Cmpps | Cmppd)
+            && s_reg.is_xmm()
+            && m_reg.is_xmm()
+        {
+            let pred = i1.immediate8() & 7;
+            if matches!(pred, 0 | 1 | 2 | 4 | 5 | 6) {
+                let s = if let Some(v) = xmm_host(s_reg, ctx1.xmm_remap) {
+                    v
+                } else if ctx1.v14_spilled == Some(s_reg.number() as u8) {
+                    14
+                } else {
+                    a.vldr_uimm(14, 17, off::xmm(s_reg.number()), 128);
+                    14
+                };
+                let m = if m_reg == s_reg {
+                    s
+                } else if let Some(v) = xmm_host(m_reg, ctx1.xmm_remap) {
+                    v
+                } else if ctx1.v14_spilled == Some(m_reg.number() as u8) && s != 14 {
+                    14
+                } else {
+                    a.vldr_uimm(15, 17, off::xmm(m_reg.number()), 128);
+                    15
+                };
+                let ty = u32::from(m1 == Cmppd) << 22;
+                match pred {
+                    0 => a.emit(0x4e20_e400 | ty | (m << 16) | (s << 5) | d), // fcmeq
+                    1 => a.emit(0x6ea0_e400 | ty | (s << 16) | (m << 5) | d), // fcmgt m, s
+                    2 => a.emit(0x6e20_e400 | ty | (s << 16) | (m << 5) | d), // fcmge m, s
+                    4 => {
+                        a.emit(0x4e20_e400 | ty | (m << 16) | (s << 5) | d);
+                        a.emit(0x6e20_5800 | (d << 5) | d);
+                    }
+                    5 => {
+                        a.emit(0x6ea0_e400 | ty | (s << 16) | (m << 5) | d);
+                        a.emit(0x6e20_5800 | (d << 5) | d);
+                    }
+                    6 => {
+                        a.emit(0x6e20_e400 | ty | (s << 16) | (m << 5) | d);
+                        a.emit(0x6e20_5800 | (d << 5) | d);
+                    }
+                    _ => unreachable!(),
+                }
                 return true;
             }
         }
@@ -3423,6 +3541,8 @@ pub(super) fn try_fuse_simd_pair(
         if skip_nan && matches!(m1, Addps | Subps | Mulps | Divps | Addpd | Subpd | Mulpd | Divpd) {
             let s = if let Some(v) = xmm_host(s_reg, ctx1.xmm_remap) {
                 v
+            } else if ctx1.v14_spilled == Some(s_reg.number() as u8) {
+                14
             } else {
                 a.vldr_uimm(14, 17, off::xmm(s_reg.number()), 128);
                 14
@@ -4036,11 +4156,8 @@ pub(super) fn emit_cold_fp_cvt(a: &mut Asm, f: ColdFpCvt) {
     a.target(back1, f.resume_word);
 
     a.patch(f.br_zero);
-    a.emit(0x1e20_2000 | (u32::from(f.is_f64) << 22) | (f.src << 16) | (f.src << 5)); // fcmp s/d_src, s/d_src
-    let not_nan = a.branch(7); // VC (genuine zero, not NaN!)
     a.imm(f.dst, indef);
     emit_sync_fpsr_to_mxcsr(a);
-    a.patch(not_nan);
     let back2 = a.b_uncond();
     a.target(back2, f.resume_word);
 }
@@ -7026,8 +7143,12 @@ fn load_xmm(a: &mut Asm, i: &I, k: u32, w: u32, scratch: u32, ctx: EmitCtx) -> O
             if let Some(v) = xmm_host(r, ctx.xmm_remap) {
                 Some(v)
             } else if r.is_xmm() {
-                a.vldr_uimm(scratch, 17, off::xmm(r.number()), w);
-                Some(scratch)
+                if scratch == 14 && ctx.v14_spilled == Some(r.number() as u8) {
+                    Some(14)
+                } else {
+                    a.vldr_uimm(scratch, 17, off::xmm(r.number()), w);
+                    Some(scratch)
+                }
             } else {
                 None
             }
@@ -7065,12 +7186,31 @@ fn emit_simd_fast(
             let Some(va) = load_xmm(a, i, 0, wa, 14, ctx) else {
                 return Outcome::UNHANDLED;
             };
-            let Some(vb) = load_xmm(a, i, 1, wb, 15, ctx) else {
-                return Outcome::UNHANDLED;
-            };
             let signaling = matches!(m, Comiss | Comisd | Vcomiss | Vcomisd);
-            let fcmp = (if w == 64 { 0x1e602000 } else { 0x1e202000 }) | if signaling { 0x10 } else { 0 };
-            a.emit(fcmp | (vb << 16) | (va << 5));
+            let rhs_zero = i.op1_kind() == OpKind::Register
+                && i.op1_register().is_xmm()
+                && (ctx.xmm_all_zero & (1u16 << i.op1_register().number())) != 0;
+            if rhs_zero {
+                let fcmp0 = (if w == 64 { 0x1e60_2008 } else { 0x1e20_2008 })
+                    | if signaling { 0x10 } else { 0 };
+                a.emit(fcmp0 | (va << 5));
+            } else {
+                let vb = if i.op1_kind() == OpKind::Register
+                    && i.op1_register().is_xmm()
+                    && xmm_host(i.op1_register(), ctx.xmm_remap).is_none()
+                    && ctx.v14_spilled == Some(i.op1_register().number() as u8)
+                    && (va != 14 || (i.op0_kind() == OpKind::Register && i.op0_register() == i.op1_register()))
+                {
+                    14
+                } else if let Some(v) = load_xmm(a, i, 1, wb, 15, ctx) {
+                    v
+                } else {
+                    return Outcome::UNHANDLED;
+                };
+                let fcmp = (if w == 64 { 0x1e602000 } else { 0x1e202000 })
+                    | if signaling { 0x10 } else { 0 };
+                a.emit(fcmp | (vb << 16) | (va << 5));
+            }
             if mask != 0 {
                 emit_store_lazy_fpcmp(a);
             }
@@ -7091,6 +7231,8 @@ fn emit_simd_fast(
                             if d != s {
                                 a.emit(0x4ea01c00 | (s << 16) | (s << 5) | d);
                             }
+                        } else if ctx.v14_spilled == Some(i.op1_register().number() as u8) {
+                            a.emit(0x4ea0_1c00 | (14 << 16) | (14 << 5) | d);
                         } else {
                             a.vldr_uimm(d, 17, off::xmm(i.op1_register().number()), 128);
                         }
@@ -7226,9 +7368,22 @@ fn emit_simd_fast(
                 && let Some(v) = dst_host
             {
                 let idx = imm & 3;
+                let src_v = if i.op1_register().is_xmm()
+                    && ctx.xmm_alias[dst_num] == i.op1_register().number() as u8
+                {
+                    if let Some(sv) = xmm_host(i.op1_register(), ctx.xmm_remap) {
+                        sv
+                    } else {
+                        v
+                    }
+                } else {
+                    v
+                };
                 if idx != 0 {
                     let imm5 = (idx << 3) | 4;
-                    a.emit(0x5e00_0400 | (imm5 << 16) | (v << 5) | v); // mov s_v, v_v.s[idx]
+                    a.emit(0x5e00_0400 | (imm5 << 16) | (src_v << 5) | v); // mov s_v, v_src.s[idx]
+                } else if src_v != v {
+                    a.emit(0x1e20_4000 | (src_v << 5) | v); // fmov s_v, s_src
                 }
                 return Outcome::keep();
             }
@@ -7281,58 +7436,13 @@ fn emit_simd_fast(
                 } else {
                     a.vstr_uimm(14, 17, off::xmm(i.op0_register().number()), 128);
                 }
-            } else if matches!(imm, 0x00 | 0x55 | 0xaa | 0xff) {
-                let idx = imm & 3;
-                let imm5 = (idx << 3) | 4;
+            } else {
                 let same_val = d == s
                     || (i.op1_kind() == OpKind::Register
                         && i.op1_register().is_xmm()
                         && (ctx.xmm_alias[dst_num] == i.op1_register().number() as u8
                             || ctx.xmm_alias[i.op1_register().number()] == dst_num as u8));
-                if same_val {
-                    // Read from `s` (breaks dependency on an earlier `movaps dst, src`!).
-                    if let Some(v) = dst_host {
-                        a.emit(0x4e00_0400 | (imm5 << 16) | (s << 5) | v);
-                    } else {
-                        a.emit(0x4e00_0400 | (imm5 << 16) | (s << 5) | 14);
-                        a.vstr_uimm(14, 17, off::xmm(i.op0_register().number()), 128);
-                    }
-                } else if let Some(v) = dst_host {
-                    a.emit(0x4e00_0400 | (imm5 << 16) | (v << 5) | v);
-                    a.emit(0x4e00_0400 | (imm5 << 16) | (s << 5) | 14);
-                    a.emit(0x6e18_0400 | (14 << 5) | v);
-                } else {
-                    a.emit(0x4e00_0400 | (imm5 << 16) | (d << 5) | 14);
-                    a.emit(0x4e00_0400 | (imm5 << 16) | (s << 5) | 15);
-                    a.emit(0x6e18_0400 | (15 << 5) | 14);
-                    a.vstr_uimm(14, 17, off::xmm(i.op0_register().number()), 128);
-                }
-            } else if matches!(imm, 0xe4 | 0x44 | 0xee | 0x4e | 0x88 | 0xdd) {
-                // Single-instruction NEON fast paths for common SHUFPS masks!
-                let out_v = dst_host.unwrap_or(d);
-                match imm {
-                    0xe4 => a.emit(0x6e18_4400 | (s << 5) | out_v), // ins vd.d[1], vs.d[1]
-                    0x44 => a.emit(0x6e18_0400 | (s << 5) | out_v), // ins vd.d[1], vs.d[0]
-                    0xee => a.emit(0x4ec0_5800 | (s << 16) | (d << 5) | out_v), // uzp2 vd.2d, vd.2d, vs.2d
-                    0x4e => a.emit(0x6e00_4000 | (s << 16) | (d << 5) | out_v), // ext vd.16b, vd.16b, vs.16b, #8
-                    0x88 => a.emit(0x4e80_1800 | (s << 16) | (d << 5) | out_v), // uzp1 vd.4s, vd.4s, vs.4s
-                    0xdd => a.emit(0x4e80_5800 | (s << 16) | (d << 5) | out_v), // uzp2 vd.4s, vd.4s, vs.4s
-                    _ => unreachable!(),
-                }
-                if dst_host.is_none() {
-                    a.vstr_uimm(out_v, 17, off::xmm(i.op0_register().number()), 128);
-                }
-            } else {
-                for k in 0..4u32 {
-                    let src_v = if k < 2 { d } else { s };
-                    let idx = (imm >> (2 * k)) & 3;
-                    a.emit(0x6e04_0400 | (k << 19) | (idx << 13) | (src_v << 5) | 14);
-                }
-                if let Some(v) = dst_host {
-                    a.emit(0x4ea0_1c00 | (14 << 16) | (14 << 5) | v);
-                } else {
-                    a.vstr_uimm(14, 17, off::xmm(i.op0_register().number()), 128);
-                }
+                super::simd::emit_shufps(a, d, s, dst_host, same_val, imm, dst_num);
             }
             Outcome::keep()
         }
@@ -7363,9 +7473,9 @@ fn emit_simd_fast(
                     if let Some(d) = xmm_host(i.op0_register(), ctx.xmm_remap) {
                         a.emit(0x1e604000 | (s << 5) | d);
                     } else {
-                        if s != 14 {
-                            a.emit(0x1e604000 | (s << 5) | 14);
-                        }
+                        // Always emit `fmov d14, d_s` even when `s == 14` (e.g. `v14_spilled` hit)
+                        // so bits 127:64 of `q14` are architecturally zeroed before the 128-bit store!
+                        a.emit(0x1e604000 | (s << 5) | 14);
                         a.vstr_uimm(14, 17, off::xmm(i.op0_register().number()), 128);
                     }
                     Outcome::keep()
@@ -7525,6 +7635,25 @@ fn emit_simd_fast(
             if i.op0_register().is_xmm() =>
         {
             let dst_host = xmm_host(i.op0_register(), ctx.xmm_remap);
+            if let Some(d) = dst_host
+                && matches!(m, Pcmpeqb | Pcmpeqw | Pcmpeqd | Pcmpgtb | Pcmpgtw | Pcmpgtd)
+                && i.op1_kind() == OpKind::Register
+                && i.op1_register().is_xmm()
+                && (ctx.xmm_all_zero & (1u16 << i.op1_register().number())) != 0
+            {
+                let sz = match m {
+                    Pcmpeqw | Pcmpgtw => 1u32 << 22,
+                    Pcmpeqd | Pcmpgtd => 2u32 << 22,
+                    _ => 0u32,
+                };
+                let base = if matches!(m, Pcmpeqb | Pcmpeqw | Pcmpeqd) {
+                    0x4e20_9800u32 // cmeq vd, vd, #0
+                } else {
+                    0x4e20_8800u32 // cmgt vd, vd, #0
+                };
+                a.emit(base | sz | (d << 5) | d);
+                return Outcome::keep();
+            }
             let Some(s) = load_xmm(a, i, 1, 128, 14, ctx) else {
                 return Outcome::UNHANDLED;
             };
@@ -7716,15 +7845,6 @@ fn emit_simd_fast(
             let guarded_binary =
                 !ctx.fast_fp && matches!(m, Addss | Addsd | Subss | Subsd | Mulss | Mulsd);
             let memory_binary = guarded_binary && i.op1_kind() == OpKind::Memory;
-            let s = if memory_binary {
-                let addr = mem_addr(a, i, w, ctx);
-                emit_load(a, T2, addr, w, is_ordered_mem(i, ctx), ctx);
-                15
-            } else if let Some(s) = load_xmm(a, i, 1, ws, 15, ctx) {
-                s
-            } else {
-                return Outcome::UNHANDLED;
-            };
             let is_sqrt = matches!(m, Sqrtss | Sqrtsd);
             let skip_nan = guarded_binary
                 || ctx.fast_fp
@@ -7733,6 +7853,32 @@ fn emit_simd_fast(
                 || (matches!(m, Addss | Mulss | Addsd | Mulsd)
                     && i.op1_kind() == OpKind::Register
                     && i.op0_register() == i.op1_register());
+            let s = if memory_binary {
+                let addr = mem_addr(a, i, w, ctx);
+                emit_load(a, T2, addr, w, is_ordered_mem(i, ctx), ctx);
+                15
+            } else if skip_nan
+                && !guarded_binary
+                && dst_host.is_some()
+                && i.op1_kind() == OpKind::Register
+                && i.op1_register().is_xmm()
+                && xmm_host(i.op1_register(), ctx.xmm_remap).is_none()
+                && ctx.v14_spilled == Some(i.op1_register().number() as u8)
+            {
+                14
+            } else if skip_nan
+                && !guarded_binary
+                && dst_host.is_none()
+                && !is_sqrt
+                && i.op1_kind() == OpKind::Register
+                && i.op1_register() == i.op0_register()
+            {
+                14
+            } else if let Some(s) = load_xmm(a, i, 1, ws, 15, ctx) {
+                s
+            } else {
+                return Outcome::UNHANDLED;
+            };
             let clobber_hi_ok = if is_f64 {
                 (ctx.xmm_hi64_clobber_ok & (1u16 << dst_num)) != 0
             } else {
@@ -7741,7 +7887,7 @@ fn emit_simd_fast(
             let d = if let Some(v) = dst_host {
                 v
             } else {
-                if !is_sqrt {
+                if !is_sqrt && ctx.v14_spilled != Some(dst_num as u8) {
                     a.vldr_uimm(14, 17, off::xmm(dst_num), 128);
                 }
                 14
@@ -7837,6 +7983,8 @@ fn emit_simd_fast(
                         v
                     } else if dst_host.is_none() && src_num == dst_num && !is_sqrt {
                         14
+                    } else if dst_host.is_some() && ctx.v14_spilled == Some(src_num as u8) {
+                        14
                     } else {
                         a.vldr_uimm(15, 17, off::xmm(src_num), 128);
                         15
@@ -7849,7 +7997,7 @@ fn emit_simd_fast(
                 let d = if let Some(v) = dst_host {
                     v
                 } else {
-                    if !is_sqrt {
+                    if !is_sqrt && ctx.v14_spilled != Some(dst_num as u8) {
                         a.vldr_uimm(14, 17, off::xmm(dst_num), 128);
                     }
                     14
@@ -8132,10 +8280,13 @@ fn emit_simd_fast(
             } else {
                 raw_s
             };
+            // Issue `fcmp s, s` in parallel with `fcvtzs` so 0.0 never takes a cold branch;
+            // `b.vs` branches to cold ONLY on NaN (100% exact MXCSR + 0x80000000 indefinite).
             a.emit(sf | 0x1e38_0000 | ty | (s << 5) | d);
+            a.emit(0x1e20_2000 | ty | (s << 16) | (s << 5));
+            let br_zero = a.branch(6);
             a.add_imm(T2, d, 1, false, iw, true);
             let br_ovf = a.branch(6);
-            let br_zero = a.cbz(d, iw);
             let resume_word = a.pos();
             cold_fp_cvts.push(ColdFpCvt {
                 br_ovf,
@@ -8161,9 +8312,10 @@ fn emit_simd_fast(
                 None
             };
             a.emit(0x1e78_0000 | (s << 5) | T0);
+            a.emit(0x1e60_2000 | (s << 16) | (s << 5));
+            let br_zero0 = a.branch(6);
             a.add_imm(T2, T0, 1, false, 32, true);
             let br_ovf0 = a.branch(6);
-            let br_zero0 = a.cbz(T0, 32);
             let resume0 = a.pos();
             cold_fp_cvts.push(ColdFpCvt {
                 br_ovf: br_ovf0,
@@ -8176,9 +8328,10 @@ fn emit_simd_fast(
             });
             a.emit(0x5e18_0400 | (s << 5) | 15);
             a.emit(0x1e78_0000 | (15 << 5) | T1);
+            a.emit(0x1e60_2000 | (15 << 16) | (15 << 5));
+            let br_zero1 = a.branch(6);
             a.add_imm(T2, T1, 1, false, 32, true);
             let br_ovf1 = a.branch(6);
-            let br_zero1 = a.cbz(T1, 32);
             let resume1 = a.pos();
             cold_fp_cvts.push(ColdFpCvt {
                 br_ovf: br_ovf1,
@@ -8222,12 +8375,16 @@ fn emit_simd_fast(
             let out_v = dst_host.unwrap_or(14);
             a.emit(0x4f02_65ef); // movi v15.4s, #0x4f, lsl #24 (2147483648.0f = 2^31)
             a.emit(0x6ea0_e400 | (s << 16) | (15 << 5) | 15); // fcmgt v15.4s, v15.4s, vs.4s (valid iff !NaN && x < 2^31)
-            a.emit(0x4ea1_b800 | (s << 5) | 14); // fcvtzs v14.4s, vs.4s (x < -2^31 already saturates to 0x80000000!)
-            a.emit(0x4e2f_1dce); // and v14.16b, v14.16b, v15.16b
-            a.emit(0x6e20_59ef); // mvn v15.16b, v15.16b
-            a.emit(0x4f3f_55ef); // shl v15.4s, v15.4s, #31 (0x80000000 on invalid lanes)
-            a.emit(0x4eaf_1dc0 | out_v); // orr v_out.16b, v14.16b, v15.16b
-            if dst_host.is_none() {
+            if let Some(v) = dst_host {
+                a.emit(0x4ea1_b800 | (s << 5) | v); // fcvtzs v_out.4s, vs.4s (x <= -2^31 already gives 0x80000000!)
+                a.emit(0x4f04_640e); // movi v14.4s, #0x80, lsl #24 (0x80000000 indefinite)
+                a.emit(0x6eef_1dc0 | v); // bif v_out.16b, v14.16b, v15.16b
+            } else {
+                a.emit(0x4ea1_b800 | (s << 5) | 14); // fcvtzs v14.4s, vs.4s
+                a.emit(0x4e2f_1dce); // and v14.16b, v14.16b, v15.16b
+                a.emit(0x6e20_59ef); // mvn v15.16b, v15.16b
+                a.emit(0x4f3f_55ef); // shl v15.4s, v15.4s, #31
+                a.emit(0x4eaf_1dc0 | out_v); // orr v14.16b, v14.16b, v15.16b
                 a.vstr_uimm(14, 17, off::xmm(dst_num), 128);
             }
             Outcome::keep()
@@ -8240,11 +8397,27 @@ fn emit_simd_fast(
             let Some(d) = load_xmm(a, i, 0, 128, 14, ctx) else {
                 return Outcome::UNHANDLED;
             };
+            let out_v = dst_host.unwrap_or(14);
+            let pred = i.immediate8() & 7;
+            if i.op1_kind() == OpKind::Register
+                && i.op1_register().is_xmm()
+                && (ctx.xmm_all_zero & (1u16 << i.op1_register().number())) != 0
+                && let Some(base) = match pred {
+                    0 => Some(0x4ea0_d800u32), // fcmeq #0.0
+                    1 => Some(0x4ea0_e800u32), // fcmlt #0.0
+                    2 => Some(0x6ea0_d800u32), // fcmle #0.0
+                    _ => None,
+                }
+            {
+                a.emit(base | ty | (d << 5) | out_v);
+                if dst_host.is_none() {
+                    a.vstr_uimm(14, 17, off::xmm(dst_num), 128);
+                }
+                return Outcome::keep();
+            }
             let Some(s) = load_xmm(a, i, 1, 128, 15, ctx) else {
                 return Outcome::UNHANDLED;
             };
-            let out_v = dst_host.unwrap_or(14);
-            let pred = i.immediate8() & 7;
             let same_src = d == s
                 || (i.op1_kind() == OpKind::Register
                     && i.op1_register().is_xmm()
