@@ -4855,4 +4855,54 @@ fn v2_wave10_review_regression_guards() {
         "emit_setcc MUST re-materialize x12 AFTER `blr x10` flush and BEFORE `strb w6, [x12]`, got {:08x?}",
         hot_setp
     );
+
+    // Signoff Fix #4 (CRITICAL-4 Pass 2 `saw_plain_rsp_fault`): bracketed `[rsp + disp]`
+    // `XCHG` must stay faulting in Pass 2 as well — both for alignment faults (`[rsp+2]`)
+    // and for read-only write faults (`xchg eax, [rsp+4]` where memory is op1!).
+    let xchg_rsp_br_align = [
+        0x89, 0x1c, 0x24, // mov [rsp], ebx
+        0x89, 0x5c, 0x24, 0x10, // mov [rsp+0x10], ebx
+        0x44, 0x39, 0xc2, // cmp edx, r8d
+        0x87, 0x44, 0x24, 0x02, // xchg dword ptr [rsp+2], eax (unaligned atomic -> MUST fault!)
+        0x31, 0xc0,
+        0xc3,
+    ];
+    let b_xba = compile_with(mt_cfg, 0x14000_4000, &xchg_rsp_br_align);
+    assert!(
+        preserves_cmp_flags(&b_xba),
+        "Pass 2 bracketed `xchg dword ptr [rsp+2], eax` must stay faulting, recipes={:?} code={:08x?}",
+        b_xba.flag_recipes,
+        b_xba.code
+    );
+    let mut mov_rsp_br_align = xchg_rsp_br_align;
+    mov_rsp_br_align[10] = 0x89; // positive control: plain `mov dword ptr [rsp+2], eax` -> non-faulting
+    let b_mba = compile_with(mt_cfg, 0x14000_4000, &mov_rsp_br_align);
+    assert!(
+        !preserves_cmp_flags(&b_mba),
+        "Pass 2 positive control: plain bracketed `mov [rsp+2], eax` should be non-faulting, recipes={:?}",
+        b_mba.flag_recipes
+    );
+
+    let xchg_rsp_br_ro = [
+        0x8b, 0x1c, 0x24, // mov ebx, [rsp] (read-only proof [0, 4))
+        0x8b, 0x5c, 0x24, 0x10, // mov ebx, [rsp+0x10] (read-only proof [0, 0x14))
+        0x44, 0x39, 0xc2, // cmp edx, r8d
+        0x87, 0x44, 0x24, 0x04, // xchg dword ptr [rsp+4], eax (writes memory -> MUST fault on RO!)
+        0x31, 0xc0,
+        0xc3,
+    ];
+    let b_xbro = compile_with(mt_cfg, 0x14000_4000, &xchg_rsp_br_ro);
+    assert!(
+        preserves_cmp_flags(&b_xbro),
+        "Pass 2 bracketed `xchg [rsp+4], eax` after RO loads must stay faulting, recipes={:?}",
+        b_xbro.flag_recipes
+    );
+    let mut mov_rsp_br_ro = xchg_rsp_br_ro;
+    mov_rsp_br_ro[10] = 0x8b; // positive control: plain `mov eax, dword ptr [rsp+4]` -> non-faulting
+    let b_mbro = compile_with(mt_cfg, 0x14000_4000, &mov_rsp_br_ro);
+    assert!(
+        !preserves_cmp_flags(&b_mbro),
+        "Pass 2 positive control: plain bracketed `mov eax, [rsp+4]` should be non-faulting, recipes={:?}",
+        b_mbro.flag_recipes
+    );
 }

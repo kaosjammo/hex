@@ -2093,21 +2093,42 @@ pub(crate) fn analyse_v2_into(
                 w_hi = 0;
             }
             let m = i.mnemonic();
+            let atomic_p2 = is_atomic_mem(i);
             let plain_rsp = faults_arr[k]
                 && i.memory_base() == Reg::RSP
                 && i.memory_index() == Reg::None
                 && i.segment_prefix() == Reg::None
                 && !i.is_stack_instruction()
                 && !i.is_string_instruction()
-                && !i.has_lock_prefix()
+                && !atomic_p2
+                && !(matches!(m, Bt | Bts | Btr | Btc) && i.op1_kind() == OpKind::Register)
                 && !matches!(
                     m,
-                    Div | Idiv | Movaps | Movapd | Movdqa | Vmovaps | Vmovapd | Vmovdqa
-                        | Movntdq | Movntps | Movntpd | Movnti
+                    Div | Idiv
+                        | Movaps
+                        | Movapd
+                        | Movdqa
+                        | Vmovaps
+                        | Vmovapd
+                        | Vmovdqa
+                        | Movntdq
+                        | Movntps
+                        | Movntpd
+                        | Movnti
+                        | Ldmxcsr
+                        | Vldmxcsr
+                        | Fxrstor
+                        | Fxrstor64
+                        | Xrstor
+                        | Xrstor64
                 );
             if plain_rsp {
                 let sz = i.memory_size().size() as i64;
                 let disp = i.memory_displacement64() as i64;
+                let no_align_fault = !may_align_fault
+                    || sz <= 1
+                    || sz >= 16
+                    || !rsp_escaped.get(k).copied().unwrap_or(true);
                 if (1..=16).contains(&sz) && (-32768..=32768).contains(&disp) {
                     let end = disp + sz;
                     let is_write = i.op0_kind() == OpKind::Memory
@@ -2118,7 +2139,7 @@ pub(crate) fn analyse_v2_into(
                                 | Prefetcht2 | Prefetchnta | Prefetchw
                         );
                     if is_write {
-                        if w_lo < w_hi && disp >= w_lo && end <= w_hi {
+                        if no_align_fault && w_lo < w_hi && disp >= w_lo && end <= w_hi {
                             faults_arr[k] = false;
                         } else if w_lo == w_hi {
                             w_lo = disp;
@@ -2143,8 +2164,9 @@ pub(crate) fn analyse_v2_into(
                             }
                         }
                     } else {
-                        if (r_lo < r_hi && disp >= r_lo && end <= r_hi)
-                            || (w_lo < w_hi && disp >= w_lo && end <= w_hi)
+                        if no_align_fault
+                            && ((r_lo < r_hi && disp >= r_lo && end <= r_hi)
+                                || (w_lo < w_hi && disp >= w_lo && end <= w_hi))
                         {
                             faults_arr[k] = false;
                         } else if r_lo == r_hi {
@@ -2173,6 +2195,7 @@ pub(crate) fn analyse_v2_into(
             if touches_rsp
                 || i.flow_control() != FlowControl::Next
                 || t.unsupported == Some(i.ip())
+                || atomic_p2
             {
                 r_lo = 0;
                 r_hi = 0;
