@@ -1358,7 +1358,8 @@ pub(crate) fn analyse_v2_into(
                             | Xrstors64
                             | Call
                             | Jmp
-                    );
+                    ) || crate::v2::x87_waits(m)
+                        || crate::v2::handles_mmx(i);
                 let align_ok = if sz <= 1 {
                     true
                 } else if sz < 16 {
@@ -1556,6 +1557,8 @@ pub(crate) fn analyse_v2_into(
             && !mk.is_stack()
             && !atomic_k
             && !matches!(i.mnemonic(), Div | Idiv)
+            && !crate::v2::x87_waits(i.mnemonic())
+            && !crate::v2::handles_mmx(i)
             && i.segment_prefix() == iced_x86::Register::None
             && i.memory_base().is_gpr64()
             && i.memory_index() == iced_x86::Register::None
@@ -1646,6 +1649,8 @@ pub(crate) fn analyse_v2_into(
             && !i.is_stack_instruction()
             && !atomic_k
             && !matches!(i.mnemonic(), Div | Idiv | Movaps | Movapd | Movdqa)
+            && !crate::v2::x87_waits(i.mnemonic())
+            && !crate::v2::handles_mmx(i)
             && i.segment_prefix() == iced_x86::Register::None
             && i.memory_base().is_gpr64()
             && i.memory_index().is_gpr64()
@@ -2103,6 +2108,8 @@ pub(crate) fn analyse_v2_into(
                 && !i.is_stack_instruction()
                 && !i.is_string_instruction()
                 && !atomic_p2
+                && !crate::v2::x87_waits(m)
+                && !crate::v2::handles_mmx(i)
                 && !(matches!(m, Bt | Bts | Btr | Btc) && i.op1_kind() == OpKind::Register)
                 && !matches!(
                     m,
@@ -3315,6 +3322,19 @@ pub(crate) fn analyse_v2_into(
                     && i0.memory_base() == iced_x86::Register::RSP
                     && i0.memory_index() == iced_x86::Register::None
                     && i0.segment_prefix() == iced_x86::Register::None
+                    && !is_atomic_mem(i0)
+                    && !crate::v2::x87_waits(m0)
+                    && !crate::v2::handles_mmx(i0)
+                    && !matches!(
+                        m0,
+                        Div | Idiv
+                            | Ldmxcsr
+                            | Vldmxcsr
+                            | Fxrstor
+                            | Fxrstor64
+                            | Xrstor
+                            | Xrstor64
+                    )
                     && (!needs_a16 || (disp0 & 15) == 0)
                     && no_align;
                 let rsp_invariant = plain_rsp0

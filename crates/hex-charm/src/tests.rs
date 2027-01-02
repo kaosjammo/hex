@@ -5105,3 +5105,155 @@ fn v2_wave10_review_regression_guards() {
         b_mbro.flag_recipes
     );
 }
+
+#[test]
+fn v2_unified_v050_cross_branch_soundness_guards() {
+    let mut mt_cfg = CharmConfig::default();
+    mt_cfg.dead_flags = true;
+    mt_cfg.reg_pinning = true;
+    mt_cfg.trace_fusion = true;
+    mt_cfg.has_lrcpc = true;
+    mt_cfg.has_lse = true;
+    mt_cfg.single_thread = false;
+    mt_cfg.escape_tso = true;
+    mt_cfg.max_trace_blocks = 12;
+    mt_cfg.max_trace_insns = 96;
+    mt_cfg.img_anchor = 0x140a0_0000;
+
+    let compile_with = |cfg: CharmConfig, base: u64, code: &[u8]| {
+        v2::compile_trace_dedup(
+            base,
+            cfg,
+            true,
+            |va, out| {
+                if va >= base && va < base + code.len() as u64 {
+                    let off = (va - base) as usize;
+                    let n = (code.len() - off).min(out.len());
+                    out[..n].copy_from_slice(&code[off..off + n]);
+                    n
+                } else {
+                    0
+                }
+            },
+            |_| false,
+            |_| false,
+            |_| false,
+            |_| false,
+        )
+    };
+    let preserves_cmp_flags = |b: &CompiledCharm| {
+        b.flag_recipes
+            .iter()
+            .any(|&(_, r)| r.op == hex_state::FlagOp::Cmp)
+            || b.code[..b.cold_offset / 4].contains(&0xf818_0209)
+    };
+
+    // 1. Area 2: RIP-relative MMX (`movq mm0, [rip+disp]`) and waiting x87 (`fld qword [rip+disp]`)
+    // sharing a 4 KiB page with an earlier RIP-relative `mov` MUST stay faulting (#MF/#XM)!
+    // 0x4000: mov rax, [0x140005000] (48 8b 05 f9 0f 00 00, 7B -> next 0x4007)
+    // 0x4007: cmp edx, r8d           (44 39 c2, 3B -> next 0x400a)
+    // 0x400a: movq mm0, [0x140005008](0f 6f 05 f7 0f 00 00, 7B -> next 0x4011, 0x4011+0xff7=0x5008)
+    // 0x4011: xor eax, eax; ret      (31 c0 c3)
+    let rip_mmx_same_page = [
+        0x48, 0x8b, 0x05, 0xf9, 0x0f, 0x00, 0x00, // mov rax, [rip+0xff9] -> 0x140005000
+        0x44, 0x39, 0xc2, // cmp edx, r8d
+        0x0f, 0x6f, 0x05, 0xf7, 0x0f, 0x00, 0x00, // movq mm0, [rip+0xff7] -> 0x140005008
+        0x31, 0xc0, 0xc3,
+    ];
+    let b_rmmx = compile_with(mt_cfg, 0x14000_4000, &rip_mmx_same_page);
+    assert!(
+        preserves_cmp_flags(&b_rmmx),
+        "RIP-relative MMX load on same 4 KiB page must stay faulting (#MF), recipes={:?}",
+        b_rmmx.flag_recipes
+    );
+
+    // 0x400a: fld qword ptr [0x140005008] (dd 05 f8 0f 00 00, 6B -> next 0x4010, 0x4010+0xff8=0x5008)
+    let rip_x87_same_page = [
+        0x48, 0x8b, 0x05, 0xf9, 0x0f, 0x00, 0x00, // mov rax, [rip+0xff9] -> 0x140005000
+        0x44, 0x39, 0xc2, // cmp edx, r8d
+        0xdd, 0x05, 0xf8, 0x0f, 0x00, 0x00, // fld qword ptr [rip+0xff8] -> 0x140005008
+        0x31, 0xc0, 0xc3,
+    ];
+    let b_rx87 = compile_with(mt_cfg, 0x14000_4000, &rip_x87_same_page);
+    assert!(
+        preserves_cmp_flags(&b_rx87),
+        "RIP-relative waiting x87 load on same 4 KiB page must stay faulting (#MF), recipes={:?}",
+        b_rx87.flag_recipes
+    );
+
+    // Positive control: plain `mov rcx, [0x140005008]` on same 4 KiB page IS non-faulting!
+    let rip_mov_same_page = [
+        0x48, 0x8b, 0x05, 0xf9, 0x0f, 0x00, 0x00, // mov rax, [rip+0xff9] -> 0x140005000
+        0x44, 0x39, 0xc2, // cmp edx, r8d
+        0x48, 0x8b, 0x0d, 0xf7, 0x0f, 0x00, 0x00, // mov rcx, [rip+0xff7] -> 0x140005008
+        0x31, 0xc0, 0xc3,
+    ];
+    let b_rmov = compile_with(mt_cfg, 0x14000_4000, &rip_mov_same_page);
+    assert!(
+        !preserves_cmp_flags(&b_rmov),
+        "positive control: plain RIP-relative mov on same 4 KiB page should be non-faulting, recipes={:?}",
+        b_rmov.flag_recipes
+    );
+
+    // 2. Area 2: Bracketed `[rsp+8]` waiting x87 (`fld qword ptr [rsp+8]`) MUST stay faulting
+    // in both Pass 1 and Pass 2 (positive control: plain `mov rax, [rsp+8]` is non-faulting).
+    let rsp_x87_br = [
+        0x48, 0x8b, 0x1c, 0x24, // mov rbx, [rsp]
+        0x48, 0x8b, 0x5c, 0x24, 0x10, // mov rbx, [rsp+0x10]
+        0x44, 0x39, 0xc2, // cmp edx, r8d
+        0xdd, 0x44, 0x24, 0x08, // fld qword ptr [rsp+8] (waiting x87 -> MUST fault!)
+        0x31, 0xc0, 0xc3,
+    ];
+    let b_rsp_x87 = compile_with(mt_cfg, 0x14000_4000, &rsp_x87_br);
+    assert!(
+        preserves_cmp_flags(&b_rsp_x87),
+        "bracketed `[rsp+8]` waiting x87 load must stay faulting (#MF), recipes={:?}",
+        b_rsp_x87.flag_recipes
+    );
+    let rsp_mov_br = [
+        0x48, 0x8b, 0x1c, 0x24, // mov rbx, [rsp]
+        0x48, 0x8b, 0x5c, 0x24, 0x10, // mov rbx, [rsp+0x10]
+        0x44, 0x39, 0xc2, // cmp edx, r8d
+        0x48, 0x8b, 0x44, 0x24, 0x08, // mov rax, [rsp+8]
+        0x31, 0xc0, 0xc3,
+    ];
+    let b_rsp_mov = compile_with(mt_cfg, 0x14000_4000, &rsp_mov_br);
+    assert!(
+        !preserves_cmp_flags(&b_rsp_mov),
+        "positive control: bracketed `[rsp+8]` plain mov should be non-faulting, recipes={:?}",
+        b_rsp_mov.flag_recipes
+    );
+
+    // 3. Area 4: `rsp_pub_escaped` folds into `rsp_escaped`, so after `lock add [rdi], 1`,
+    // `[rsp+8]` must NOT forward via `MemValCache` across an intervening non-RSP load!
+    // (Positive control: without `lock`, `[rsp+8]` forwards directly from `ebx` -> `ecx`.)
+    let lock_then_rsp_load = [
+        0x89, 0x5c, 0x24, 0x08, // mov [rsp+8], ebx
+        0xf0, 0x83, 0x07, 0x01, // lock add dword ptr [rdi], 1 (sets rsp_pub_escaped = true!)
+        0x8b, 0x16, // mov edx, [rsi] (intervening non-RSP load)
+        0x8b, 0x4c, 0x24, 0x08, // mov ecx, [rsp+8] (MUST load ordered, NOT forward ebx!)
+        0xc3,
+    ];
+    let b_ltrl = compile_with(mt_cfg, 0x14000_4000, &lock_then_rsp_load);
+    let hot_ltrl = &b_ltrl.code[..b_ltrl.cold_offset / 4];
+    // Ordered 32-bit `ldapr w0, [x12/x15]` or `dmb ishld` (`0xb8bf_c...` = ldapr w*):
+    assert!(
+        hot_ltrl.contains(&0xb8bf_c180) || hot_ltrl.contains(&0xb8bf_c1e0),
+        "mov ecx, [rsp+8] after `lock add` must emit ordered LDAPR w0 (not MemValCache forward), got {:08x?}",
+        hot_ltrl
+    );
+    let unlocked_rsp_load = [
+        0x89, 0x5c, 0x24, 0x08, // mov [rsp+8], ebx
+        0x83, 0x07, 0x01, // add dword ptr [rdi], 1 (no lock -> stack stays private!)
+        0x8b, 0x16, // mov edx, [rsi]
+        0x8b, 0x4c, 0x24, 0x08, // mov ecx, [rsp+8] (forwarded from ebx via MemValCache!)
+        0xc3,
+    ];
+    let b_url = compile_with(mt_cfg, 0x14000_4000, &unlocked_rsp_load);
+    let hot_url = &b_url.code[..b_url.cold_offset / 4];
+    assert!(
+        !hot_url.contains(&0xb8bf_c180) && !hot_url.contains(&0xb8bf_c1e0),
+        "positive control: unlocked stack load should forward/stay barrier-free, got {:08x?}",
+        hot_url
+    );
+}

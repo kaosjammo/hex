@@ -6165,6 +6165,14 @@ pub fn compile_trace_into_scratch(
                 }
             }
         }
+        // Maintain the invariant `rsp_escaped[k] >= rsp_pub_escaped[k]` so thread-published
+        // stacks (e.g. after LOCK/SYSCALL/INT/REP) are never treated as thread-private by
+        // `is_priv_stack`, `MemValCache`, `x87::window`, or `publish_alt` (`priv_reach`).
+        for k in 0..n_insns {
+            if rsp_pub_escaped[k] {
+                rsp_escaped[k] = true;
+            }
+        }
     }
     let mut allow_dec_t2 = true;
     let mut allow_cf_bridge = true;
@@ -6737,7 +6745,7 @@ pub fn compile_trace_into_scratch(
                 t,
                 &unique_pred,
                 &ro_safe,
-                &rsp_escaped,
+                &rsp_pub_escaped,
                 may_align_fault,
                 true,
                 !cfg.strict_fp_nan,
@@ -10974,7 +10982,8 @@ pub fn compile_trace_into_scratch(
         && cold_fp_cmps.is_empty()
         && cold_fp_cvts.is_empty()
         && cold_fp_daz.is_empty()
-        && cold_divs.is_empty();
+        && cold_divs.is_empty()
+        && scalar_misses.is_empty();
     let peel_guard = if has_live { live_buf.loop_peel_len as usize } else { 0 };
     for (bi, &(at, j)) in branches.as_slice().iter().enumerate() {
         let mut target_pos = offsets[j];
