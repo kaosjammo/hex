@@ -1970,7 +1970,18 @@ fn try_emit_split_inner(
     let hot_size = hot_bytes.checked_add(3).ok_or(EmitError::TooLarge)? & !3;
     let cold_size = cold_bytes.checked_add(3).ok_or(EmitError::TooLarge)? & !3;
     let oversize = hot_size + cold_size + SLAB_REVOKE_BYTES > CHUNK;
-    let cap = (hot_size + cold_size + if oversize { 0 } else { SLAB_REVOKE_BYTES })
+    let base_cap = (hot_size + cold_size)
+        .checked_add(SLAB - 1)
+        .ok_or(EmitError::TooLarge)?
+        & !(SLAB - 1);
+    let has_revoke = !oversize
+        || prepend_nop
+        || hot_size
+            .checked_add(cold_size)
+            .and_then(|s| s.checked_add(SLAB_REVOKE_BYTES))
+            .is_some_and(|s| s <= base_cap);
+    let revoke_bytes = if has_revoke { SLAB_REVOKE_BYTES } else { 0 };
+    let cap = (hot_size + cold_size + revoke_bytes)
         .checked_add(SLAB - 1)
         .ok_or(EmitError::TooLarge)?
         & !(SLAB - 1);
@@ -2031,7 +2042,7 @@ fn try_emit_split_inner(
                     CACHE.with(|t| t.mapping -= cap);
                     return Err(EmitError::MapFailed);
                 }
-                if !oversize {
+                if has_revoke {
                     unsafe {
                         core::ptr::copy_nonoverlapping(
                             REVOKE_STUB.as_ptr(),
@@ -2066,11 +2077,7 @@ fn try_emit_split_inner(
                         next: None,
                     })
                 };
-                let hot_addr = if oversize {
-                    base
-                } else {
-                    base + SLAB_REVOKE_BYTES
-                };
+                let hot_addr = base + revoke_bytes;
                 let cold_addr = if oversize {
                     hot_addr + hot_size
                 } else {
