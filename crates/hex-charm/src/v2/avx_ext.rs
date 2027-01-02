@@ -235,6 +235,14 @@ pub(super) fn supports(i: &I, has_crypto: bool) -> bool {
                     || i.op1_kind() == OpKind::Memory)
         }
 
+        Vphminposuw => {
+            i.op_count() == 2
+                && i.op0_kind() == OpKind::Register
+                && i.op0_register().is_xmm()
+                && ((i.op1_kind() == OpKind::Register && i.op1_register().is_xmm())
+                    || i.op1_kind() == OpKind::Memory)
+        }
+
         // Packed unary abs / conversions / reciprocal approximations
         Vpabsb | Vpabsw | Vpabsd | Vcvttps2dq | Vcvtps2dq | Vrcpps | Vrsqrtps => {
             i.op_count() == 2
@@ -590,6 +598,14 @@ pub(super) fn emit(
     }
     if matches!(m, Vrcpps | Vrcpss | Vrsqrtps | Vrsqrtss) {
         return emit_vrcp_rsqrt(a, i, ctx);
+    }
+    if m == Vphminposuw {
+        let d_num = i.op0_register().number();
+        let s = load_avx_lane(a, i, 1, false, 14, ctx);
+        super::isa::emit_phminposuw_body(a, s);
+        store_avx_lane(a, d_num, false, 15);
+        zero_ymm_hi(a, d_num);
+        return Outcome::keep();
     }
     if matches!(m, Vdpps | Vdppd) {
         return emit_vdp(a, i, ctx);

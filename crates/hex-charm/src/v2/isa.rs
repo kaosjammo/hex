@@ -137,7 +137,8 @@ pub(crate) fn supports(i: &I, has_crypto: bool) -> bool {
         }
         // SSSE3 + SSE4.1 128-bit XMM ops (MMX forms are routed via handles_mmx)
         Pshufb | Phsubw | Phsubd | Phaddsw | Phsubsw | Psignb | Psignw | Psignd | Pmaddubsw
-        | Pmulhrsw | Packusdw | Pmuldq | Pabsb | Pabsw | Pabsd | Phaddw | Phaddd | Pmovsxbw
+        | Pmulhrsw | Packusdw | Pmuldq | Phminposuw | Pabsb | Pabsw | Pabsd | Phaddw | Phaddd
+        | Pmovsxbw
         | Pmovsxbd | Pmovsxbq | Pmovsxwd | Pmovsxwq | Pmovsxdq | Pmovzxbw | Pmovzxbd | Pmovzxbq
         | Pmovzxwd | Pmovzxwq | Pmovzxdq | Pmulld | Pmaxsb | Pminsb | Pmaxsd | Pminsd | Pmaxuw
         | Pminuw | Pmaxud | Pminud | Pcmpeqq | Pcmpgtq | Ptest => {
@@ -464,7 +465,8 @@ pub(super) fn emit_ext(
         Pcmpestri | Pcmpestrm | Pcmpistri | Pcmpistrm => emit_pcmpstr(a, i, ctx),
         Pshufb | Pabsb | Pabsw | Pabsd | Palignr | Phaddw | Phaddd | Phaddsw | Phsubw | Phsubd
         | Phsubsw | Psignb | Psignw | Psignd | Pmaddubsw | Pmulhrsw | Packusdw | Pmuldq
-        | Pmovsxbw | Pmovsxbd | Pmovsxbq | Pmovsxwd | Pmovsxwq | Pmovsxdq | Pmovzxbw | Pmovzxbd
+        | Phminposuw | Pmovsxbw | Pmovsxbd | Pmovsxbq | Pmovsxwd | Pmovsxwq | Pmovsxdq | Pmovzxbw
+        | Pmovzxbd
         | Pmovzxbq | Pmovzxwd | Pmovzxwq | Pmovzxdq | Pmulld | Pmaxsb | Pminsb | Pmaxsd | Pminsd
         | Pmaxuw | Pminuw | Pmaxud | Pminud | Pcmpeqq | Pcmpgtq | Pinsrb | Pinsrw | Pinsrd
         | Pinsrq | Pextrb | Pextrw | Pextrd | Pextrq | Ptest | Pblendw | Blendps | Blendpd
@@ -701,6 +703,24 @@ fn emit_crc32(a: &mut Asm, i: &I, ctx: EmitCtx) -> Outcome {
     Outcome::clobber()
 }
 
+/// Emit the horizontal unsigned 16-bit minimum + lowest lane index (`PHMINPOSUW`/`VPHMINPOSUW`)
+/// for 8×u16 input in `v(s)` (`s <= 14`), writing `{min_val, min_idx, 0, 0, 0, 0, 0, 0}` to `v15`.
+/// Does not clobber `v(s)` or `v14`.
+pub(super) fn emit_phminposuw_body(a: &mut Asm, s: u32) {
+    debug_assert!(s <= 14);
+    a.emit(0x6e71_a800 | (s << 5) | 15); // uminv h15, v(s).8h
+    a.emit(0x0e02_3c00 | (15 << 5) | T1); // umov w(T1), v15.h[0] (zero-extended min_val)
+    a.emit(0x4e02_0400 | (15 << 5) | 15); // dup v15.8h, v15.h[0]
+    a.emit(0x6e60_8c00 | (15 << 16) | (s << 5) | 15); // cmeq v15.8h, v(s).8h, v15.8h
+    a.emit(0x0f08_8400 | (15 << 5) | 15); // shrn v15.8b, v15.8h, #8
+    a.emit(0x9e66_0000 | (15 << 5) | T0); // fmov x(T0), d15
+    a.emit(0xdac0_0000 | (T0 << 5) | T0); // rbit x(T0), x(T0)
+    a.emit(0xdac0_1000 | (T0 << 5) | T0); // clz x(T0), x(T0) (8 * min_idx)
+    a.emit(0xd343_fc00 | (T0 << 5) | T0); // lsr x(T0), x(T0), #3 (min_idx in 0..=7)
+    a.emit(0xaa00_4000 | (T0 << 16) | (T1 << 5) | T0); // orr x(T0), x(T1), x(T0), lsl #16
+    a.emit(0x9e67_0000 | (T0 << 5) | 15); // fmov d15, x(T0) (zeroes bits 127:64)
+}
+
 pub(super) fn load_xmm_any(a: &mut Asm, i: &I, op: u32, w: u32, scratch: u32, ctx: EmitCtx) -> u32 {
     if i.op_kind(op) == OpKind::Register {
         let r = i.op_register(op);
@@ -880,6 +900,13 @@ fn emit_sse4(a: &mut Asm, i: &I, mask: u32, ctx: EmitCtx) -> Outcome {
             _ => unreachable!(),
         }
         store_xmm_any(a, d_reg, d);
+        return Outcome::keep();
+    }
+
+    if m == Phminposuw {
+        let s = load_xmm_any(a, i, 1, 128, 14, ctx);
+        emit_phminposuw_body(a, s);
+        store_xmm_any(a, d_reg, 15);
         return Outcome::keep();
     }
 

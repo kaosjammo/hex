@@ -2444,6 +2444,58 @@ fn realworld_p0_xmm_alias_ssse3_and_mmx(
         run_mmx(o, &[0x0f, 0x3a, 0x0f, 0xc0, imm]); // palignr mm0, mm0, imm
         run_mmx(o, &[0x0f, 0x3a, 0x0f, 0x46, 0x08, imm]); // palignr mm0, [rsi+8], imm
     }
+
+    // ---- Phminposuw & Vphminposuw (libx264 motion estimation) ----
+    // Cover every winning lane 0..=7, tie-breaking (lowest index wins), 0x0000 & 0xffff extremes,
+    // aliased dst==src, spilled xmm14/15, memory operands, exact libx264 bytes, and YMM upper zeroing.
+    let phmin_vecs: [[u16; 8]; 10] = [
+        [0x0000, 0x0001, 0x0002, 0x0003, 0x0004, 0x0005, 0x0006, 0x0007], // min at lane 0 (0x0000)
+        [0x9000, 0x0011, 0x8000, 0x7000, 0x6000, 0x5000, 0x4000, 0x3000], // min at lane 1
+        [0x9000, 0x8000, 0x0022, 0x7000, 0x6000, 0x5000, 0x4000, 0x3000], // min at lane 2
+        [0x9000, 0x8000, 0x7000, 0x0033, 0x6000, 0x5000, 0x4000, 0x3000], // min at lane 3
+        [0x9000, 0x8000, 0x7000, 0x6000, 0x0044, 0x5000, 0x4000, 0x3000], // min at lane 4
+        [0x9000, 0x8000, 0x7000, 0x6000, 0x5000, 0x0055, 0x4000, 0x3000], // min at lane 5
+        [0x9000, 0x8000, 0x7000, 0x6000, 0x5000, 0x4000, 0x0066, 0x3000], // min at lane 6
+        [0xffff, 0xfffe, 0xfffd, 0xfffc, 0xfffb, 0xfffa, 0xfff9, 0x8000], // min at lane 7 (unsigned > 0x7fff!)
+        [0xffff, 0xffff, 0x1234, 0x5678, 0x1234, 0x1234, 0xffff, 0x1234], // ties at lanes 2,4,5,7 -> lane 2 wins
+        [0xffff, 0xffff, 0xffff, 0xffff, 0xffff, 0xffff, 0xffff, 0xffff], // all 0xffff -> lane 0 wins
+    ];
+    let pack_u16s = |lanes: [u16; 8]| -> [u64; 2] {
+        let mut b = [0u8; 16];
+        for (idx, v) in lanes.iter().enumerate() {
+            b[idx * 2..idx * 2 + 2].copy_from_slice(&v.to_le_bytes());
+        }
+        [
+            u64::from_le_bytes(b[0..8].try_into().unwrap()),
+            u64::from_le_bytes(b[8..16].try_into().unwrap()),
+        ]
+    };
+    for &lanes in &phmin_vecs {
+        let v = pack_u16s(lanes);
+        let mut t = base.clone();
+        for r in [0usize, 7, 13, 14, 15] {
+            t.state.xmm[r] = v;
+            t.state.ymm_hi[r] = [0xdead_beef_cafe_babe, 0x1122_3344_5566_7788];
+        }
+        t.mem[512..520].copy_from_slice(&v[0].to_le_bytes());
+        t.mem[520..528].copy_from_slice(&v[1].to_le_bytes());
+        // Exact libx264 instruction: `vphminposuw xmm7, xmm7` (`c4 e2 79 41 ff`)
+        o.check(&t, &[0xc4, 0xe2, 0x79, 0x41, 0xff]);
+        // Legacy SSE4.1 `phminposuw` + VEX `vphminposuw` across resident, aliased, spilled, and mem
+        for &(d, s) in &[(0u8, 7u8), (7, 7), (13, 14), (14, 14), (15, 14), (14, 15)] {
+            o.check(&t, &legacy_rr(Some(0x66), &[0x0f, 0x38], 0x41, d, s, None));
+            let r_bit = if d >= 8 { 0 } else { 0x80 };
+            let b_bit = if s >= 8 { 0 } else { 0x20 };
+            let modrm = 0xc0 | ((d & 7) << 3) | (s & 7);
+            o.check(&t, &[0xc4, r_bit | 0x40 | b_bit | 0x02, 0x79, 0x41, modrm]);
+        }
+        for &d in &[0u8, 7, 13, 14, 15] {
+            o.check(&t, &legacy_rm_rsi(Some(0x66), &[0x0f, 0x38], 0x41, d, None));
+            let r_bit = if d >= 8 { 0 } else { 0x80 };
+            let modrm = ((d & 7) << 3) | 6; // [rsi]
+            o.check(&t, &[0xc4, r_bit | 0x60 | 0x02, 0x79, 0x41, modrm]);
+        }
+    }
 }
 
 // FNINIT leaves the physical contents of empty registers unspecified.
