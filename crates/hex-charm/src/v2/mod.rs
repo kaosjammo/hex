@@ -2516,6 +2516,21 @@ fn xmm_transfer_insn(
     (xn, x64, x96)
 }
 
+/// Returns `true` when an IP-relative read-only load satisfies its required alignment
+/// (16B for `MOVAPS/APD/DQA/NTDQA` and 128-bit aligned VEX loads; 32B for 256-bit aligned VEX loads).
+#[inline]
+fn ro_load_align_ok(ins: &iced_x86::Instruction) -> bool {
+    let va = ins.memory_displacement64();
+    match ins.mnemonic() {
+        Movaps | Movapd | Movdqa | Movntdqa => (va & 15) == 0,
+        Vmovaps | Vmovapd | Vmovdqa | Vmovntdqa => {
+            let align_mask = if ins.memory_size().size() > 16 { 31 } else { 15 };
+            (va & align_mask) == 0
+        }
+        _ => true,
+    }
+}
+
 /// Peek up to `max_insns` instructions at a read-only `.text` exit target (following up to
 /// `depth` conditional branch splits) to compute exact incoming XMM liveness `(nan, h64, h96)`.
 /// Every peeked byte range is recorded into `peek_ranges` for 100% SMC soundness.
@@ -2557,8 +2572,14 @@ where
             && (i.op0_kind() != OpKind::Memory || matches!(m, Cmp | Test | Bt | Call | Jmp))
             && !i.is_string_instruction()
             && is_readonly(i.memory_displacement64())
-            && (!matches!(m, Movaps | Movapd | Movdqa) || (i.memory_displacement64() & 15) == 0)
-            && !matches!(m, Call | Jmp);
+            && ro_load_align_ok(&i)
+            && !matches!(
+                m,
+                Call | Jmp
+                    | Ldmxcsr | Vldmxcsr
+                    | Fxrstor | Fxrstor64
+                    | Xrstor | Xrstor64 | Xrstors | Xrstors64
+            );
         let faults = (can_fault(&i) && !i_ro)
             || matches!(
                 m,
@@ -5101,6 +5122,14 @@ fn emit_spec_fp_restore(a: &mut Asm, save_mask: u16, xmm_remap: [u8; 2]) {
 
 /// Partition straight-line zero-`MRS-FPSR` pipelined `FCCMP`/`FCMEQ` speculative FP windows.
 /// Returns `(in_win, win_start_save, win_end_info)` indexed by instruction index `k`.
+pub(crate) fn may_deopt_in_leaf(i: &iced_x86::Instruction) -> bool {
+    is_spec_fp_arith(i).is_some()
+        || matches!(
+            i.mnemonic(),
+            Ldmxcsr | Vldmxcsr | Fxrstor | Fxrstor64 | Xrstor | Xrstor64 | Div | Idiv
+        )
+}
+
 fn compute_spec_fp_windows(
     t: &Trace,
     live: Option<&liveness::V2Live>,
@@ -5851,10 +5880,14 @@ pub fn compile_trace_into_scratch(
                 && is_readonly(ins.memory_displacement64())
             {
                 ro_load[idx] = true;
-                let align_ok = !matches!(ins.mnemonic(), Movaps | Movapd | Movdqa)
-                    || (ins.memory_displacement64() & 15) == 0;
-                if align_ok
-                    && !matches!(ins.mnemonic(), Call | Jmp)
+                if ro_load_align_ok(ins)
+                    && !matches!(
+                        ins.mnemonic(),
+                        Call | Jmp
+                            | Ldmxcsr | Vldmxcsr
+                            | Fxrstor | Fxrstor64
+                            | Xrstor | Xrstor64 | Xrstors | Xrstors64
+                    )
                     && !handles_mmx(ins)
                     && !x87::waits(ins.mnemonic())
                 {
@@ -7063,8 +7096,8 @@ pub fn compile_trace_into_scratch(
                 ras_checked = ras_checked_in.get(k).copied().unwrap_or(false);
             }
         }
-        let prev_t0_mem = t0_mem.take();
-        let cur_prev_store = prev_store.take();
+        let mut prev_t0_mem = t0_mem.take();
+        let mut cur_prev_store = prev_store.take();
         let next_pfl_skipped = pfl_phase == 1
             && k + 1 < t.insns.len()
             && (pfl.as_ref().is_some_and(|p| p.skip_steady[k + 1])
@@ -7307,6 +7340,10 @@ pub fn compile_trace_into_scratch(
         }
         if let Some((call_ip, call_len, ret_ip)) = t.leaf_entry_push[k] {
             mem_cache.clear();
+            kill_ea_reg(&mut ea_cache, &mut ea_extra, 15);
+            aligned16_mask &= !(1u16 << hex_state::RSP);
+            prev_t0_mem = None;
+            cur_prev_store = None;
             let push_start = a.pos();
             guest_len += call_len as usize;
             match guest_ranges.last_mut() {

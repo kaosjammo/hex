@@ -5260,3 +5260,402 @@ fn v2_unified_v050_cross_branch_soundness_guards() {
         hot_url
     );
 }
+
+#[test]
+fn realworld_p0_leaf_inlining_and_sp_soundness() {
+    use crate::v2;
+
+    let cfg = CharmConfig {
+        dead_flags: true,
+        reg_pinning: true,
+        trace_fusion: true,
+        escape_tso: false,
+        strict_fp_nan: true,
+        ..Default::default()
+    };
+
+    // 1. Block-exiting leaves (`xgetbv`, `cpuid`, `rdtsc`) MUST NOT be inlined by `try_decode_leaf`:
+    //    `x264_cpu_xgetbv` (`0f 01 d0; 48 c1 e2 20; 48 09 d0; c3`) has `FlowControl::Next` and
+    //    `may_fault == false`, so inlining it omitted the caller's return-address push and crashed
+    //    when standalone post-`xgetbv` `ret` popped garbage from the caller's stack!
+    for (name, callee_bytes) in [
+        (
+            "xgetbv",
+            &[0x0f, 0x01, 0xd0, 0x48, 0xc1, 0xe2, 0x20, 0x48, 0x09, 0xd0, 0xc3][..],
+        ),
+        ("cpuid", &[0x0f, 0xa2, 0xc3][..]),
+        ("rdtsc", &[0x0f, 0x31, 0xc3][..]),
+    ] {
+        let mut img = [0u8; 0x80];
+        // 0x4000: xor ecx, ecx; call 0x4020; mov rdx, rax; ret
+        img[0..11].copy_from_slice(&[
+            0x31, 0xc9, // xor ecx, ecx
+            0xe8, 0x19, 0x00, 0x00, 0x00, // call +0x19 -> 0x4020
+            0x48, 0x89, 0xc2, // mov rdx, rax
+            0xc3, // ret
+        ]);
+        img[0x20..0x20 + callee_bytes.len()].copy_from_slice(callee_bytes);
+        let b = v2::compile_trace_dedup(
+            0x4000,
+            cfg,
+            true,
+            |ip, out| {
+                if ip >= 0x4000 && ip < 0x4080 {
+                    let off = (ip - 0x4000) as usize;
+                    let n = out.len().min(img.len() - off);
+                    out[..n].copy_from_slice(&img[off..off + n]);
+                    n
+                } else {
+                    0
+                }
+            },
+            |_| false,
+            |_| true,
+            |_| false,
+            |_| false,
+        );
+        assert!(
+            !b.insn_map.iter().any(|&(_, ip, _)| ip == 0x4020),
+            "leaf containing block-exiting `{name}` must NOT be inlined into caller trace"
+        );
+        assert!(
+            b.insn_map.iter().any(|&(_, ip, _)| ip == 0x4002),
+            "caller `call {name}` must remain a real CALL instruction"
+        );
+    }
+
+    // 2. Pure register-only FP leaf (`addsd xmm0, xmm1; mulsd xmm0, xmm2; ret`) can trigger
+    //    `ColdFpDeopt` under `strict_fp_nan`, so if inlined it MUST emit `leaf_entry_push`
+    //    (pushing `ret_ip` onto `[RSP]` via `str x6, [x15, #-8]!`, encoding `0xf81f_8de6`).
+    {
+        let mut img = [0u8; 0x80];
+        img[0..8].copy_from_slice(&[
+            0xe8, 0x1b, 0x00, 0x00, 0x00, // 0x4000: call 0x4020
+            0x48, 0x89, 0xc0, // 0x4005: mov rax, rax
+        ]);
+        img[8] = 0xc3; // 0x4008: ret
+        img[0x20..0x29].copy_from_slice(&[
+            0xf2, 0x0f, 0x58, 0xc1, // addsd xmm0, xmm1
+            0xf2, 0x0f, 0x59, 0xc2, // mulsd xmm0, xmm2
+            0xc3, // ret
+        ]);
+        let b = v2::compile_trace_dedup(
+            0x4000,
+            cfg,
+            true,
+            |ip, out| {
+                if ip >= 0x4000 && ip < 0x4080 {
+                    let off = (ip - 0x4000) as usize;
+                    let n = out.len().min(img.len() - off);
+                    out[..n].copy_from_slice(&img[off..off + n]);
+                    n
+                } else {
+                    0
+                }
+            },
+            |_| false,
+            |_| true,
+            |_| false,
+            |_| false,
+        );
+        if b.insn_map.iter().any(|&(_, ip, _)| ip == 0x4020) {
+            assert!(
+                b.code.contains(&0xf81f_8de6),
+                "inlined spec-FP leaf must push caller return address (`str x6, [x15, #-8]!`)"
+            );
+        }
+    }
+
+    // 3. `leaf_entry_push` modifies `x15` (`RSP -= 8`) and MUST invalidate any cached RSP-based
+    //    `EaCache` AND `aligned16_mask` so an inlined callee instruction reading `[rsp+0x5000]`
+    //    (outside 32-bit UImm12 range, so `0x4000` populates `EaCache::BaseDisp(15, 0x5000)` in x12)
+    //    or `movaps xmm1, [rsp]` cannot reuse the pre-push EA or pre-push 16-byte alignment proof!
+    {
+        let mut img = [0u8; 0x80];
+        // 0x4000: mov eax, [rsp+0x5000]; movaps xmm0, [rsp]; call 0x4020; ret
+        img[0..17].copy_from_slice(&[
+            0x8b, 0x84, 0x24, 0x00, 0x50, 0x00, 0x00, // 0x4000: mov eax, [rsp+0x5000] (populates EaCache in x12)
+            0x0f, 0x28, 0x04, 0x24, // 0x4007: movaps xmm0, [rsp] (sets aligned16_mask for RSP)
+            0xe8, 0x10, 0x00, 0x00, 0x00, // 0x400b: call 0x4020 (pre-EC wrapper with leaf_entry_push!)
+            0xc3, // 0x4010: ret
+        ]);
+        // 0x4020: pre-EC wrapper reading `[rsp+0x5000]` + `movaps xmm1, [rsp]` before `call [rip+0x10]` -> EC 0x9000!
+        img[0x20..0x32].copy_from_slice(&[
+            0x8b, 0x8c, 0x24, 0x00, 0x50, 0x00, 0x00, // 0x4020: mov ecx, [rsp+0x5000]
+            0x0f, 0x28, 0x0c, 0x24, // 0x4027: movaps xmm1, [rsp] (RSP shifted by -8 -> MUST re-check alignment!)
+            0xff, 0x15, 0x0f, 0x00, 0x00, 0x00, // 0x402b: call qword ptr [0x4040]
+            0xc3, // 0x4031: ret
+        ]);
+        img[0x40..0x48].copy_from_slice(&0x9000u64.to_le_bytes());
+        let b = v2::compile_trace_dedup(
+            0x4000,
+            cfg,
+            true,
+            |ip, out| {
+                if ip >= 0x4000 && ip < 0x4080 {
+                    let off = (ip - 0x4000) as usize;
+                    let n = out.len().min(img.len() - off);
+                    out[..n].copy_from_slice(&img[off..off + n]);
+                    n
+                } else {
+                    0
+                }
+            },
+            |_| false,
+            |_| true,
+            |ip| ip == 0x9000,
+            |_| false,
+        );
+        let pre_load_off = b
+            .insn_map
+            .iter()
+            .find(|&&(_, ip, _)| ip == 0x4000)
+            .map(|&(off, _, _)| off as usize / 4)
+            .expect("0x4000 mov eax, [rsp+0x5000] must be present");
+        let pre_movaps_off = b
+            .insn_map
+            .iter()
+            .find(|&&(_, ip, _)| ip == 0x4007)
+            .map(|&(off, _, _)| off as usize / 4)
+            .expect("0x4007 movaps xmm0, [rsp] must be present");
+        let push_pos = b
+            .code
+            .iter()
+            .position(|&w| w == 0xf81f_8de6)
+            .expect("expected pre-EC wrapper to inline with leaf_entry_push (`str x6, [x15, #-8]!`)");
+        let load_word_off = b
+            .insn_map
+            .iter()
+            .find(|&&(_, ip, _)| ip == 0x4020)
+            .map(|&(off, _, _)| off as usize / 4)
+            .expect("0x4020 mov ecx, [rsp+0x5000] must be inlined");
+        let movaps_word_off = b
+            .insn_map
+            .iter()
+            .find(|&&(_, ip, _)| ip == 0x4027)
+            .map(|&(off, _, _)| off as usize / 4)
+            .expect("0x4027 movaps xmm1, [rsp] must be inlined");
+        let call_word_off = b
+            .insn_map
+            .iter()
+            .find(|&&(_, ip, _)| ip == 0x402b)
+            .map(|&(off, _, _)| off as usize / 4)
+            .expect("0x402b call [iat] must be inlined");
+        assert!(load_word_off > push_pos);
+        // Non-vacuity precondition: `0x4000` MUST materialize `add x12, x15, #5, lsl #12`
+        // (`0x9140_15ec`) into `EaCache::BaseDisp(15, 0x5000)`!
+        let pre_slice = &b.code[pre_load_off..pre_movaps_off];
+        assert!(
+            pre_slice.contains(&0x9140_15ec),
+            "precondition: 0x4000 `mov eax, [rsp+0x5000]` must populate EaCache via `add x12, x15, #5, lsl #12`: {pre_slice:08x?}"
+        );
+        // `0x4020` after `leaf_entry_push` MUST re-emit `add x12, x15, #5, lsl #12` (`0x9140_15ec`)
+        // instead of reusing stale pre-push `x12`!
+        let load_slice = &b.code[load_word_off..movaps_word_off];
+        assert!(
+            load_slice.contains(&0x9140_15ec),
+            "0x4020 `mov ecx, [rsp+0x5000]` reused stale pre-push EaCache x12 instead of re-emitting `add x12, x15, #5, lsl #12`: {load_slice:08x?}"
+        );
+        // `movaps xmm1, [rsp]` after `leaf_entry_push` MUST emit the 16-byte alignment check
+        // (`and w6, w15, #0xf` = `0x1200_0de6`), NOT skip it due to pre-push `aligned16_mask`!
+        let movaps_slice = &b.code[movaps_word_off..call_word_off];
+        assert!(
+            movaps_slice.contains(&0x1200_0de6),
+            "0x4027 `movaps xmm1, [rsp]` skipped alignment check due to stale pre-push aligned16_mask: {movaps_slice:08x?}"
+        );
+    }
+}
+
+#[test]
+fn movnt_and_vmovnt_preserve_alignment_fault_flag_reconstruction() {
+    use crate::v2;
+
+    let cfg = CharmConfig {
+        dead_flags: true,
+        reg_pinning: true,
+        trace_fusion: true,
+        escape_tso: false,
+        strict_fp_nan: true,
+        ..Default::default()
+    };
+    let compile_ro = |code: &[u8], ro: bool| {
+        v2::compile_trace_dedup(
+            0x4000,
+            cfg,
+            true,
+            |ip, out| {
+                if ip >= 0x4000 && ip < 0x4000 + code.len() as u64 {
+                    let off = (ip - 0x4000) as usize;
+                    let n = out.len().min(code.len() - off);
+                    out[..n].copy_from_slice(&code[off..off + n]);
+                    n
+                } else {
+                    0
+                }
+            },
+            |_| false,
+            move |_| ro,
+            |_| false,
+            |_| false,
+        )
+    };
+    // Exact, non-vacuous check: verifies `FlagOp::Cmp` is preserved specifically at `[fault_ip, next_ip)`
+    // (either via a `FlagOp::Cmp` fault recipe at `fault_ip`'s host offset range OR a lazy-flag store
+    // emitted between `cmp_ip` and `fault_ip`), ignoring unrelated trailing `ret` `ZeroConst` recipes.
+    let preserves_cmp_at = |b: &CompiledCharm, cmp_ip: u64, fault_ip: u64, next_ip: u64| -> bool {
+        let fault_byte_off = b
+            .insn_map
+            .iter()
+            .find(|&&(_, ip, _)| ip == fault_ip)
+            .map(|&(o, _, _)| o)
+            .expect("fault_ip in insn_map");
+        let next_byte_off = b
+            .insn_map
+            .iter()
+            .find(|&&(_, ip, _)| ip == next_ip)
+            .map(|&(o, _, _)| o)
+            .unwrap_or(b.cold_offset as u32);
+        let fault_word_off = fault_byte_off as usize / 4;
+        let has_recipe = b.flag_recipes.iter().any(|&(off, r)| {
+            off >= fault_byte_off && off < next_byte_off && r.op == hex_state::FlagOp::Cmp
+        });
+        let has_lazy_store = b
+            .insn_map
+            .iter()
+            .find(|&&(_, ip, _)| ip == cmp_ip)
+            .is_some_and(|&(o, _, _)| {
+                let cmp_word_off = o as usize / 4;
+                cmp_word_off <= fault_word_off
+                    && b.code[cmp_word_off..fault_word_off].contains(&0xf818_0209)
+            });
+        has_recipe || has_lazy_store
+    };
+
+    // 0. Positive control (proves non-vacuity): `movups [rdi], xmm0; cmp eax, ebx; movups [rdi], xmm0; xor eax, eax; ret`
+    //    Second `movups [rdi]` is proven non-faulting so `cmp` flags are dead and MUST NOT be preserved!
+    let c_ctrl = [
+        0x0f, 0x11, 0x07, // 0x4000: movups [rdi], xmm0
+        0x39, 0xd8, // 0x4003: cmp eax, ebx
+        0x0f, 0x11, 0x07, // 0x4005: movups [rdi], xmm0
+        0x31, 0xc0, // 0x4008: xor eax, eax
+        0xc3, // 0x400a: ret
+    ];
+    let b0 = compile_ro(&c_ctrl, false);
+    assert!(
+        !preserves_cmp_at(&b0, 0x4003, 0x4005, 0x4008),
+        "positive control: proven non-faulting movups [rdi] should elide cmp flags: recipes={:?}",
+        b0.flag_recipes
+    );
+
+    // 1. `movups [rdi], xmm0; cmp eax, ebx; movntdq [rdi], xmm0; xor eax, eax; ret`
+    //    `movups` proves [rdi..rdi+16) is writable, NOT 16-byte aligned!
+    //    `movntdq` can still #GP(0), so `cmp eax, ebx` MUST preserve fault-time RFLAGS.
+    let c_movntdq = [
+        0x0f, 0x11, 0x07, // 0x4000: movups [rdi], xmm0
+        0x39, 0xd8, // 0x4003: cmp eax, ebx
+        0x66, 0x0f, 0xe7, 0x07, // 0x4005: movntdq [rdi], xmm0
+        0x31, 0xc0, // 0x4009: xor eax, eax
+        0xc3, // 0x400b: ret
+    ];
+    let b1 = compile_ro(&c_movntdq, false);
+    assert!(
+        preserves_cmp_at(&b1, 0x4003, 0x4005, 0x4009),
+        "movntdq [rdi] after movups [rdi] must keep faulting and preserve cmp flags: recipes={:?} code={:08x?}",
+        b1.flag_recipes,
+        b1.code
+    );
+
+    // 2. 256-bit `vmovntdq [rdi], ymm0` requires 32-byte alignment: even after 16-byte-aligned
+    //    `movaps [rdi], xmm0` and `movaps [rdi+16], xmm0`, `vmovntdq` can still #GP(0)!
+    let c_vmovntdq256 = [
+        0x0f, 0x29, 0x07, // 0x4000: movaps [rdi], xmm0 (proves 16B alignment only!)
+        0x0f, 0x29, 0x47, 0x10, // 0x4003: movaps [rdi+16], xmm0 (proves [0..32) writable!)
+        0x39, 0xd8, // 0x4007: cmp eax, ebx
+        0xc5, 0xfd, 0xe7, 0x07, // 0x4009: vmovntdq [rdi], ymm0 (requires 32B alignment!)
+        0x31, 0xc0, // 0x400d: xor eax, eax
+        0xc3, // 0x400f: ret
+    ];
+    let b2 = compile_ro(&c_vmovntdq256, false);
+    assert!(
+        preserves_cmp_at(&b2, 0x4007, 0x4009, 0x400d),
+        "256-bit vmovntdq [rdi] after 16B-aligned movaps must keep faulting and preserve cmp flags: recipes={:?} code={:08x?}",
+        b2.flag_recipes,
+        b2.code
+    );
+
+    // 3. `plain_rsp` path: `movups xmm0, [rsp]; cmp eax, ebx; movntdqa xmm1, [rsp]; xor eax, eax; ret`
+    let c_rsp_movntdqa = [
+        0x0f, 0x10, 0x04, 0x24, // 0x4000: movups xmm0, [rsp]
+        0x39, 0xd8, // 0x4004: cmp eax, ebx
+        0x66, 0x0f, 0x38, 0x2a, 0x0c, 0x24, // 0x4006: movntdqa xmm1, [rsp]
+        0x31, 0xc0, // 0x400c: xor eax, eax
+        0xc3, // 0x400e: ret
+    ];
+    let b3 = compile_ro(&c_rsp_movntdqa, false);
+    assert!(
+        preserves_cmp_at(&b3, 0x4004, 0x4006, 0x400c),
+        "movntdqa [rsp] after movups [rsp] must not suppress alignment fault: recipes={:?} code={:08x?}",
+        b3.flag_recipes,
+        b3.code
+    );
+
+    // 4. Bounded-index path: `movups [rdi], xmm0; movups [rdi+16], xmm0; and ecx, 1; cmp eax, ebx; movntdq [rdi+rcx*8], xmm0; xor eax, eax; ret`
+    let c_idx_movntdq = [
+        0x0f, 0x11, 0x07, // 0x4000: movups [rdi], xmm0
+        0x0f, 0x11, 0x47, 0x10, // 0x4003: movups [rdi+16], xmm0
+        0x83, 0xe1, 0x01, // 0x4007: and ecx, 1 (proves 0 <= rcx <= 1)
+        0x39, 0xd8, // 0x400a: cmp eax, ebx
+        0x66, 0x0f, 0xe7, 0x04, 0xcf, // 0x400c: movntdq [rdi+rcx*8], xmm0
+        0x31, 0xc0, // 0x4011: xor eax, eax
+        0xc3, // 0x4013: ret
+    ];
+    let b4 = compile_ro(&c_idx_movntdq, false);
+    assert!(
+        preserves_cmp_at(&b4, 0x400a, 0x400c, 0x4011),
+        "indexed movntdq [rdi+rcx*8] must be excluded from bounded-index fault suppression: recipes={:?} code={:08x?}",
+        b4.flag_recipes,
+        b4.code
+    );
+
+    // 5. RIP-relative read-only `.rodata` alignment guard (`ro_safe`):
+    //    Unaligned `movntdqa [0x5004]` (16B misaligned) and 256-bit `vmovntdqa [0x5010]` (32B misaligned)
+    //    MUST NOT get `ro_safe = true`, while 32B-aligned `vmovntdqa [0x5000]` on `.rodata` IS safe!
+    let c_ro_movntdqa_unaligned = [
+        0x39, 0xd8, // 0x4000: cmp eax, ebx
+        0x66, 0x0f, 0x38, 0x2a, 0x0d, 0xf9, 0x0f, 0x00, 0x00, // 0x4002: movntdqa xmm1, [0x5004] (unaligned 16B!)
+        0x31, 0xc0, // 0x400b: xor eax, eax
+        0xc3,
+    ];
+    let b5a = compile_ro(&c_ro_movntdqa_unaligned, true);
+    assert!(
+        preserves_cmp_at(&b5a, 0x4000, 0x4002, 0x400b),
+        "unaligned RIP-relative rodata movntdqa [0x5004] must NOT set ro_safe=true: recipes={:?}",
+        b5a.flag_recipes
+    );
+
+    let c_ro_vmovntdqa256_unaligned = [
+        0x39, 0xd8, // 0x4000: cmp eax, ebx
+        0xc4, 0xe2, 0x7d, 0x2a, 0x0d, 0x05, 0x10, 0x00, 0x00, // 0x4002: vmovntdqa ymm1, [0x5010] (16B, not 32B!)
+        0x31, 0xc0, // 0x400b: xor eax, eax
+        0xc3,
+    ];
+    let b5b = compile_ro(&c_ro_vmovntdqa256_unaligned, true);
+    assert!(
+        preserves_cmp_at(&b5b, 0x4000, 0x4002, 0x400b),
+        "16B-aligned (32B-unaligned) RIP-relative rodata vmovntdqa ymm1, [0x5010] must NOT set ro_safe=true: recipes={:?}",
+        b5b.flag_recipes
+    );
+
+    let c_ro_vmovntdqa256_aligned = [
+        0x39, 0xd8, // 0x4000: cmp eax, ebx
+        0xc4, 0xe2, 0x7d, 0x2a, 0x0d, 0xf5, 0x0f, 0x00, 0x00, // 0x4002: vmovntdqa ymm1, [0x5000] (32B aligned!)
+        0x31, 0xc0, // 0x400b: xor eax, eax
+        0xc3,
+    ];
+    let b5c = compile_ro(&c_ro_vmovntdqa256_aligned, true);
+    assert!(
+        !preserves_cmp_at(&b5c, 0x4000, 0x4002, 0x400b),
+        "positive control: 32B-aligned RIP-relative rodata vmovntdqa ymm1, [0x5000] should set ro_safe=true: recipes={:?}",
+        b5c.flag_recipes
+    );
+}

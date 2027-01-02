@@ -1571,8 +1571,17 @@ pub(crate) fn analyse_v2_into(
             let sz = (i.memory_size().size() as i64).max(1);
             let lo = disp;
             let hi = disp.saturating_add(sz);
-            let needs_align16 = matches!(i.mnemonic(), Movaps | Movapd | Movdqa);
-            let align_ok = !needs_align16 || ((aligned16 & (1u16 << base)) != 0 && (disp & 15) == 0);
+            let is_aligned_vex = matches!(
+                i.mnemonic(),
+                Vmovaps | Vmovapd | Vmovdqa | Vmovntdq | Vmovntps | Vmovntpd | Vmovntdqa
+            );
+            let needs_align32 = is_aligned_vex && sz > 16;
+            let needs_align16 = matches!(
+                i.mnemonic(),
+                Movaps | Movapd | Movdqa | Movntdq | Movntps | Movntpd | Movntdqa
+            ) || (is_aligned_vex && sz <= 16);
+            let align_ok = !needs_align32
+                && (!needs_align16 || ((aligned16 & (1u16 << base)) != 0 && (disp & 15) == 0));
             let is_priv_rsp = base == hex_state::RSP && !rsp_escaped.get(k).copied().unwrap_or(true);
             let sz_cls = match sz {
                 2 => Some(0usize),
@@ -1604,7 +1613,11 @@ pub(crate) fn analyse_v2_into(
                 }
             }
             // Record this access as proven-valid after `i` succeeds:
-            if needs_align16 && (disp & 15) == 0 {
+            if matches!(
+                i.mnemonic(),
+                Movaps | Movapd | Movdqa | Movntdq | Movntps | Movntpd | Movntdqa
+            ) && (disp & 15) == 0
+            {
                 aligned16 |= 1u16 << base;
             }
             let emits_lrcpc_ordered = match i.mnemonic() {
@@ -1648,7 +1661,16 @@ pub(crate) fn analyse_v2_into(
             && !i.is_string_instruction()
             && !i.is_stack_instruction()
             && !atomic_k
-            && !matches!(i.mnemonic(), Div | Idiv | Movaps | Movapd | Movdqa)
+            && !matches!(
+                i.mnemonic(),
+                Div | Idiv
+                    | Movaps | Movapd | Movdqa
+                    | Movntdq | Movntps | Movntpd | Movntdqa
+                    | Vmovaps | Vmovapd | Vmovdqa
+                    | Vmovntdq | Vmovntps | Vmovntpd | Vmovntdqa
+                    | Ldmxcsr | Vldmxcsr | Fxrstor | Fxrstor64 | Xrstor | Xrstor64 | Xrstors
+                    | Xrstors64
+            )
             && !crate::v2::x87_waits(i.mnemonic())
             && !crate::v2::handles_mmx(i)
             && i.segment_prefix() == iced_x86::Register::None
@@ -2093,7 +2115,9 @@ pub(crate) fn analyse_v2_into(
         let mut w_lo: i64 = 0;
         let mut w_hi: i64 = 0;
         for (k, i) in t.insns.iter().enumerate() {
-            if k > 0 && !linear && unique_pred[k] != Some((k as u16 - 1, false)) {
+            if (k > 0 && !linear && unique_pred[k] != Some((k as u16 - 1, false)))
+                || t.leaf_entry_push[k].is_some()
+            {
                 r_lo = 0;
                 r_hi = 0;
                 w_lo = 0;
@@ -2114,22 +2138,13 @@ pub(crate) fn analyse_v2_into(
                 && !matches!(
                     m,
                     Div | Idiv
-                        | Movaps
-                        | Movapd
-                        | Movdqa
-                        | Vmovaps
-                        | Vmovapd
-                        | Vmovdqa
-                        | Movntdq
-                        | Movntps
-                        | Movntpd
-                        | Movnti
-                        | Ldmxcsr
-                        | Vldmxcsr
-                        | Fxrstor
-                        | Fxrstor64
-                        | Xrstor
-                        | Xrstor64
+                        | Movaps | Movapd | Movdqa
+                        | Vmovaps | Vmovapd | Vmovdqa
+                        | Movntdq | Movntps | Movntpd | Movntdqa | Movnti
+                        | Vmovntdq | Vmovntps | Vmovntpd | Vmovntdqa
+                        | Ldmxcsr | Vldmxcsr
+                        | Fxrstor | Fxrstor64
+                        | Xrstor | Xrstor64 | Xrstors | Xrstors64
                 );
             if plain_rsp {
                 let sz = i.memory_size().size() as i64;
@@ -3312,7 +3327,15 @@ pub(crate) fn analyse_v2_into(
                 let m0 = i0.mnemonic();
                 let sz0 = (i0.memory_size().size() as i64).max(1);
                 let disp0 = i0.memory_displacement64() as i64;
-                let needs_a16 = matches!(m0, Movaps | Movapd | Movdqa);
+                let is_aligned_vex0 = matches!(
+                    m0,
+                    Vmovaps | Vmovapd | Vmovdqa | Vmovntdq | Vmovntps | Vmovntpd | Vmovntdqa
+                );
+                let needs_a32 = is_aligned_vex0 && sz0 > 16;
+                let needs_a16 = matches!(
+                    m0,
+                    Movaps | Movapd | Movdqa | Movntdq | Movntps | Movntpd | Movntdqa
+                ) || (is_aligned_vex0 && sz0 <= 16);
                 let no_align = !may_align_fault
                     || sz0 <= 1
                     || sz0 >= 16
@@ -3334,13 +3357,18 @@ pub(crate) fn analyse_v2_into(
                             | Fxrstor64
                             | Xrstor
                             | Xrstor64
+                            | Xrstors
+                            | Xrstors64
                     )
+                    && !needs_a32
                     && (!needs_a16 || (disp0 & 15) == 0)
                     && no_align;
                 let rsp_invariant = plain_rsp0
                     && !(0..n).any(|idx| {
                         meta[idx].is_stack()
                             || meta[idx].clobbers_gpr(hex_state::RSP as u8)
+                            || t.leaf_entry_push[idx].is_some()
+                            || t.inlined_ret[idx].is_some()
                             || matches!(t.insns[idx].mnemonic(), Call | Ret | Leave | Enter)
                     });
                 let rec_survives_peel = |r: hex_state::FlagRecipe| -> bool {

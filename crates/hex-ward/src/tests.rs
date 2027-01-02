@@ -872,3 +872,45 @@ fn alt_entries_skip_page_nodes_and_revoke_across_smc_large_and_replace() {
     flush_and_reclaim();
     assert_eq!(stats().total_mapped_bytes, 0);
 }
+
+#[cfg(target_os = "linux")]
+#[test]
+fn oversize_slab_v2_revokes_to_revoke_stub_not_bare_ret() {
+    let _serial = SERIAL.lock().unwrap();
+    flush_and_reclaim();
+    let guard = enter_jit();
+    let nop = 0xd503201f;
+    // Allocate a block larger than SLAB so it takes the oversize-slab path.
+    let n_words = SLAB / 4 + 64;
+    let mut body = vec![nop; n_words];
+    body[n_words - 1] = RET;
+    let host = emit(&body).unwrap();
+    let rip = 0x9_0000u64;
+    let ticket = lookup(rip).unwrap_err();
+    let entry = CompiledEntry {
+        guest_rip: rip,
+        guest_len: 16,
+        instructions: 4,
+        host_start: host,
+        host_len: body.len() * 4,
+    };
+    assert!(unsafe { publish_v2(entry, ticket, vec![], &[], true) });
+    assert_eq!(unsafe { (host as *const u32).read() }, nop);
+    // Invalidation MUST revoke the entry gate to a B targeting REVOKE_STUB (never bare RET!).
+    invalidate_range(rip, 16);
+    assert!(lookup(rip).is_err());
+    let revoked = unsafe { (host as *const u32).read() };
+    assert_ne!(revoked, nop, "oversize slab gate was not revoked");
+    assert_ne!(
+        revoked, RET,
+        "oversize slab v2 gate must never revoke to bare RET (would corrupt caller LR/RAS)"
+    );
+    assert_eq!(
+        revoked & 0xfc00_0000,
+        0x1400_0000,
+        "oversize slab v2 gate must revoke to unconditional B to REVOKE_STUB, got {revoked:#010x}"
+    );
+    drop(guard);
+    flush_and_reclaim();
+    assert_eq!(stats().total_mapped_bytes, 0);
+}

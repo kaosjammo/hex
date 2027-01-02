@@ -7274,8 +7274,12 @@ fn emit_simd_fast(
             }
             Outcome::set(Nzcv::fp())
         }
-        Movups | Movupd | Movdqu | Lddqu | Movaps | Movapd | Movdqa => {
-            let check_align = matches!(m, Movaps | Movapd | Movdqa)
+        Movups | Movupd | Movdqu | Lddqu | Movaps | Movapd | Movdqa | Movntdq | Movntps
+        | Movntpd | Movntdqa => {
+            let check_align = matches!(
+                m,
+                Movaps | Movapd | Movdqa | Movntdq | Movntps | Movntpd | Movntdqa
+            )
                 && !(i.is_ip_rel_memory_operand() && (i.memory_displacement64() & 15) == 0)
                 && !(i.segment_prefix() == Reg::None
                     && i.memory_base().is_gpr64()

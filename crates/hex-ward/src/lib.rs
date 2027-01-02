@@ -460,6 +460,8 @@ struct Slab {
     cap: usize,
     /// Number of 32 KiB chunks opened in this slab (`0` for dedicated oversize slabs).
     open_chunks: u8,
+    /// True when `REVOKE_STUB` is installed at `base + 0..SLAB_REVOKE_BYTES`.
+    has_revoke: bool,
     /// Hot (upward) and cold (downward) byte cursors for each 32 KiB chunk.
     chunk_hot: [u16; CHUNKS_PER_SLAB],
     chunk_cold: [u16; CHUNKS_PER_SLAB],
@@ -1517,7 +1519,7 @@ impl Table {
     fn slab_base_of(&self, pc: usize) -> Option<usize> {
         let mut cur = self.slabs.as_deref();
         while let Some(s) = cur {
-            if pc >= s.base + SLAB_REVOKE_BYTES && pc < s.base + s.cap {
+            if s.has_revoke && pc >= s.base + SLAB_REVOKE_BYTES && pc < s.base + s.cap {
                 return Some(s.base);
             }
             cur = s.next.as_deref();
@@ -2079,7 +2081,18 @@ fn try_emit_split_inner(
     let hot_size = hot_bytes.checked_add(3).ok_or(EmitError::TooLarge)? & !3;
     let cold_size = cold_bytes.checked_add(3).ok_or(EmitError::TooLarge)? & !3;
     let oversize = hot_size + cold_size + SLAB_REVOKE_BYTES > CHUNK;
-    let cap = (hot_size + cold_size + if oversize { 0 } else { SLAB_REVOKE_BYTES })
+    let base_cap = (hot_size + cold_size)
+        .checked_add(SLAB - 1)
+        .ok_or(EmitError::TooLarge)?
+        & !(SLAB - 1);
+    let has_revoke = !oversize
+        || prepend_nop
+        || hot_size
+            .checked_add(cold_size)
+            .and_then(|s| s.checked_add(SLAB_REVOKE_BYTES))
+            .is_some_and(|s| s <= base_cap);
+    let revoke_bytes = if has_revoke { SLAB_REVOKE_BYTES } else { 0 };
+    let cap = (hot_size + cold_size + revoke_bytes)
         .checked_add(SLAB - 1)
         .ok_or(EmitError::TooLarge)?
         & !(SLAB - 1);
@@ -2140,7 +2153,7 @@ fn try_emit_split_inner(
                     CACHE.with(|t| t.mapping -= cap);
                     return Err(EmitError::MapFailed);
                 }
-                if !oversize {
+                if has_revoke {
                     unsafe {
                         core::ptr::copy_nonoverlapping(
                             REVOKE_STUB.as_ptr(),
@@ -2155,6 +2168,7 @@ fn try_emit_split_inner(
                         base,
                         cap,
                         open_chunks: 0,
+                        has_revoke,
                         chunk_hot: [0; CHUNKS_PER_SLAB],
                         chunk_cold: [0; CHUNKS_PER_SLAB],
                         epoch: guard.epoch(),
@@ -2169,17 +2183,14 @@ fn try_emit_split_inner(
                         base,
                         cap,
                         open_chunks: 1,
+                        has_revoke: true,
                         chunk_hot,
                         chunk_cold,
                         epoch: guard.epoch(),
                         next: None,
                     })
                 };
-                let hot_addr = if oversize {
-                    base
-                } else {
-                    base + SLAB_REVOKE_BYTES
-                };
+                let hot_addr = base + revoke_bytes;
                 let cold_addr = if oversize {
                     hot_addr + hot_size
                 } else {
@@ -3181,6 +3192,7 @@ fn alloc_raw_slot(bytes: usize, expected_epoch: u64) -> Result<usize, EmitError>
                 base,
                 cap,
                 open_chunks: 1,
+                has_revoke: true,
                 chunk_hot,
                 chunk_cold,
                 epoch: guard.epoch(),

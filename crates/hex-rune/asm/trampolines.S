@@ -81,6 +81,10 @@ ExitToX64:
     mov x15, x17
     b .Ldispatch
 .Lnested:
+    // A nested ExitToX64/BeginSimulation callback may drop JitGuard, retire slabs,
+    // or fault without unwinding hex_v2_enter's RAS header. Force the outer EC
+    // call's RetToEntryThunk onto .Lret_slow to re-enter dispatch cleanly.
+    str xzr, [x17, #0xb8]
     sub x15, x17, #0x8000
 .Lfirst:
     sub x15, x15, #0x360
