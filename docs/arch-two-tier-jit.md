@@ -73,14 +73,14 @@ Tier-1 exists solely to minimize time-to-first-instruction and code-cache churn 
    - Replaces the legacy `!trace_fusion` fallback (`Trace::decode_inner`), which previously heap-allocated a fresh `Trace` + `LabelMap` + `Asm` and constructed a new `iced_x86::Decoder` per instruction.
    - Reads one contiguous 256-byte guest window, reuses `V2Scratch` vectors in place, skips all `LabelMap` insertions, sets `is_linear = true` and `blocks = 1`, and stops at the first control-flow terminator.
 2. **Analysis bypass:**
-   - Skips `peek_exits`, `liveness::analyse_v2_into`, `publish_alt` reachability, `addr_dep_elided` lookahead, `xmm_remap`, `compute_spec_fp_windows`, all 10 loop recognisers, and `indirect_pic` stub registration.
-3. **Inline entry countdown (5 hot instructions, 20 bytes):**
+   - Skips `peek_exits`, `liveness::analyse_v2_into`, `publish_alt` reachability, `addr_dep_elided` lookahead, `analyse_xmm_liveness`, `compute_xmm_remap`, `compute_spec_fp_windows`, all 10 loop recognisers, and `indirect_pic` stub registration.
+3. **Inline entry countdown (7–8 hot instructions, 28–32 bytes):**
    ```asm
-   movz/movk x6, #counter_addr   // 3 insns (process-lifetime AtomicI32 slot)
+   movz/movk x6, #counter_addr   // 3–4 insns (process-lifetime AtomicI32 slot)
    ldr       w7, [x6]            // relaxed load (heuristic hotness counter)
    subs      w7, w7, #1
-   str       w7, [x6]
    b.le      cold_promote        // taken once when counter <= 0 -> ExitKind::TierPromote
+   str       w7, [x6]            // skipped once triggered (no i32::MIN wrap or cache-line churn)
    ```
    - Placed at `a.pos() == 0` inside `compile_trace_into_scratch` (before instruction 0) with the `ExitKind::TierPromote` exit stub placed in the **cold** slab (`cold_offset..`), preserving exact `insn_map`, `flag_recipes`, `link_sites`, and `hex-curse` unwind metadata with zero manual offset shifting.
    - Uses `b.le` (not `b.eq`) so concurrent multi-threaded decrements across 0 still trigger promotion deterministically.

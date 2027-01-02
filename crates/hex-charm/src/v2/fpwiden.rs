@@ -34,10 +34,10 @@
 //!      and reconstructed from lane `W - 1` of the last committed batch at exit.
 //!    - Strictly ARM64EC-safe: uses only `v0..v15` and scratch GPRs `x6, x7, x9, x10, x12`.
 
-use super::{Asm, Trace, ZR, emit::gpr};
+use super::{Asm, Trace, ZR, emit::{self, gpr}, emit_exit_br};
 use alloc::{vec, vec::Vec};
 use hex_spell::arm64::{HS, LO, NE, VS};
-use hex_state::offsets as off;
+use hex_state::{ExitKind, offsets as off};
 use iced_x86::{Instruction, Mnemonic, Mnemonic::*, OpKind, Register};
 
 const MAX_BODY: usize = 64;
@@ -67,7 +67,7 @@ struct Stream {
     disp: i64,
     scale: u32,
     is_write: bool,
-    first_read_order: Option<usize>,
+    last_read_order: Option<usize>,
     first_write_order: Option<usize>,
 }
 
@@ -160,7 +160,7 @@ pub(super) struct FpWiden {
     reductions: Vec<ReduceOp>,
     alias_pairs: Vec<AliasPair>,
     require_hi_zero_xmm: u16,
-    require_finite_nodes: Vec<usize>,
+    require_nonneg_finite_nodes: Vec<usize>,
     final_xmms: Vec<(u8, [LaneVal; 4])>,
     // Register / spill allocation plan
     inv_lanes: Vec<(u8, u8)>,
@@ -168,6 +168,7 @@ pub(super) struct FpWiden {
     acc_slots: Vec<Slot>,
     node_slots: Vec<Slot>,
     spill_slots: usize,
+    resume_ip: u64,
 }
 
 fn immediate(i: &Instruction) -> Option<u32> {
@@ -273,6 +274,12 @@ fn detect_unroll(body: &[Instruction], idx_reg: Register, step: u32, elem_bytes:
                 || ic.op_count() != i0.op_count()
                 || ic.op0_kind() != i0.op0_kind()
                 || ic.op1_kind() != i0.op1_kind()
+                || ic.segment_prefix() != i0.segment_prefix()
+            {
+                return 1;
+            }
+            if i0.op_count() >= 3
+                && (ic.op2_kind() != i0.op2_kind() || ic.immediate8() != i0.immediate8())
             {
                 return 1;
             }
@@ -449,6 +456,7 @@ pub(super) fn recognise(t: &Trace, k: usize, private: impl Fn(usize) -> bool) ->
         core::array::from_fn(|l| LaneVal::Inv(r as u8, l as u8))
     });
     let mut acc_xmm_mask = 0u16;
+    let mut acc_lane_mask = [0u8; 14];
     if unroll == 1 {
         let cand_scalar = mono_scalar_mask & !non_mono_mask & !read_as_src_mask & !mono_pair_mask;
         let cand_pair = mono_pair_mask & !non_mono_mask & !read_as_src_mask & !mono_scalar_mask;
@@ -461,6 +469,7 @@ pub(super) fn recognise(t: &Trace, k: usize, private: impl Fn(usize) -> bool) ->
                 accs.push(AccInfo { xmm: r as u8, lane: 0 });
                 reg_state[r][0] = LaneVal::Acc(id);
                 acc_xmm_mask |= 1u16 << r;
+                acc_lane_mask[r] |= 0x1;
             } else if !f64_mode && (cand_pair & (1u16 << r)) != 0 {
                 if accs.len() + 2 > MAX_ACCS {
                     return None;
@@ -472,6 +481,7 @@ pub(super) fn recognise(t: &Trace, k: usize, private: impl Fn(usize) -> bool) ->
                 reg_state[r][0] = LaneVal::Acc(id0);
                 reg_state[r][1] = LaneVal::Acc(id1);
                 acc_xmm_mask |= 1u16 << r;
+                acc_lane_mask[r] |= 0x3;
             }
         }
     }
@@ -483,9 +493,12 @@ pub(super) fn recognise(t: &Trace, k: usize, private: impl Fn(usize) -> bool) ->
     let mut stores = Vec::<StoreOp>::new();
     let mut reductions = Vec::<ReduceOp>::new();
     let mut require_hi_zero_xmm = 0u16;
-    let mut require_finite_nodes = Vec::<usize>::new();
+    let mut require_nonneg_finite_nodes = Vec::<usize>::new();
     let mut fp_arith_count = 0usize;
-    let mut def_seen = 0u16;
+    let all_lanes_bits: u8 = if f64_mode { 0x3 } else { 0xf };
+    let mut def_lane = [0u8; 14];
+    let mut written_lane = [0u8; 14];
+    let mut read_before_def_lane = [0u8; 14];
 
     fn add_stream(
         streams: &mut Vec<Stream>,
@@ -511,9 +524,7 @@ pub(super) fn recognise(t: &Trace, k: usize, private: impl Fn(usize) -> bool) ->
                 if streams[pos].first_write_order.is_some() {
                     return None;
                 }
-                if streams[pos].first_read_order.is_none() {
-                    streams[pos].first_read_order = Some(order);
-                }
+                streams[pos].last_read_order = Some(order);
             }
             return Some(pos);
         }
@@ -526,7 +537,7 @@ pub(super) fn recognise(t: &Trace, k: usize, private: impl Fn(usize) -> bool) ->
             disp,
             scale,
             is_write,
-            first_read_order: (!is_write).then_some(order),
+            last_read_order: (!is_write).then_some(order),
             first_write_order: is_write.then_some(order),
         });
         Some(id)
@@ -571,18 +582,14 @@ pub(super) fn recognise(t: &Trace, k: usize, private: impl Fn(usize) -> bool) ->
         }
     };
 
-    // Ensure no non-accumulator XMM register is read-before-write AND also written in `body`
-    // (that would be a loop-carried recurrence across iterations!).
-    let mut read_before_def = 0u16;
-
+    // Track per-lane read-before-def vs written masks so partial-lane scalar writes
+    // followed by lane-reordering ops (Unpcklps/Shufps) never hide loop-carried recurrences.
     for (order, insn) in body.iter().enumerate() {
         let m = insn.mnemonic();
         match m {
             Movss | Movsd if insn.op0_kind() == OpKind::Memory => {
                 let s = insn.op1_register().number();
-                if (def_seen & (1u16 << s)) == 0 {
-                    read_before_def |= 1u16 << s;
-                }
+                read_before_def_lane[s] |= 0x1 & !def_lane[s];
                 let val = reg_state[s][0].to_val_ref()?;
                 let (st, _) = classify_mem(insn, idx_reg, step, unroll, elem_bytes)?;
                 let (ob, disp, scale) = st?;
@@ -593,20 +600,20 @@ pub(super) fn recognise(t: &Trace, k: usize, private: impl Fn(usize) -> bool) ->
                 let d = insn.op0_register().number();
                 let val = read_mem_val(insn, order, &mut streams, &mut inv_mems, &mut nodes)?;
                 reg_state[d] = [LaneVal::Val(val), LaneVal::Zero, LaneVal::Zero, LaneVal::Zero];
-                def_seen |= 1u16 << d;
+                def_lane[d] |= all_lanes_bits;
+                written_lane[d] |= all_lanes_bits;
             }
             Movss | Movsd => {
                 let d = insn.op0_register().number();
                 let s = insn.op1_register().number();
-                if (def_seen & (1u16 << s)) == 0 {
-                    read_before_def |= 1u16 << s;
-                }
+                read_before_def_lane[s] |= 0x1 & !def_lane[s];
                 let v = reg_state[s][0];
                 if matches!(v, LaneVal::Acc(_)) {
                     return None;
                 }
                 reg_state[d][0] = v;
-                def_seen |= 1u16 << d;
+                def_lane[d] |= 0x1;
+                written_lane[d] |= 0x1;
             }
             Movaps | Movapd | Movups | Movupd | Movdqa | Movdqu => {
                 if insn.op1_kind() != OpKind::Register {
@@ -614,14 +621,13 @@ pub(super) fn recognise(t: &Trace, k: usize, private: impl Fn(usize) -> bool) ->
                 }
                 let d = insn.op0_register().number();
                 let s = insn.op1_register().number();
-                if (def_seen & (1u16 << s)) == 0 {
-                    read_before_def |= 1u16 << s;
-                }
+                read_before_def_lane[s] |= all_lanes_bits & !def_lane[s];
                 if reg_state[s].iter().any(|l| matches!(l, LaneVal::Acc(_))) {
                     return None;
                 }
                 reg_state[d] = reg_state[s];
-                def_seen |= 1u16 << d;
+                def_lane[d] |= all_lanes_bits;
+                written_lane[d] |= all_lanes_bits;
             }
             Xorps | Xorpd | Pxor => {
                 let d = insn.op0_register().number();
@@ -629,7 +635,8 @@ pub(super) fn recognise(t: &Trace, k: usize, private: impl Fn(usize) -> bool) ->
                     return None;
                 }
                 reg_state[d] = [LaneVal::Zero; 4];
-                def_seen |= 1u16 << d;
+                def_lane[d] |= all_lanes_bits;
+                written_lane[d] |= all_lanes_bits;
             }
             Unpcklps => {
                 if f64_mode || insn.op1_kind() != OpKind::Register {
@@ -637,19 +644,16 @@ pub(super) fn recognise(t: &Trace, k: usize, private: impl Fn(usize) -> bool) ->
                 }
                 let d = insn.op0_register().number();
                 let s = insn.op1_register().number();
-                if (def_seen & (1u16 << d)) == 0 {
-                    read_before_def |= 1u16 << d;
-                }
-                if (def_seen & (1u16 << s)) == 0 {
-                    read_before_def |= 1u16 << s;
-                }
+                read_before_def_lane[d] |= 0x3 & !def_lane[d];
+                read_before_def_lane[s] |= 0x3 & !def_lane[s];
                 let dl = reg_state[d];
                 let sl = reg_state[s];
                 if dl.iter().chain(sl.iter()).any(|l| matches!(l, LaneVal::Acc(_))) {
                     return None;
                 }
                 reg_state[d] = [dl[0], sl[0], dl[1], sl[1]];
-                def_seen |= 1u16 << d;
+                def_lane[d] |= 0xf;
+                written_lane[d] |= 0xf;
             }
             Shufps => {
                 if f64_mode || insn.op1_kind() != OpKind::Register {
@@ -657,13 +661,11 @@ pub(super) fn recognise(t: &Trace, k: usize, private: impl Fn(usize) -> bool) ->
                 }
                 let d = insn.op0_register().number();
                 let s = insn.op1_register().number();
-                if (def_seen & (1u16 << d)) == 0 {
-                    read_before_def |= 1u16 << d;
-                }
-                if (def_seen & (1u16 << s)) == 0 {
-                    read_before_def |= 1u16 << s;
-                }
                 let imm = insn.immediate8();
+                let d_read = (1u8 << (imm & 3)) | (1u8 << ((imm >> 2) & 3));
+                let s_read = (1u8 << ((imm >> 4) & 3)) | (1u8 << ((imm >> 6) & 3));
+                read_before_def_lane[d] |= d_read & !def_lane[d];
+                read_before_def_lane[s] |= s_read & !def_lane[s];
                 let dl = reg_state[d];
                 let sl = reg_state[s];
                 let next = [
@@ -676,22 +678,22 @@ pub(super) fn recognise(t: &Trace, k: usize, private: impl Fn(usize) -> bool) ->
                     return None;
                 }
                 reg_state[d] = next;
-                def_seen |= 1u16 << d;
+                def_lane[d] |= 0xf;
+                written_lane[d] |= 0xf;
             }
             Sqrtss | Sqrtsd => {
                 let d = insn.op0_register().number();
                 let src = if insn.op1_kind() == OpKind::Register {
                     let s = insn.op1_register().number();
-                    if (def_seen & (1u16 << s)) == 0 {
-                        read_before_def |= 1u16 << s;
-                    }
+                    read_before_def_lane[s] |= 0x1 & !def_lane[s];
                     reg_state[s][0].to_val_ref()?
                 } else {
                     read_mem_val(insn, order, &mut streams, &mut inv_mems, &mut nodes)?
                 };
                 let res = push_node(&mut nodes, DagNode::Sqrt(src))?;
                 reg_state[d][0] = LaneVal::Val(res);
-                def_seen |= 1u16 << d;
+                def_lane[d] |= 0x1;
+                written_lane[d] |= 0x1;
                 fp_arith_count += 1;
             }
             _ => {
@@ -701,14 +703,12 @@ pub(super) fn recognise(t: &Trace, k: usize, private: impl Fn(usize) -> bool) ->
                 }
                 let d = insn.op0_register().number();
                 if !is_packed {
-                    if (acc_xmm_mask & (1u16 << d)) == 0 && (def_seen & (1u16 << d)) == 0 {
-                        read_before_def |= 1u16 << d;
+                    if (acc_lane_mask[d] & 0x1) == 0 {
+                        read_before_def_lane[d] |= 0x1 & !def_lane[d];
                     }
                     let rhs = if insn.op1_kind() == OpKind::Register {
                         let s = insn.op1_register().number();
-                        if (def_seen & (1u16 << s)) == 0 {
-                            read_before_def |= 1u16 << s;
-                        }
+                        read_before_def_lane[s] |= 0x1 & !def_lane[s];
                         reg_state[s][0].to_val_ref()?
                     } else {
                         read_mem_val(insn, order, &mut streams, &mut inv_mems, &mut nodes)?
@@ -723,7 +723,8 @@ pub(super) fn recognise(t: &Trace, k: usize, private: impl Fn(usize) -> bool) ->
                         let res = push_node(&mut nodes, DagNode::Bin { op, lhs, rhs })?;
                         reg_state[d][0] = LaneVal::Val(res);
                     }
-                    def_seen |= 1u16 << d;
+                    def_lane[d] |= 0x1;
+                    written_lane[d] |= 0x1;
                     fp_arith_count += 1;
                 } else {
                     // Packed FP32 binary op (e.g., 2-lane SLP pair with zeroed upper lanes 2..3).
@@ -731,27 +732,28 @@ pub(super) fn recognise(t: &Trace, k: usize, private: impl Fn(usize) -> bool) ->
                         return None;
                     }
                     let s = insn.op1_register().number();
-                    if (acc_xmm_mask & (1u16 << d)) == 0 && (def_seen & (1u16 << d)) == 0 {
-                        read_before_def |= 1u16 << d;
-                    }
-                    if (def_seen & (1u16 << s)) == 0 {
-                        read_before_def |= 1u16 << s;
-                    }
+                    let d_non_acc = 0xf & !acc_lane_mask[d];
+                    read_before_def_lane[d] |= d_non_acc & !def_lane[d];
+                    read_before_def_lane[s] |= 0xf & !def_lane[s];
                     let dl = reg_state[d];
                     let sl = reg_state[s];
                     // Verify upper lanes 2..3 stay identically +0.0 under strict IEEE-754 RN!
                     for hi in 2..4 {
                         match (op, dl[hi], sl[hi]) {
                             (FpBinOp::Add | FpBinOp::Sub, LaneVal::Zero, LaneVal::Zero) => {}
-                            (FpBinOp::Add | FpBinOp::Sub, LaneVal::Zero, LaneVal::Inv(rx, _))
-                            | (FpBinOp::Add | FpBinOp::Sub, LaneVal::Inv(rx, _), LaneVal::Zero) => {
+                            (FpBinOp::Add | FpBinOp::Sub, LaneVal::Zero, LaneVal::Inv(rx, rl))
+                            | (FpBinOp::Add | FpBinOp::Sub, LaneVal::Inv(rx, rl), LaneVal::Zero)
+                                if rl >= 2 =>
+                            {
                                 require_hi_zero_xmm |= 1u16 << rx;
                             }
                             (FpBinOp::Mul, LaneVal::Val(ValRef::Node(nid)), LaneVal::Zero)
                             | (FpBinOp::Mul, LaneVal::Zero, LaneVal::Val(ValRef::Node(nid))) => {
-                                // (+0.0) * finite = ±0.0; guard finiteness via fsub v, v -> IOC on Inf/NaN.
-                                if !require_finite_nodes.contains(&nid) {
-                                    require_finite_nodes.push(nid);
+                                // Strict IEEE-754: x * (+0.0) == +0.0 (exact bits 0, no DE/IOC/qNaN)
+                                // iff x is non-negative, finite, and non-subnormal (0x00000000 or
+                                // 0x00800000..0x7f7fffff). Guarded at runtime via FPCR.FZ fsub + umaxv < 0x7f800000.
+                                if !require_nonneg_finite_nodes.contains(&nid) {
+                                    require_nonneg_finite_nodes.push(nid);
                                 }
                             }
                             (FpBinOp::Mul, LaneVal::Zero, LaneVal::Zero) => {}
@@ -766,10 +768,12 @@ pub(super) fn recognise(t: &Trace, k: usize, private: impl Fn(usize) -> bool) ->
                         let r1 = sl[1].to_val_ref()?;
                         reductions.push(ReduceOp { acc_id: a0, op, term: r0 });
                         reductions.push(ReduceOp { acc_id: a1, op, term: r1 });
-                        // Ensure accumulator's upper lanes 2..3 are +0.0 at entry.
+                        // Ensure accumulator's upper lanes 2..3 are +0.0 at entry (unchanged across trips).
                         require_hi_zero_xmm |= 1u16 << d;
                         reg_state[d][2] = LaneVal::Zero;
                         reg_state[d][3] = LaneVal::Zero;
+                        def_lane[d] |= 0x3;
+                        written_lane[d] |= 0x3;
                     } else {
                         let l0 = dl[0].to_val_ref()?;
                         let l1 = dl[1].to_val_ref()?;
@@ -783,18 +787,22 @@ pub(super) fn recognise(t: &Trace, k: usize, private: impl Fn(usize) -> bool) ->
                             LaneVal::Zero,
                             LaneVal::Zero,
                         ];
+                        def_lane[d] |= 0xf;
+                        written_lane[d] |= 0xf;
                     }
-                    def_seen |= 1u16 << d;
                     fp_arith_count += 2;
                 }
             }
         }
     }
 
-    // Any non-accumulator XMM that was BOTH read-before-write AND written in `body`
+    // Any non-accumulator lane that was BOTH read-before-write AND written in `body`
     // has a loop-carried value dependency -> reject!
-    if (read_before_def & written_mask & !acc_xmm_mask) != 0 {
-        return None;
+    for r in 0..14usize {
+        let non_acc = all_lanes_bits & !acc_lane_mask[r];
+        if (read_before_def_lane[r] & written_lane[r] & non_acc) != 0 {
+            return None;
+        }
     }
     if fp_arith_count == 0 || (stores.is_empty() && reductions.is_empty()) || streams.is_empty() {
         return None;
@@ -851,9 +859,9 @@ pub(super) fn recognise(t: &Trace, k: usize, private: impl Fn(usize) -> bool) ->
                 continue;
             }
             // If `os` is write-also, even ptr == ptr is a WAW hazard; if `os` is read-only
-            // and read strictly before `ws` writes, ptr == ptr is lane-independent RMW.
+            // and ALL reads of `os` strictly precede `ws`'s write, ptr == ptr is lane-independent RMW.
             let allow_equal = !os.is_write
-                && os.first_read_order.is_some_and(|ro| ro < w_ord);
+                && os.last_read_order.is_some_and(|ro| ro < w_ord);
             alias_pairs.push(AliasPair {
                 write_stream: wi,
                 other_stream: oi,
@@ -926,7 +934,7 @@ pub(super) fn recognise(t: &Trace, k: usize, private: impl Fn(usize) -> bool) ->
     for rd in &reductions {
         bump_use(rd.term, sink_pos, &mut last_use);
     }
-    for &nid in &require_finite_nodes {
+    for &nid in &require_nonneg_finite_nodes {
         last_use[nid] = last_use[nid].max(sink_pos);
     }
     let exit_pos = nodes.len() + 1;
@@ -1018,13 +1026,14 @@ pub(super) fn recognise(t: &Trace, k: usize, private: impl Fn(usize) -> bool) ->
         reductions,
         alias_pairs,
         require_hi_zero_xmm,
-        require_finite_nodes,
+        require_nonneg_finite_nodes,
         final_xmms,
         inv_lanes,
         inv_lane_slots,
         acc_slots,
         node_slots,
         spill_slots: next_spill,
+        resume_ip: add.ip(),
     })
 }
 
@@ -1108,6 +1117,21 @@ fn emit_ins_lane(a: &mut Asm, dst: u32, dst_lane: u32, src: u32, src_lane: u32, 
 fn emit_fcmp_self(a: &mut Asm, v: u32, f64: bool) {
     let ty = u32::from(f64) << 22;
     a.emit(0x1e20_2000 | ty | (v << 16) | (v << 5));
+}
+
+/// Emit a strict IEEE-754 non-negative finite (non-subnormal) check over all 4 f32 lanes of `vr`.
+/// Uses `v14` and `w6`/`w12` as scratch so `vr` may be any register in `0..=15` (incl. `v15`).
+/// - `fsub v14.4s, vr.4s, vr.4s` (under `FPCR.FZ = 1`) sets sticky `FPSR.IDC` on any `+subnormal`
+///   and `FPSR.IOC` on `±Inf`/`sNaN`.
+/// - `umaxv s14, vr.4s; cmp w6, #0x7f800000; b.hs fail` immediately traps ANY negative value
+///   (including `-0.0 = 0x8000_0000`), `±Inf`, and `±qNaN`/`±sNaN`.
+fn emit_check_nonneg_finite_f32(a: &mut Asm, vr: u32) -> usize {
+    a.emit(0x4ea0_d400 | (vr << 16) | (vr << 5) | 14); // fsub v14.4s, vr.4s, vr.4s
+    a.emit(0x6eb0_a800 | (vr << 5) | 14); // umaxv s14, vr.4s
+    a.emit(0x1e26_01c6); // fmov w6, s14
+    a.emit(0x52af_f00c); // mov w12, #0x7f800000
+    a.emit(0x6b0c_00df); // cmp w6, w12
+    a.branch(HS)
 }
 
 impl FpWiden {
@@ -1211,16 +1235,10 @@ impl FpWiden {
     }
 
     fn emit_accs_to_frame(&self, a: &mut Asm) {
-        let mut touched = 0u16;
         for (i, acc) in self.accs.iter().enumerate() {
             let xmm = acc.xmm as usize;
             let frame_off = FRAME_XMM_BASE + xmm * 16;
-            if (touched & (1u16 << xmm)) == 0 {
-                a.vldr_uimm(14, 31, frame_off, 128);
-                touched |= 1u16 << xmm;
-            } else {
-                a.vldr_uimm(14, 31, frame_off, 128);
-            }
+            a.vldr_uimm(14, 31, frame_off, 128);
             let src = match self.acc_slots[i] {
                 Slot::Reg(r) => r,
                 Slot::Spill(sp) => {
@@ -1275,7 +1293,7 @@ impl FpWiden {
         }
     }
 
-    pub(super) fn emit(&self, a: &mut Asm) {
+    pub(super) fn emit(&self, a: &mut Asm, guest_rip: u64, img_anchor: u64) {
         let mut skips = Vec::with_capacity(16);
         let elem_bytes: u32 = if self.f64 { 8 } else { 4 };
         let lanes: u32 = if self.f64 { 2 } else { 4 };
@@ -1454,12 +1472,18 @@ impl FpWiden {
             // Better yet: for `vecs_per_batch == 1`, evaluate ONCE, check, then store!
             if self.vecs_per_batch == 1 {
                 self.emit_eval_dag(a, 0);
+                // Guard non-negative finite (and non-subnormal via FPCR.FZ fsub -> IDC) BEFORE
+                // checking FPSR and BEFORE building `v14`'s fcmeq mask!
+                for &nid in &self.require_nonneg_finite_nodes {
+                    let vr = self.load_val(a, ValRef::Node(nid), 15);
+                    abort_branches.push(emit_check_nonneg_finite_f32(a, vr));
+                }
                 // Check FPSR.(IDC|UFC|IOC) == 0 (0x89)
                 a.emit(0xd53b_4426); // mrs x6, fpsr
                 a.imm(12, 0x89);
                 a.op(0xea00_0000, ZR, 6, 12); // tst x6, #0x89
                 abort_branches.push(a.branch(NE));
-                // Check every store value, reduction term, and finite node for NaN via fcmeq.
+                // Check every store value and reduction term for NaN via fcmeq.
                 let mut first_chk = true;
                 for st in &self.stores {
                     let vr = self.load_val(a, st.val, 15);
@@ -1478,17 +1502,6 @@ impl FpWiden {
                         first_chk = false;
                     } else {
                         a.emit(0x4e20_e400 | sz | (vr << 16) | (vr << 5) | 15);
-                        a.emit(0x4e20_1c00 | (15 << 16) | (14 << 5) | 14);
-                    }
-                }
-                for &nid in &self.require_finite_nodes {
-                    let vr = self.load_val(a, ValRef::Node(nid), 15);
-                    a.emit(0x4ea0_d400 | sz | (vr << 16) | (vr << 5) | 15); // fsub v15, vr, vr
-                    if first_chk {
-                        a.emit(0x4e20_e400 | sz | (15 << 16) | (15 << 5) | 14);
-                        first_chk = false;
-                    } else {
-                        a.emit(0x4e20_e400 | sz | (15 << 16) | (15 << 5) | 15);
                         a.emit(0x4e20_1c00 | (15 << 16) | (14 << 5) | 14);
                     }
                 }
@@ -1522,6 +1535,10 @@ impl FpWiden {
                 for slice in 0..self.vecs_per_batch {
                     let extra = i64::from(slice) * 16;
                     self.emit_eval_dag(a, extra);
+                    for &nid in &self.require_nonneg_finite_nodes {
+                        let vr = self.load_val(a, ValRef::Node(nid), 15);
+                        abort_branches.push(emit_check_nonneg_finite_f32(a, vr));
+                    }
                     a.emit(0xd53b_4426); // mrs x6, fpsr
                     a.imm(12, 0x89);
                     a.op(0xea00_0000, ZR, 6, 12);
@@ -1566,24 +1583,41 @@ impl FpWiden {
             a.sub_imm(9, 9, self.batch_bytes, false, 64, true);
             a.back(HS, top);
 
-            for ab in abort_branches {
-                a.patch(ab);
-            }
-            // Restore orig FPCR, committed FPSR + committed v0..v13 frame and fall through cleanly!
+            // Normal completion: restore orig FPCR, committed FPSR + final v0..v13 frame and fall through.
             a.ldr_uimm(6, 31, 24, 64);
             a.emit(0xd51b_4406); // msr fpcr, x6
             a.ldr_uimm(7, 31, 16, 64);
             a.emit(0xd51b_4427); // msr fpsr, x7
             emit_xmm_save_restore(a, true);
             a.add_imm(31, 31, frame_size, false, 64, false);
+            let done = a.b_uncond();
+
+            // Exceptional abort (subnormal IDC/UFC, IOC, NaN, or non-nonneg mulps upper lane):
+            // restore last committed state and deopt to `fp_exact` at `resume_ip` so x86 MXCSR.DE
+            // and exact NaN payloads are preserved without thrashing.
+            for ab in abort_branches {
+                a.patch(ab);
+            }
+            a.ldr_uimm(6, 31, 24, 64);
+            a.emit(0xd51b_4406); // msr fpcr, x6
+            a.ldr_uimm(7, 31, 16, 64);
+            a.emit(0xd51b_4427); // msr fpsr, x7
+            emit_xmm_save_restore(a, true);
+            a.add_imm(31, 31, frame_size, false, 64, false);
+            emit::emit_const_anchor(a, 6, self.resume_ip, img_anchor);
+            a.imm(7, ExitKind::FpDeopt as u64);
+            emit::emit_const_anchor(a, 9, guest_rip, img_anchor);
+            emit_exit_br(a);
+
+            a.patch(done);
         } else {
             // Pure-reduction path (no stores, e.g., dot product, N-body inner loop):
             // Run all batches at full speed, check FPSR.(IDC|UFC|IOC) + accumulator NaNs ONCE at chunk exit!
+            let mut rollbacks = Vec::with_capacity(self.accs.len() + self.require_nonneg_finite_nodes.len() + 1);
             self.emit_eval_dag(a, 0);
-            for &nid in &self.require_finite_nodes {
+            for &nid in &self.require_nonneg_finite_nodes {
                 let vr = self.load_val(a, ValRef::Node(nid), 15);
-                // `vr - vr` sets sticky FPSR.IOC on ±Inf or sNaN with zero branches!
-                a.emit(0x4ea0_d400 | sz | (vr << 16) | (vr << 5) | 15);
+                rollbacks.push(emit_check_nonneg_finite_f32(a, vr));
             }
             self.emit_ordered_reductions(a, lanes);
             a.add_imm(self.idx, self.idx, self.idx_batch_step, false, 64, false);
@@ -1596,7 +1630,6 @@ impl FpWiden {
             a.emit(0xd53b_4426); // mrs x6, fpsr
             a.ldr_uimm(7, 31, 24, 64); // orig_fpcr
             a.emit(0xd51b_4407); // msr fpcr, x7
-            let mut rollbacks = Vec::with_capacity(self.accs.len() + 1);
             a.imm(12, 0x89);
             a.op(0xea00_0000, ZR, 6, 12); // tst x6, #0x89 (IDC|UFC|IOC)
             rollbacks.push(a.branch(NE));
@@ -1621,15 +1654,23 @@ impl FpWiden {
             a.add_imm(31, 31, frame_size, false, 64, false);
             let done = a.b_uncond();
 
-            // Rollback: restore orig_fpsr, saved_idx, and untouched pre-chunk v0..v13!
+            // Rollback: restore orig_fpcr (idempotent if reached post-loop; required if reached
+            // from mid-loop nonneg-finite guard), orig_fpsr, saved_idx, untouched pre-chunk v0..v13,
+            // and exit via `ExitKind::FpDeopt` so `fp_exact` handles MXCSR.DE / exact NaNs cleanly!
             for rb in rollbacks {
                 a.patch(rb);
             }
+            a.ldr_uimm(7, 31, 24, 64);
+            a.emit(0xd51b_4407); // msr fpcr, x7
             a.ldr_uimm(7, 31, 0, 64);
             a.emit(0xd51b_4427); // msr fpsr, x7
             a.ldr_uimm(self.idx, 31, 8, 64);
             emit_xmm_save_restore(a, true);
             a.add_imm(31, 31, frame_size, false, 64, false);
+            emit::emit_const_anchor(a, 6, self.resume_ip, img_anchor);
+            a.imm(7, ExitKind::FpDeopt as u64);
+            emit::emit_const_anchor(a, 9, guest_rip, img_anchor);
+            emit_exit_br(a);
 
             a.patch(done);
         }
@@ -1840,5 +1881,66 @@ mod tests {
 
         let b_dead = compile_block(0x6000, &dead, cfg, true);
         assert!(!b_dead.code[..b_dead.cold_offset / 4].contains(&0xd53b_4406));
+    }
+
+    #[test]
+    fn fpwiden_p0_p1_soundness_regressions() {
+        let cfg = widen_cfg();
+
+        // P0 #4: Partial-lane scalar write (`movss xmm0, xmm1`) followed by `unpcklps xmm0, xmm2`
+        // reads lane 1 of xmm0 before defining it and overwrites lane 1 -> loop-carried recurrence!
+        let mut partial_rec = alloc::vec::Vec::new();
+        partial_rec.extend([0xf3, 0x0f, 0x10, 0x0c, 0x83]); // movss xmm1, [rbx+rax*4]
+        partial_rec.extend([0xf3, 0x0f, 0x10, 0x14, 0x81]); // movss xmm2, [rcx+rax*4]
+        partial_rec.extend([0xf3, 0x0f, 0x10, 0xc1]); // movss xmm0, xmm1 (only defines lane 0!)
+        partial_rec.extend([0x0f, 0x14, 0xc2]); // unpcklps xmm0, xmm2 (reads xmm0 lane 1!)
+        partial_rec.extend([0xf3, 0x0f, 0x58, 0xc1]); // addss xmm0, xmm1
+        partial_rec.extend([0xf3, 0x0f, 0x11, 0x04, 0x82]); // movss [rdx+rax*4], xmm0
+        partial_rec.extend([0x48, 0x83, 0xc0, 0x01]);
+        partial_rec.extend([0x48, 0x39, 0xf8]);
+        partial_rec.extend([0x0f, 0x85]);
+        partial_rec.extend((-(partial_rec.len() as i32) - 4).to_le_bytes());
+
+        let b_part = compile_block(0x7000, &partial_rec, cfg, true);
+        assert!(!b_part.code[..b_part.cold_offset / 4].contains(&0xd51b_440c));
+
+        // P0 #3: `shufps xmm5, xmm5, 0x00` puts Inv(5, 0) into lanes 2..3; `subps xmm8, xmm5`
+        // must NOT accept `Inv(5, 0)` in lanes 2..3 via `require_hi_zero_xmm` (which only checks d[1])!
+        let mut bad_inv_lane = alloc::vec::Vec::new();
+        bad_inv_lane.extend([0xf3, 0x0f, 0x10, 0x0c, 0x83]); // movss xmm1, [rbx+rax*4]
+        bad_inv_lane.extend([0xf3, 0x0f, 0x10, 0x14, 0x81]); // movss xmm2, [rcx+rax*4]
+        bad_inv_lane.extend([0x0f, 0x14, 0xca]); // unpcklps xmm1, xmm2 -> [a, b, 0, 0]
+        bad_inv_lane.extend([0x0f, 0x28, 0xdd]); // movaps xmm3, xmm5
+        bad_inv_lane.extend([0x0f, 0xc6, 0xdb, 0x00]); // shufps xmm3, xmm3, 0x00 -> Inv(5,0) in lanes 2..3!
+        bad_inv_lane.extend([0x0f, 0x5c, 0xcb]); // subps xmm1, xmm3
+        bad_inv_lane.extend([0xf3, 0x0f, 0x58, 0xc1]); // addss xmm0, xmm1
+        bad_inv_lane.extend([0x48, 0x83, 0xc0, 0x01]);
+        bad_inv_lane.extend([0x48, 0x39, 0xf8]);
+        bad_inv_lane.extend([0x0f, 0x85]);
+        bad_inv_lane.extend((-(bad_inv_lane.len() as i32) - 4).to_le_bytes());
+
+        let b_inv = compile_block(0x7100, &bad_inv_lane, cfg, true);
+        assert!(!b_inv.code[..b_inv.cold_offset / 4].contains(&0x6eb0_a800));
+        assert!(!has_neon_f32_widening(&b_inv.code[..b_inv.cold_offset / 4]));
+
+        // P1 #1: Differing `shufps` immediates across unrolled chunks must NOT collapse as unrolled.
+        let mut bad_unroll = alloc::vec::Vec::new();
+        // Chunk 0: shufps imm = 0x00
+        bad_unroll.extend([0xf3, 0x0f, 0x10, 0x4c, 0x83, 0x00]); // movss xmm1, [rbx+rax*4+0]
+        bad_unroll.extend([0x0f, 0xc6, 0xc9, 0x00]); // shufps xmm1, xmm1, 0x00
+        bad_unroll.extend([0xf3, 0x0f, 0x58, 0xc8]); // addss xmm1, xmm0
+        bad_unroll.extend([0xf3, 0x0f, 0x11, 0x4c, 0x81, 0x00]); // movss [rcx+rax*4+0], xmm1
+        // Chunk 1: shufps imm = 0x55 (DIFFERENT immediate!)
+        bad_unroll.extend([0xf3, 0x0f, 0x10, 0x4c, 0x83, 0x04]); // movss xmm1, [rbx+rax*4+4]
+        bad_unroll.extend([0x0f, 0xc6, 0xc9, 0x55]); // shufps xmm1, xmm1, 0x55
+        bad_unroll.extend([0xf3, 0x0f, 0x58, 0xc8]); // addss xmm1, xmm0
+        bad_unroll.extend([0xf3, 0x0f, 0x11, 0x4c, 0x81, 0x04]); // movss [rcx+rax*4+4], xmm1
+        bad_unroll.extend([0x48, 0x83, 0xc0, 0x02]); // add rax, 2
+        bad_unroll.extend([0x48, 0x83, 0xf8, 0x20]); // cmp rax, 32
+        bad_unroll.extend([0x0f, 0x85]);
+        bad_unroll.extend((-(bad_unroll.len() as i32) - 4).to_le_bytes());
+
+        let b_unroll = compile_block(0x7200, &bad_unroll, cfg, true);
+        assert!(!b_unroll.code[..b_unroll.cold_offset / 4].contains(&0xd51b_440c));
     }
 }

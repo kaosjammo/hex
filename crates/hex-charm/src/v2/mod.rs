@@ -5910,7 +5910,7 @@ pub fn compile_trace_into_scratch(
     }
 
     let mut xmm_peek_ranges: Vec<(u64, usize)> = Vec::new();
-    let (xmm_nan_live, xmm_hi64_live, xmm_hi96_live) = if t.has_xmm {
+    let (xmm_nan_live, xmm_hi64_live, xmm_hi96_live) = if !cfg.fast_tier1 && t.has_xmm {
         analyse_xmm_liveness(
             t,
             &ro_safe,
@@ -5928,7 +5928,7 @@ pub fn compile_trace_into_scratch(
             liveness::SmallArr::filled(0xffff, 0),
         )
     };
-    let mut xmm_remap = if t.has_xmm {
+    let mut xmm_remap = if !cfg.fast_tier1 && t.has_xmm {
         compute_xmm_remap(t, has_back_edge, cfg.daz_active)
     } else {
         [0xff, 0xff]
@@ -6450,8 +6450,11 @@ pub fn compile_trace_into_scratch(
             a.imm(6, counter_addr);
             a.ldr_uimm(7, 6, 0, 32);
             a.sub_imm(7, 7, 1, false, 32, true);
+            // Branch BEFORE storing so a triggered counter stays pinned > 0 (never wraps past
+            // i32::MIN and stops dirtying the shared cache line on concurrent hits).
+            let promote = a.branch(hex_spell::arm64::LE);
             a.str_uimm(7, 6, 0, 32);
-            a.branch(hex_spell::arm64::LE)
+            promote
         });
         let mut k = 0;
         while k < t.insns.len() {
@@ -6658,7 +6661,7 @@ pub fn compile_trace_into_scratch(
             && k == wk
             && pfl_phase == 0
         {
-            lp.emit(&mut a);
+            lp.emit(&mut a, guest_rip, cfg.img_anchor);
             cur_nzcv = None;
             ea_cache = emit::EaCache::None;
             ea_extra = EA_EXTRA_EMPTY;
@@ -10073,6 +10076,9 @@ pub fn compile_trace_into_scratch(
     let cold_offset = a.pos() * 4;
     if let Some(at) = tier1_promote_branch {
         a.patch(at);
+        if has_xmm_remap {
+            emit_xmm_remap_exit(&mut a, xmm_remap);
+        }
         emit::emit_const_anchor(&mut a, 6, guest_rip, cfg.img_anchor);
         a.imm(7, ExitKind::TierPromote as u64);
         a.imm(9, 0);

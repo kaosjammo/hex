@@ -73,7 +73,9 @@ pub fn is_promoted(rip: u64) -> bool {
         }
         idx = (idx + 1) & (PROMOTED_SLOTS - 1);
     }
-    false
+    // Fail-safe to Tier-2 if the 32-slot probe window is saturated, preventing
+    // any infinite Tier-1 compile -> TierPromote -> invalidate storm.
+    true
 }
 
 /// Mark `rip` promoted to Tier-2 (idempotent). Returns `true` if newly marked.
@@ -109,6 +111,9 @@ pub fn mark_promoted(rip: u64) -> bool {
 /// Returns `None` if counter capacity is exhausted (caller compiles directly at Tier-2).
 pub fn alloc_counter(threshold: i32) -> Option<u64> {
     let t = table();
+    if t.next_counter.load(Relaxed) >= COUNTER_SLOTS {
+        return None;
+    }
     let k = t.next_counter.fetch_add(1, Relaxed);
     if k >= COUNTER_SLOTS {
         return None;
@@ -151,5 +156,24 @@ mod tests {
         let (t1, t2) = stats();
         assert!(t1 >= 1);
         assert!(t2 >= 1);
+    }
+
+    #[test]
+    fn saturated_probe_window_fails_safe_to_tier2() {
+        // Fill all 32 slots in the probe window of `victim` with distinct non-zero RIPs.
+        let victim = 0x1_5000_0000u64;
+        let base_slot = hash_rip(victim);
+        let t = table();
+        let mut saved = [0u64; 32];
+        for i in 0..32usize {
+            let slot = (base_slot + i) & (PROMOTED_SLOTS - 1);
+            saved[i] = t.promoted[slot].swap(0xdead_0000_0001u64 + i as u64, AcqRel);
+        }
+        let result = is_promoted(victim);
+        for i in 0..32usize {
+            let slot = (base_slot + i) & (PROMOTED_SLOTS - 1);
+            t.promoted[slot].store(saved[i], core::sync::atomic::Ordering::Release);
+        }
+        assert!(result, "saturated probe window must fail-safe to Tier-2 (is_promoted == true)");
     }
 }

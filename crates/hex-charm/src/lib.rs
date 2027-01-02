@@ -43,8 +43,8 @@ pub struct CharmConfig {
     /// skips multi-block trace analysis, liveness, speculative FP windows, and loop passes.
     pub fast_tier1: bool,
     /// Optional address of a 32-bit countdown counter for Tier-1 -> Tier-2 promotion.
-    /// When `Some(addr)`, emits an inline 5-instruction countdown at block entry that exits
-    /// with `ExitKind::TierPromote` once the counter reaches `<= 0`.
+    /// When `Some(addr)`, emits an inline 7–8 instruction countdown (`imm` + `ldr`/`subs`/`b.le`/`str`,
+    /// 28–32 bytes) at block entry that exits with `ExitKind::TierPromote` once the counter reaches `<= 0`.
     pub tier1_counter: Option<u64>,
     /// Host supports Armv8.3-A LRCPC (LDAPR/LDAPRB/LDAPRH).
     pub has_lrcpc: bool,

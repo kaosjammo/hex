@@ -4122,3 +4122,101 @@ fn v2_unified_v040_cross_branch_soundness_guards() {
         mov_words
     );
 }
+
+#[test]
+fn tier1_promote_skips_xmm_remap_and_branches_before_store() {
+    // Block touching xmm14 & xmm15 >= 4 times (triggers compute_xmm_remap when !fast_tier1).
+    let xmm14_15_code = [
+        0x66, 0x45, 0x0f, 0xfe, 0xf7, // paddd xmm14, xmm15
+        0x66, 0x45, 0x0f, 0xfe, 0xfe, // paddd xmm15, xmm14
+        0x66, 0x45, 0x0f, 0xfe, 0xf7, // paddd xmm14, xmm15
+        0x66, 0x45, 0x0f, 0xfe, 0xfe, // paddd xmm15, xmm14
+        0x66, 0x45, 0x0f, 0xfe, 0xf7, // paddd xmm14, xmm15
+        0xc3, // ret
+    ];
+    let counter_addr = 0x1234_5678_9abc_0000u64;
+    let mut scratch = v2::V2Scratch::default();
+    let cfg_t1 = CharmConfig {
+        fast_tier1: true,
+        trace_fusion: false,
+        max_trace_blocks: 1,
+        dead_flags: false,
+        indirect_pic: false,
+        tier1_counter: Some(counter_addr),
+        ..Default::default()
+    };
+    let meta_t1 = v2::compile_trace_into_scratch(
+        &mut scratch,
+        0x1000,
+        cfg_t1,
+        true,
+        |ip, out| {
+            let off = ip.wrapping_sub(0x1000) as usize;
+            if off >= xmm14_15_code.len() {
+                return 0;
+            }
+            let n = (xmm14_15_code.len() - off).min(out.len());
+            out[..n].copy_from_slice(&xmm14_15_code[off..off + n]);
+            n
+        },
+        |_| false,
+        |_| true,
+        |_| false,
+        |_| false,
+    );
+    // P0 #6: Tier-1 must never activate xmm_remap!
+    assert_eq!(meta_t1.xmm_remap, [0xff, 0xff]);
+    // P1 #2: `b.le` (cond=13 -> 0x5400_000d masked) MUST precede `str w7, [x6]` (0xb900_00c7)!
+    let hot = &scratch.code[..meta_t1.cold_offset / 4];
+    let ble_pos = hot
+        .iter()
+        .position(|&w| (w & 0xff00_001f) == 0x5400_000d)
+        .expect("b.le cold_promote in Tier-1 prologue");
+    let str_pos = hot
+        .iter()
+        .position(|&w| w == 0xb900_00c7)
+        .expect("str w7, [x6] in Tier-1 prologue");
+    assert!(ble_pos < str_pos, "b.le must precede str w7, [x6]: {hot:08x?}");
+
+    // Defense-in-depth: even if `tier1_counter` is paired with `!fast_tier1` and `xmm_remap`
+    // activates, the TierPromote cold stub must restore remapped XMMs before exiting.
+    let cfg_t2_with_ctr = CharmConfig {
+        fast_tier1: false,
+        trace_fusion: true,
+        max_trace_blocks: 8,
+        dead_flags: true,
+        tier1_counter: Some(counter_addr),
+        ..Default::default()
+    };
+    let meta_t2 = v2::compile_trace_into_scratch(
+        &mut scratch,
+        0x1000,
+        cfg_t2_with_ctr,
+        true,
+        |ip, out| {
+            let off = ip.wrapping_sub(0x1000) as usize;
+            if off >= xmm14_15_code.len() {
+                return 0;
+            }
+            let n = (xmm14_15_code.len() - off).min(out.len());
+            out[..n].copy_from_slice(&xmm14_15_code[off..off + n]);
+            n
+        },
+        |_| false,
+        |_| true,
+        |_| false,
+        |_| false,
+    );
+    assert_ne!(meta_t2.xmm_remap, [0xff, 0xff], "expected xmm_remap on !fast_tier1");
+    let cold = &scratch.code[meta_t2.cold_offset / 4..];
+    let promote_exit = cold
+        .iter()
+        .position(|&w| w == (0xd280_0007 | ((hex_state::ExitKind::TierPromote as u32) << 5)))
+        .expect("TierPromote movz x7, #11 in cold stub");
+    // Before `movz x7, #TierPromote`, cold stub must contain 128-bit `str q` / `ldr q` swaps from emit_xmm_remap_exit!
+    let before_promote = &cold[..promote_exit];
+    assert!(
+        before_promote.iter().any(|&w| (w & 0xffc0_0000) == 0x3d80_0000),
+        "TierPromote cold stub must emit_xmm_remap_exit when xmm_remap is active: {before_promote:08x?}"
+    );
+}

@@ -1859,20 +1859,41 @@ pub mod reloc {
 
     /// Pack traces into a 4 KiB-aligned `HEXGRIM3` shared RO+X bundle with PC-relative
     /// intra-bundle direct chaining resolved once at pack time.
+    ///
+    /// Returns `None` on invalid inputs: unaligned `anchor_rva`, empty/duplicate/OOB `guest_rva`,
+    /// link site whose instruction is neither `B` (`0x1400_0000`) nor `BL` (`0x9400_0000`),
+    /// or checked size/offset overflow.
     pub fn build_reloc_bundle(
         id: RelocImageIdentity,
         traces: &[RelocTraceInput<'_>],
-    ) -> (Vec<u8>, RelocBuildStats) {
+    ) -> Option<(Vec<u8>, RelocBuildStats)> {
+        if (id.anchor_rva as usize) % PAGE_SIZE != 0 {
+            return None;
+        }
         let mut order: Vec<usize> = (0..traces.len()).collect();
         order.sort_unstable_by_key(|&i| traces[i].guest_rva);
 
-        // Assign contiguous 4-byte-aligned offsets in the RO+X code section.
+        // Reject duplicate or out-of-bounds `guest_rva`, and empty code slices.
+        for (pos, &idx) in order.iter().enumerate() {
+            let tr = &traces[idx];
+            if tr.code.is_empty() || tr.guest_rva >= id.size_of_image {
+                return None;
+            }
+            if pos > 0 && traces[order[pos - 1]].guest_rva == tr.guest_rva {
+                return None;
+            }
+        }
+
+        // Assign contiguous 4-byte-aligned offsets in the RO+X code section using checked math.
         let mut entries: Vec<RelocDirEntry> = Vec::with_capacity(order.len());
         let mut code_words: Vec<u32> = Vec::new();
         for &idx in &order {
             let tr = &traces[idx];
-            let code_off = (code_words.len() * 4) as u32;
-            let code_len = (tr.code.len() * 4) as u32;
+            let code_off_usize = code_words.len().checked_mul(4)?;
+            let code_len_usize = tr.code.len().checked_mul(4)?;
+            let code_off = u32::try_from(code_off_usize).ok()?;
+            let code_len = u32::try_from(code_len_usize).ok()?;
+            code_off.checked_add(code_len)?;
             code_words.extend_from_slice(tr.code);
             entries.push(RelocDirEntry {
                 guest_rva: tr.guest_rva,
@@ -1883,40 +1904,53 @@ pub mod reloc {
             });
         }
 
-        // Pre-link every intra-bundle LinkSite to an immutable PC-relative `B #imm26`.
+        // Pre-link every intra-bundle LinkSite to an immutable PC-relative `B`/`BL #imm26`,
+        // preserving the original opcode (`B` vs `BL`) and rejecting any non-branch opcode.
         let mut intra_links_patched = 0usize;
         let mut external_links_kept = 0usize;
         for (pos, &idx) in order.iter().enumerate() {
             let tr = &traces[idx];
             let base_word = (entries[pos].code_off / 4) as usize;
+            let trace_bytes = tr.code.len().checked_mul(4)?;
             let mut ext = 0u32;
             for &(byte_off, target_rva) in tr.links {
-                if byte_off % 4 != 0 || (byte_off as usize) + 4 > tr.code.len() * 4 {
-                    ext += 1;
-                    external_links_kept += 1;
-                    continue;
+                if byte_off % 4 != 0 || (byte_off as usize).checked_add(4)? > trace_bytes {
+                    return None;
+                }
+                let src_word = base_word.checked_add((byte_off / 4) as usize)?;
+                let orig = code_words[src_word];
+                // Must be ARM64 unconditional `B` (0x1400_0000) or `BL` (0x9400_0000).
+                if (orig & 0x7c00_0000) != 0x1400_0000 {
+                    return None;
                 }
                 if let Ok(tgt_pos) = entries.binary_search_by_key(&target_rva, |e| e.guest_rva) {
-                    let src_word = base_word + (byte_off / 4) as usize;
                     let dst_word = (entries[tgt_pos].code_off / 4) as usize;
                     let delta = (dst_word as i64) - (src_word as i64);
                     if (-0x0200_0000..0x0200_0000).contains(&delta) {
-                        code_words[src_word] = 0x1400_0000 | ((delta as u32) & 0x03ff_ffff);
+                        let op = orig & 0xfc00_0000;
+                        code_words[src_word] = op | ((delta as u32) & 0x03ff_ffff);
                         intra_links_patched += 1;
                         continue;
                     }
                 }
-                ext += 1;
+                ext = ext.checked_add(1)?;
                 external_links_kept += 1;
             }
             entries[pos].ext_links = ext;
         }
 
         let dir_off = RELOC_HEADER_SIZE;
-        let dir_end = dir_off + entries.len() * RELOC_DIR_ENTRY_SIZE;
-        let code_off = (dir_end + PAGE_SIZE - 1) & !(PAGE_SIZE - 1);
-        let code_bytes = code_words.len() * 4;
-        let total_size = code_off + ((code_bytes + PAGE_SIZE - 1) & !(PAGE_SIZE - 1));
+        let dir_bytes = entries.len().checked_mul(RELOC_DIR_ENTRY_SIZE)?;
+        let dir_end = dir_off.checked_add(dir_bytes)?;
+        let code_off = dir_end.checked_add(PAGE_SIZE - 1)? & !(PAGE_SIZE - 1);
+        let code_bytes = code_words.len().checked_mul(4)?;
+        let code_padded = code_bytes.checked_add(PAGE_SIZE - 1)? & !(PAGE_SIZE - 1);
+        let total_size = code_off.checked_add(code_padded)?;
+
+        let entry_count_u32 = u32::try_from(entries.len()).ok()?;
+        let dir_off_u32 = u32::try_from(dir_off).ok()?;
+        let code_off_u32 = u32::try_from(code_off).ok()?;
+        let code_bytes_u32 = u32::try_from(code_bytes).ok()?;
 
         let mut out = Vec::with_capacity(total_size);
         out.resize(RELOC_HEADER_SIZE, 0);
@@ -1943,10 +1977,10 @@ pub mod reloc {
         out[36..40].copy_from_slice(&id.anchor_rva.to_le_bytes());
         out[40..48].copy_from_slice(&id.text_hash.to_le_bytes());
         out[48..56].copy_from_slice(&id.abi_flags.to_le_bytes());
-        out[56..60].copy_from_slice(&(entries.len() as u32).to_le_bytes());
-        out[60..64].copy_from_slice(&(dir_off as u32).to_le_bytes());
-        out[64..68].copy_from_slice(&(code_off as u32).to_le_bytes());
-        out[68..72].copy_from_slice(&(code_bytes as u32).to_le_bytes());
+        out[56..60].copy_from_slice(&entry_count_u32.to_le_bytes());
+        out[60..64].copy_from_slice(&dir_off_u32.to_le_bytes());
+        out[64..68].copy_from_slice(&code_off_u32.to_le_bytes());
+        out[68..72].copy_from_slice(&code_bytes_u32.to_le_bytes());
         let csum = fast_hash64(0xcbf2_9ce4_8422_2325, &out[24..]);
         out[16..24].copy_from_slice(&csum.to_le_bytes());
 
@@ -1956,7 +1990,7 @@ pub mod reloc {
             intra_links_patched,
             external_links_kept,
         };
-        (out, stats)
+        Some((out, stats))
     }
 
     /// Read-only view over a validated, page-aligned `HEXGRIM3` shared bundle.
@@ -1988,7 +2022,7 @@ pub mod reloc {
                 text_hash: read_u64(bytes, 40)?,
                 abi_flags: read_u64(bytes, 48)?,
             };
-            if id != expected {
+            if id != expected || (id.anchor_rva as usize) % PAGE_SIZE != 0 {
                 return None;
             }
             let actual = fast_hash64(0xcbf2_9ce4_8422_2325, &bytes[24..]);
@@ -1999,7 +2033,7 @@ pub mod reloc {
             let dir_off = read_u32(bytes, 60)? as usize;
             let code_off = read_u32(bytes, 64)? as usize;
             let code_bytes = read_u32(bytes, 68)? as usize;
-            if code_off % PAGE_SIZE != 0 || code_bytes % 4 != 0 {
+            if dir_off < RELOC_HEADER_SIZE || code_off % PAGE_SIZE != 0 || code_bytes % 4 != 0 {
                 return None;
             }
             let dir_end = dir_off.checked_add(entry_count.checked_mul(RELOC_DIR_ENTRY_SIZE)?)?;
@@ -2007,14 +2041,35 @@ pub mod reloc {
             if dir_end > code_off || code_end > bytes.len() {
                 return None;
             }
-            Some(Self {
+            let bundle = Self {
                 bytes,
                 id,
                 entry_count,
                 dir_off,
                 code_off,
                 code_bytes,
-            })
+            };
+            // Validate strictly increasing unique guest_rva < size_of_image and
+            // 4-byte-aligned non-empty in-bounds code spans for every directory entry.
+            let mut prev_rva: Option<u32> = None;
+            for i in 0..entry_count {
+                let e = bundle.dir_entry(i)?;
+                if e.guest_rva >= id.size_of_image {
+                    return None;
+                }
+                if prev_rva.is_some_and(|p| e.guest_rva <= p) {
+                    return None;
+                }
+                prev_rva = Some(e.guest_rva);
+                if e.code_off % 4 != 0 || e.code_len % 4 != 0 || e.code_len == 0 {
+                    return None;
+                }
+                let span_end = (e.code_off as usize).checked_add(e.code_len as usize)?;
+                if span_end > code_bytes {
+                    return None;
+                }
+            }
+            Some(bundle)
         }
 
         /// Immutable 4 KiB-aligned RO+X code section (suitable for `MAP_SHARED | PROT_READ | PROT_EXEC`).
@@ -2324,9 +2379,11 @@ mod tests {
             text_hash: 0xfeed_face_cafe_beef,
             abi_flags: compute_abi_flags(true, true, hex_charm::CharmConfig::default()),
         };
-        // Trace A at RVA 0x1000 has an intra-bundle link at byte offset 4 -> Trace B (RVA 0x2000),
-        // and an external link at byte offset 8 -> RVA 0x9000 (not in bundle).
-        let code_a = [0x9100_0400u32, 0xd280_0006, 0xd280_0006];
+        // Trace A at RVA 0x1000 has:
+        // - word 1 (byte 4): B placeholder -> intra-bundle Trace B (RVA 0x2000)
+        // - word 2 (byte 8): BL placeholder -> intra-bundle Trace B (RVA 0x2000)
+        // - word 3 (byte 12): B placeholder -> external RVA 0x9000 (not in bundle)
+        let code_a = [0x9100_0400u32, 0x1400_0000, 0x9400_0000, 0x1400_0000];
         let code_b = [0x9100_0800u32, 0xd65f_03c0];
         let (bundle, stats) = build_reloc_bundle(
             id,
@@ -2339,14 +2396,15 @@ mod tests {
                 },
                 RelocTraceInput {
                     guest_rva: 0x1000,
-                    guest_len: 12,
+                    guest_len: 16,
                     code: &code_a,
-                    links: &[(4, 0x2000), (8, 0x9000)],
+                    links: &[(4, 0x2000), (8, 0x2000), (12, 0x9000)],
                 },
             ],
-        );
+        )
+        .expect("valid bundle build");
         assert_eq!(stats.trace_count, 2);
-        assert_eq!(stats.intra_links_patched, 1);
+        assert_eq!(stats.intra_links_patched, 2);
         assert_eq!(stats.external_links_kept, 1);
         assert_eq!(bundle.len() % PAGE_SIZE, 0);
 
@@ -2363,16 +2421,76 @@ mod tests {
         let eb2 = view_b.lookup_at_aslr_base(aslr_base_2 + 0x2000, aslr_base_2).unwrap();
         assert_eq!(ea1, ea2);
         assert_eq!(ea1.code_off, 0);
-        assert_eq!(eb2.code_off, 12);
+        assert_eq!(eb2.code_off, 16);
         assert_eq!(ea1.ext_links, 1);
 
-        // Verify word 1 of trace A was pre-linked to PC-relative `B +2` (src word 1 -> dst word 3).
+        // Word 1 (src word 1 -> dst word 4) preserved `B` (+3); word 2 (src word 2 -> dst word 4) preserved `BL` (+2).
         let w1 = u32::from_le_bytes(view_a.code_section()[4..8].try_into().unwrap());
-        assert_eq!(w1, 0x1400_0002);
-        // External link word 2 remained untouched.
         let w2 = u32::from_le_bytes(view_a.code_section()[8..12].try_into().unwrap());
-        assert_eq!(w2, 0xd280_0006);
+        let w3 = u32::from_le_bytes(view_a.code_section()[12..16].try_into().unwrap());
+        assert_eq!(w1, 0x1400_0003);
+        assert_eq!(w2, 0x9400_0002);
+        assert_eq!(w3, 0x1400_0000); // external link untouched
         assert_eq!(view_a.code_section_hash(), view_b.code_section_hash());
+
+        // Builder rejections: duplicate guest_rva, non-B/BL link opcode, unaligned anchor_rva.
+        assert!(
+            build_reloc_bundle(
+                id,
+                &[
+                    RelocTraceInput { guest_rva: 0x1000, guest_len: 8, code: &code_b, links: &[] },
+                    RelocTraceInput { guest_rva: 0x1000, guest_len: 8, code: &code_b, links: &[] },
+                ],
+            )
+            .is_none()
+        );
+        let bad_link_code = [0xd280_0006u32, 0xd65f_03c0];
+        assert!(
+            build_reloc_bundle(
+                id,
+                &[RelocTraceInput { guest_rva: 0x1000, guest_len: 8, code: &bad_link_code, links: &[(0, 0x2000)] }],
+            )
+            .is_none()
+        );
+        assert!(
+            build_reloc_bundle(
+                RelocImageIdentity { anchor_rva: 0x00a0_0004, ..id },
+                &[RelocTraceInput { guest_rva: 0x1000, guest_len: 8, code: &code_b, links: &[] }],
+            )
+            .is_none()
+        );
+
+        // Parser rejections on malformed bundles (recomputed checksum to test structural validation).
+        let rehash = |buf: &mut [u8]| {
+            let csum = fast_hash64(0xcbf2_9ce4_8422_2325, &buf[24..]);
+            buf[16..24].copy_from_slice(&csum.to_le_bytes());
+        };
+        // 1. dir_off overlapping header (< RELOC_HEADER_SIZE)
+        let mut bad_dir = bundle.clone();
+        bad_dir[60..64].copy_from_slice(&16u32.to_le_bytes());
+        rehash(&mut bad_dir);
+        assert!(MappedRelocBundle::parse_and_validate(&bad_dir, id).is_none());
+        // 2. Unsorted / duplicate directory guest_rva
+        let mut bad_order = bundle.clone();
+        bad_order[RELOC_HEADER_SIZE + RELOC_DIR_ENTRY_SIZE..RELOC_HEADER_SIZE + RELOC_DIR_ENTRY_SIZE + 4]
+            .copy_from_slice(&0x1000u32.to_le_bytes());
+        rehash(&mut bad_order);
+        assert!(MappedRelocBundle::parse_and_validate(&bad_order, id).is_none());
+        // 3. Directory entry code_len == 0
+        let mut bad_len = bundle.clone();
+        bad_len[RELOC_HEADER_SIZE + 8..RELOC_HEADER_SIZE + 12].copy_from_slice(&0u32.to_le_bytes());
+        rehash(&mut bad_len);
+        assert!(MappedRelocBundle::parse_and_validate(&bad_len, id).is_none());
+        // 4. Directory entry code_off unaligned
+        let mut bad_align = bundle.clone();
+        bad_align[RELOC_HEADER_SIZE + 4..RELOC_HEADER_SIZE + 8].copy_from_slice(&2u32.to_le_bytes());
+        rehash(&mut bad_align);
+        assert!(MappedRelocBundle::parse_and_validate(&bad_align, id).is_none());
+        // 5. Directory entry span past code_bytes
+        let mut bad_oob = bundle.clone();
+        bad_oob[RELOC_HEADER_SIZE + 8..RELOC_HEADER_SIZE + 12].copy_from_slice(&4096u32.to_le_bytes());
+        rehash(&mut bad_oob);
+        assert!(MappedRelocBundle::parse_and_validate(&bad_oob, id).is_none());
 
         // Strict invalidation on SMC / text_hash / anchor_rva / abi_flags mismatch or byte flip.
         let bad_hash = RelocImageIdentity { text_hash: id.text_hash ^ 1, ..id };

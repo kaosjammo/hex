@@ -3923,12 +3923,16 @@ fn fp_widen_differential(o: &mut Oracle) {
         0x0f, 0x85, 0x6e, 0xff, 0xff, 0xff,
     ]);
     let _ = &mut nbody_code;
-    for &(slot, val) in &[
-        (0usize, 1.5f32.to_bits()),
-        (9, 1u32),                  // subnormal px[9]
-        (10, 0x7fc0_1234u32),       // qNaN px[10]
-        (11, 0x7f80_0001u32),       // sNaN px[11]
-        (12, f32::INFINITY.to_bits()), // Inf px[12]
+    for &(slot, val, dt_val) in &[
+        (0usize, 1.5f32.to_bits(), 0.015625f32.to_bits()),
+        (9, 1u32, 0.015625f32.to_bits()),                  // subnormal px[9]
+        (10, 0x7fc0_1234u32, 0.015625f32.to_bits()),       // qNaN px[10]
+        (11, 0x7f80_0001u32, 0.015625f32.to_bits()),       // sNaN px[11]
+        (12, f32::INFINITY.to_bits(), 0.015625f32.to_bits()), // Inf px[12]
+        // P0 #1: negative dt produces negative finite `inv` -> mulps upper lanes = (-finite)*(+0.0) = -0.0!
+        (0, 1.5f32.to_bits(), (-0.015625f32).to_bits()),
+        // P0 #1: -0.0 dt -> (-0.0)*(+0.0) = -0.0 in upper lanes!
+        (0, 1.5f32.to_bits(), (-0.0f32).to_bits()),
     ] {
         let mut t = Case::new();
         t.state.mxcsr = 0x1f80;
@@ -3938,7 +3942,7 @@ fn fp_widen_differential(o: &mut Oracle) {
         t.state.gpr[RDX] = DATA + 512;
         t.state.gpr[R8] = DATA + 640;
         t.state.xmm[0] = [u64::from(0.25f32.to_bits()), 0];
-        t.state.xmm[1] = [u64::from(0.015625f32.to_bits()), 0];
+        t.state.xmm[1] = [u64::from(dt_val), 0];
         t.state.xmm[3] = [0, 0];
         t.state.xmm[4] = [u64::from(0.75f32.to_bits()), 0];
         t.state.xmm[5] = [
@@ -3958,6 +3962,110 @@ fn fp_widen_differential(o: &mut Oracle) {
         }
         t.mem[256 + slot * 4..260 + slot * 4].copy_from_slice(&val.to_le_bytes());
         o.check(&t, &nbody_code);
+    }
+
+    // 5. P0 #2a: Pure-reduction mulps where `LoadStream` carries `qNaN` in `shufps $0x00`
+    //    multiplied by `[y, z, +0.0, +0.0]`: upper lanes 2..3 MUST produce qNaN (not +0.0!).
+    let mut mulps_qnan = Vec::new();
+    mulps_qnan.extend([0xf3, 0x0f, 0x10, 0x0c, 0x83]); // movss xmm1, [rbx+rax*4]
+    mulps_qnan.extend([0xf3, 0x0f, 0x10, 0x14, 0x81]); // movss xmm2, [rcx+rax*4]
+    mulps_qnan.extend([0x0f, 0x14, 0xca]); // unpcklps xmm1, xmm2 -> [a, b, 0, 0]
+    mulps_qnan.extend([0xf3, 0x0f, 0x10, 0x1c, 0x82]); // movss xmm3, [rdx+rax*4]
+    mulps_qnan.extend([0x0f, 0xc6, 0xdb, 0x00]); // shufps xmm3, xmm3, 0x00 -> [c, c, c, c]
+    mulps_qnan.extend([0x0f, 0x59, 0xcb]); // mulps xmm1, xmm3 -> [a*c, b*c, 0*c, 0*c]
+    mulps_qnan.extend([0x0f, 0x58, 0xc1]); // addps xmm0, xmm1
+    mulps_qnan.extend([0x48, 0x83, 0xc0, 0x01]);
+    mulps_qnan.extend([0x48, 0x83, 0xf8, 12]);
+    mulps_qnan.extend([0x0f, 0x85]);
+    mulps_qnan.extend((-(mulps_qnan.len() as i32) - 4).to_le_bytes());
+
+    for &c_val in &[
+        0x7fc0_2468u32,           // +qNaN (does NOT set IOC on fsub!)
+        (-2.5f32).to_bits(),      // negative finite -> (-2.5)*(+0.0) = -0.0 in upper lanes!
+        (-0.0f32).to_bits(),      // -0.0 -> (-0.0)*(+0.0) = -0.0 in upper lanes!
+        f32::INFINITY.to_bits(),  // +Inf -> Inf*(+0.0) = -qNaN
+    ] {
+        let mut t = Case::new();
+        t.state.mxcsr = 0x1f80;
+        t.state.gpr[RAX] = 0;
+        t.state.gpr[RBX] = DATA + 256;
+        t.state.gpr[RCX] = DATA + 384;
+        t.state.gpr[RDX] = DATA + 512;
+        t.state.xmm[0] = [0, 0];
+        for k in 0..12usize {
+            t.mem[256 + k * 4..260 + k * 4].copy_from_slice(&(1.0f32 + k as f32).to_bits().to_le_bytes());
+            t.mem[384 + k * 4..388 + k * 4].copy_from_slice(&(2.0f32 + k as f32).to_bits().to_le_bytes());
+            t.mem[512 + k * 4..516 + k * 4].copy_from_slice(&(0.5f32).to_bits().to_le_bytes());
+        }
+        t.mem[512 + 7 * 4..516 + 7 * 4].copy_from_slice(&c_val.to_le_bytes());
+        o.check(&t, &mulps_qnan);
+    }
+
+    // 6. P0 #2b: Multi-slice (`vecs_per_batch > 1`, `unroll = 3` f32) store loop with `mulps`
+    //    upper lanes `[0*c, 0*c]` tested with Inf, qNaN, and negative finite mid-batch!
+    let mut unroll3_mulps = Vec::new();
+    for d in [0i8, 4i8, 8i8] {
+        unroll3_mulps.extend([0xf3, 0x0f, 0x10, 0x4c, 0x83, d as u8]); // movss xmm1, [rbx+rax*4+d]
+        unroll3_mulps.extend([0xf3, 0x0f, 0x10, 0x54, 0x81, d as u8]); // movss xmm2, [rcx+rax*4+d]
+        unroll3_mulps.extend([0x0f, 0x14, 0xca]); // unpcklps xmm1, xmm2
+        unroll3_mulps.extend([0xf3, 0x0f, 0x10, 0x5c, 0x82, d as u8]); // movss xmm3, [rdx+rax*4+d]
+        unroll3_mulps.extend([0x0f, 0xc6, 0xdb, 0x00]); // shufps xmm3, xmm3, 0x00
+        unroll3_mulps.extend([0x0f, 0x59, 0xcb]); // mulps xmm1, xmm3
+        unroll3_mulps.extend([0xf3, 0x0f, 0x11, 0x4c, 0x86, d as u8]); // movss [rsi+rax*4+d], xmm1
+    }
+    unroll3_mulps.extend([0x48, 0x83, 0xc0, 0x03]); // add rax, 3
+    unroll3_mulps.extend([0x48, 0x83, 0xf8, 24]); // cmp rax, 24
+    unroll3_mulps.extend([0x0f, 0x85]);
+    unroll3_mulps.extend((-(unroll3_mulps.len() as i32) - 4).to_le_bytes());
+
+    for &c_val in &[
+        0.5f32.to_bits(),
+        f32::INFINITY.to_bits(),
+        0x7fc0_1357u32,
+        (-3.0f32).to_bits(),
+    ] {
+        let mut t = Case::new();
+        t.state.mxcsr = 0x1f80;
+        t.state.gpr[RAX] = 0;
+        t.state.gpr[RBX] = DATA + 256;
+        t.state.gpr[RCX] = DATA + 384;
+        t.state.gpr[RDX] = DATA + 512;
+        t.state.gpr[RSI] = DATA + 640;
+        for k in 0..24usize {
+            t.mem[256 + k * 4..260 + k * 4].copy_from_slice(&(1.0f32 + k as f32 * 0.25).to_bits().to_le_bytes());
+            t.mem[384 + k * 4..388 + k * 4].copy_from_slice(&(0.5f32 + k as f32 * 0.125).to_bits().to_le_bytes());
+            t.mem[512 + k * 4..516 + k * 4].copy_from_slice(&(0.75f32).to_bits().to_le_bytes());
+        }
+        t.mem[512 + 11 * 4..516 + 11 * 4].copy_from_slice(&c_val.to_le_bytes());
+        o.check(&t, &unroll3_mulps);
+    }
+
+    // 7. P0 #5: Intra-iteration RAW when stream `os` (rbx) is read BEFORE AND AFTER store to
+    //    `ws` (rcx), and caller aliases `rcx == rbx` (`last_read_order > first_write_order`!).
+    let mut raw_alias = Vec::new();
+    raw_alias.extend([0xf3, 0x0f, 0x10, 0x04, 0x83]); // movss xmm0, [rbx+rax*4] (read 1: order 0)
+    raw_alias.extend([0xf3, 0x0f, 0x58, 0xc2]); // addss xmm0, xmm2
+    raw_alias.extend([0xf3, 0x0f, 0x11, 0x04, 0x81]); // movss [rcx+rax*4], xmm0 (write: order 2)
+    raw_alias.extend([0xf3, 0x0f, 0x10, 0x0c, 0x83]); // movss xmm1, [rbx+rax*4] (read 2: order 3 > 2!)
+    raw_alias.extend([0xf3, 0x0f, 0x59, 0xc9]); // mulss xmm1, xmm1
+    raw_alias.extend([0xf3, 0x0f, 0x11, 0x0c, 0x82]); // movss [rdx+rax*4], xmm1
+    raw_alias.extend([0x48, 0x83, 0xc0, 0x01]);
+    raw_alias.extend([0x48, 0x83, 0xf8, 12]);
+    raw_alias.extend([0x0f, 0x85]);
+    raw_alias.extend((-(raw_alias.len() as i32) - 4).to_le_bytes());
+
+    {
+        let mut t = Case::new();
+        t.state.mxcsr = 0x1f80;
+        t.state.gpr[RAX] = 0;
+        t.state.gpr[RBX] = DATA + 256;
+        t.state.gpr[RCX] = DATA + 256; // ALIASED rcx == rbx! Must NOT allow equal pointers!
+        t.state.gpr[RDX] = DATA + 512;
+        t.state.xmm[2] = [u64::from(10.0f32.to_bits()), 0];
+        for k in 0..12usize {
+            t.mem[256 + k * 4..260 + k * 4].copy_from_slice(&(1.0f32 + k as f32).to_bits().to_le_bytes());
+        }
+        o.check(&t, &raw_alias);
     }
 }
 

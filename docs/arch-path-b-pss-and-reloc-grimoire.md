@@ -87,8 +87,8 @@ HEX's RUNE v2 code generator is already **99%+ ASLR-relocatable** because `emit_
 │   • External / uncached edges exit cleanly via per-thread IBC      │
 │     (`x16`) or a tiny per-process RW GOT table (0 COW on .text!)   │
 ├────────────────────────────────────────────────────────────────────┤
-│ Unwind / Flag-Recipe / Out-of-Window Reloc Section (MAP_SHARED RO) │
-│   Keyed strictly by `guest_rva` + `code_off` (no private copy!)    │
+│ Unwind / Flag-Recipe / Out-of-Window Reloc Section (planned)       │
+│   Keyed strictly by `guest_rva` + `code_off` (MAP_SHARED RO)       │
 └────────────────────────────────────────────────────────────────────┘
 ```
 
